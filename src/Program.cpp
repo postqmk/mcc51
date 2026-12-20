@@ -1,0 +1,441 @@
+// Whole-program IR. See Program.h and docs/PLAN.md (M2).
+#include "Program.h"
+#include "Target.h"
+
+#include <llvm/ADT/SetVector.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/StringSet.h>
+#include <llvm/Analysis/CallGraph.h>
+#include <llvm/Bitcode/BitcodeReader.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/DebugInfoMetadata.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/Linker/Linker.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/FileSystem.h>
+#include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/Path.h>
+#include <llvm/Support/raw_ostream.h>
+#include <llvm/Transforms/IPO/GlobalDCE.h>
+#include <llvm/Transforms/IPO/Internalize.h>
+#include <llvm/Transforms/Utils/ModuleUtils.h>
+
+#include <cctype>
+
+using namespace llvm;
+
+namespace mcc51 {
+
+// Explicit pipeline. Every addition must be measured on the 8051 (PLAN M2).
+const char *const kDefaultPipeline =
+    "globaldce,"
+    "function(sroa<modify-cfg>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),"
+    "ipsccp,globalopt,deadargelim,"
+    "cgscc(inline,function-attrs,function(sroa<modify-cfg>,early-cse<memssa>,"
+    "instcombine<no-verify-fixpoint>,simplifycfg,reassociate,"
+    "loop-mssa(licm<allowspeculation>),gvn,sccp,dse,adce,simplifycfg,"
+    "instcombine<no-verify-fixpoint>)),"
+    "globalopt,globaldce,constmerge";
+
+std::string where(const Instruction &I) {
+    if (const DebugLoc &DL = I.getDebugLoc()) {
+        auto *loc = DL.get();
+        std::string file = loc->getFilename().str();
+        return file + ":" + std::to_string(loc->getLine()) + ":" + std::to_string(loc->getColumn());
+    }
+    return "in function " + I.getFunction()->getName().str();
+}
+
+std::string where(const GlobalValue &GV) {
+    if (auto *F = dyn_cast<Function>(&GV))
+        if (auto *SP = F->getSubprogram())
+            return SP->getFilename().str() + ":" + std::to_string(SP->getLine());
+    if (auto *GO = dyn_cast<GlobalObject>(&GV)) {
+        std::string u = unitOf(*GO);
+        if (!u.empty()) return u + ": '" + GV.getName().str() + "'";
+    }
+    return GV.getName().str();
+}
+
+std::string unitOf(const GlobalObject &GO) {
+    if (auto *md = GO.getMetadata(kMDUnit))
+        if (auto *s = dyn_cast<MDString>(md->getOperand(0))) return s->getString().str();
+    return "";
+}
+
+void Program::error(const std::string &loc, const std::string &msg) {
+    if (!reported_.insert(loc + "\n" + msg).second) return;
+    errs() << loc << ": error: " << msg << "\n";
+    ++errors_;
+}
+
+namespace {
+
+// Strip pointer casts in annotation entries down to the annotated global.
+GlobalValue *annotatedValue(Constant *C) {
+    return dyn_cast<GlobalValue>(C->stripPointerCasts());
+}
+
+std::string stringOf(Constant *C) {
+    auto *GV = dyn_cast<GlobalVariable>(C->stripPointerCasts());
+    if (!GV || !GV->hasInitializer()) return "";
+    if (auto *CDA = dyn_cast<ConstantDataArray>(GV->getInitializer()))
+        if (CDA->isCString()) return CDA->getAsCString().str();
+    return "";
+}
+
+// The first annotation argument as an integer, if present.
+std::optional<int64_t> annotationArg(Constant *C) {
+    auto *GV = dyn_cast<GlobalVariable>(C->stripPointerCasts());
+    if (!GV || !GV->hasInitializer()) return std::nullopt;
+    Constant *init = GV->getInitializer();
+    if (init->isNullValue()) return 0;
+    auto *S = dyn_cast<ConstantStruct>(init);
+    if (!S || S->getNumOperands() < 1) return std::nullopt;
+    // Annotation arguments are C ints: read addresses like 0xff80 unsigned.
+    if (auto *CI = dyn_cast<ConstantInt>(S->getOperand(0))) return CI->getZExtValue();
+    return std::nullopt;
+}
+
+// Identifiers in inline asm text that can name C symbols (_name).
+void asmSymbols(StringRef text, StringSet<> &out) {
+    for (size_t i = 0; i < text.size(); ++i) {
+        char c = text[i];
+        if (c == '_' && (i == 0 || !(std::isalnum((unsigned char)text[i - 1]) || text[i - 1] == '_' ||
+                                     text[i - 1] == '$'))) {
+            size_t j = i + 1;
+            while (j < text.size() && (std::isalnum((unsigned char)text[j]) || text[j] == '_')) ++j;
+            if (j > i + 1) out.insert(text.substr(i + 1, j - i - 1));
+            i = j;
+        }
+    }
+}
+
+MDNode *mdString(LLVMContext &ctx, StringRef s) { return MDNode::get(ctx, MDString::get(ctx, s)); }
+
+MDNode *mdInt(LLVMContext &ctx, uint32_t v) {
+    return MDNode::get(ctx, ConstantAsMetadata::get(ConstantInt::get(Type::getInt32Ty(ctx), v)));
+}
+
+} // namespace
+
+bool Program::normalizeUnit(Module &M, const std::string &unit, unsigned index) {
+    unsigned before = errors_;
+    LLVMContext &ctx = M.getContext();
+
+    // Record the owning unit on every definition.
+    for (GlobalObject &GO : M.global_objects())
+        if (!GO.isDeclaration()) GO.setMetadata(kMDUnit, mdString(ctx, unit));
+
+    // Decode SDCC keyword annotations.
+    std::vector<std::pair<GlobalVariable *, uint32_t>> absolute;
+    if (GlobalVariable *ann = M.getNamedGlobal("llvm.global.annotations")) {
+        if (auto *arr = dyn_cast<ConstantArray>(ann->getInitializer())) {
+            for (Use &U : arr->operands()) {
+                auto *entry = cast<ConstantStruct>(U.get());
+                GlobalValue *GV = annotatedValue(entry->getOperand(0));
+                std::string kind = stringOf(entry->getOperand(1));
+                std::string file = stringOf(entry->getOperand(2));
+                uint64_t line = cast<ConstantInt>(entry->getOperand(3))->getZExtValue();
+                std::string loc = file + ":" + std::to_string(line);
+                auto arg = annotationArg(entry->getOperand(4));
+                if (!GV || kind.rfind("mcc51.", 0) != 0) continue;
+                auto *F = dyn_cast<Function>(GV);
+                auto *V = dyn_cast<GlobalVariable>(GV);
+                if (kind == "mcc51.at" && V && arg) {
+                    if (*arg < 0 || *arg > 0xffff) {
+                        error(loc, "__at address out of range");
+                        continue;
+                    }
+                    absolute.push_back({V, uint32_t(*arg)});
+                } else if (kind == "mcc51.interrupt" && F && arg) {
+                    if (*arg < 0 || *arg > 31) error(loc, "interrupt number out of range");
+                    F->addFnAttr(kAttrInterrupt, std::to_string(*arg));
+                } else if (kind == "mcc51.using" && F && arg) {
+                    if (*arg < 0 || *arg > 3) error(loc, "register bank out of range");
+                    F->addFnAttr(kAttrUsing, std::to_string(*arg));
+                } else if (kind == "mcc51.critical" && F) {
+                    F->addFnAttr(kAttrCritical);
+                } else if (kind == "mcc51.unsupported.banked") {
+                    error(loc, "__banked functions are not supported");
+                } else {
+                    error(loc, "malformed " + kind + " annotation");
+                }
+            }
+        }
+        ann->eraseFromParent();
+    }
+    // Annotation strings and argument structs are now unused.
+    for (GlobalVariable &GV : make_early_inc_range(M.globals()))
+        if (GV.getSection() == "llvm.metadata" && GV.use_empty()) GV.eraseFromParent();
+
+    // Absolute objects carry their address and no storage. External ones keep
+    // their name so declarations in several units merge. Unit-local ones are
+    // renamed apart. Initialized absolute objects are not supported yet.
+    std::vector<Metadata *> unitAbs;
+    for (auto [V, addr] : absolute) {
+        unsigned as = V->getAddressSpace();
+        std::string cname = V->getName().str();
+        std::string loc = unit + ": '" + cname + "'";
+        if (as == AS_GENERIC || as == AS_PROGRAM) {
+            error(loc, "__at needs a memory space qualifier");
+            continue;
+        }
+        if (V->hasInitializer() && !V->getInitializer()->isNullValue()) {
+            error(loc, "initialized __at objects are not supported");
+            continue;
+        }
+        unitAbs.push_back(MDNode::get(ctx, {MDString::get(ctx, cname),
+                                            ConstantAsMetadata::get(ConstantInt::get(Type::getInt32Ty(ctx), as)),
+                                            ConstantAsMetadata::get(ConstantInt::get(Type::getInt32Ty(ctx), addr))}));
+        std::string key = V->hasLocalLinkage() ? cname + ".abs" + std::to_string(index) : cname;
+        auto [it, fresh] = absolute_.try_emplace(key, Abs{as, addr, loc});
+        if (!fresh && (it->second.as != as || it->second.addr != addr)) {
+            error(loc, "conflicting __at placement, previously " + it->second.loc);
+            continue;
+        }
+        V->setInitializer(nullptr);
+        V->setLinkage(GlobalValue::ExternalLinkage);
+        V->setMetadata(kMDUnit, nullptr);
+        V->setMetadata(kMDAt, mdInt(ctx, addr));
+        V->setMetadata(kMDCName, mdString(ctx, cname));
+        V->setName(key);
+    }
+
+    // Symbols named in inline asm must survive and keep their storage.
+    StringSet<> asmRefs;
+    for (Function &F : M)
+        for (Instruction &I : instructions(F))
+            if (auto *CB = dyn_cast<CallBase>(&I))
+                if (auto *IA = dyn_cast<InlineAsm>(CB->getCalledOperand())) {
+                    std::string text = IA->getAsmString().str();
+                    asmSymbols(text, asmRefs);
+                }
+    std::vector<Metadata *> unitRefs;
+    for (auto &entry : asmRefs) {
+        StringRef name = entry.getKey();
+        GlobalValue *GV = M.getNamedValue(name);
+        if (!GV) continue; // an equate, register or label
+        if (auto *GO = dyn_cast<GlobalObject>(GV)) {
+            if (GO->getMetadata(kMDAt)) continue; // emitted as an equate
+            if (auto *F = dyn_cast<Function>(GO)) F->addFnAttr(kAttrAsmRef);
+            else GO->setMetadata(kAttrAsmRef, MDNode::get(ctx, {}));
+            appendToCompilerUsed(M, {GO});
+            unitRefs.push_back(MDString::get(ctx, name));
+        }
+    }
+
+    NamedMDNode *units = M.getOrInsertNamedMetadata(kMDUnits);
+    units->addOperand(MDNode::get(ctx, {MDString::get(ctx, unit), MDNode::get(ctx, unitAbs),
+                                        MDNode::get(ctx, unitRefs)}));
+
+    // __critical cleanups pass the saved flag by address. Pass the value so
+    // SROA can keep it in a register.
+    if (Function *exitFn = M.getFunction(kCriticalExit)) {
+        FunctionCallee restore = M.getOrInsertFunction(
+            kCriticalRestore, FunctionType::get(Type::getVoidTy(ctx), {Type::getInt8Ty(ctx)}, false));
+        for (User *U : make_early_inc_range(exitFn->users())) {
+            auto *CI = dyn_cast<CallInst>(U);
+            if (!CI || CI->getCalledFunction() != exitFn) continue;
+            IRBuilder<> B(CI);
+            Value *saved = B.CreateLoad(B.getInt8Ty(), CI->getArgOperand(0), true);
+            CallInst *R = B.CreateCall(restore, {saved});
+            R->setDebugLoc(CI->getDebugLoc());
+            CI->eraseFromParent();
+        }
+        if (exitFn->use_empty()) exitFn->eraseFromParent();
+    }
+    return errors_ == before;
+}
+
+std::unique_ptr<Module> Program::parse(const std::string &path) {
+    auto buf = MemoryBuffer::getFile(path);
+    if (!buf) {
+        error(path, "cannot read: " + buf.getError().message());
+        return nullptr;
+    }
+    auto mod = parseBitcodeFile((*buf)->getMemBufferRef(), ctx_);
+    if (!mod) {
+        error(path, "invalid bitcode: " + toString(mod.takeError()));
+        return nullptr;
+    }
+    return std::move(*mod);
+}
+
+bool Program::load(const ProgramOptions &opts) {
+    module_ = std::make_unique<Module>("mcc51.program", ctx_);
+    Linker linker(*module_);
+    unsigned index = 0;
+    for (const std::string &path : opts.inputs) {
+        auto mod = parse(path);
+        if (!mod) continue;
+        std::string unit = path;
+        if (StringRef(unit).ends_with(".bc")) unit.resize(unit.size() - 3);
+        if (!normalizeUnit(*mod, unit, index++)) continue;
+        if (module_->getDataLayout().isDefault()) {
+            module_->setDataLayout(mod->getDataLayout());
+            module_->setTargetTriple(mod->getTargetTriple());
+        }
+        if (linker.linkInModule(std::move(mod))) error(path, "link failed");
+    }
+    if (errors_) return false;
+
+    // Runtime modules: pull in those that define a needed symbol, and what
+    // they need in turn. Link each once so their statics are not duplicated.
+    // Their definitions are weak so a program can supply its own.
+    std::string runtimeDir = opts.runtimeDir;
+    std::map<std::string, std::unique_ptr<Module>> runtime;
+    std::error_code ec;
+    for (sys::fs::directory_iterator it(runtimeDir, ec), end; it != end && !ec; it.increment(ec))
+        if (StringRef(it->path()).ends_with(".bc"))
+            if (auto mod = parse(it->path())) runtime[it->path()] = std::move(mod);
+    auto undefinedIn = [](Module &M, StringSet<> &out) {
+        for (Function &F : M)
+            if (F.isDeclaration() && !F.isIntrinsic() && !F.use_empty()) out.insert(F.getName());
+        for (GlobalVariable &GV : M.globals())
+            if (GV.isDeclaration() && !GV.use_empty() && !GV.getMetadata(kMDAt)) out.insert(GV.getName());
+    };
+    StringSet<> wanted;
+    undefinedIn(*module_, wanted);
+    std::vector<std::string> chosen;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto &[path, mod] : runtime) {
+            if (std::find(chosen.begin(), chosen.end(), path) != chosen.end()) continue;
+            bool provides = false;
+            for (GlobalValue &GV : mod->global_values())
+                if (!GV.isDeclaration() && !GV.hasLocalLinkage() && wanted.contains(GV.getName())) provides = true;
+            if (!provides) continue;
+            chosen.push_back(path);
+            undefinedIn(*mod, wanted);
+            changed = true;
+        }
+    }
+    std::string unitDir = commonDirectory(opts.inputs) + "/mcc51rt/";
+    for (const std::string &path : chosen) {
+        auto mod = std::move(runtime[path]);
+        for (GlobalValue &GV : mod->global_values())
+            if (!GV.isDeclaration() && GV.hasExternalLinkage()) GV.setLinkage(GlobalValue::WeakAnyLinkage);
+        std::string unit = unitDir + sys::path::stem(path).str();
+        if (!normalizeUnit(*mod, unit, index++)) continue;
+        if (linker.linkInModule(std::move(mod))) error(path, "link failed");
+    }
+    return errors_ == 0;
+}
+
+std::string commonDirectory(const std::vector<std::string> &paths) {
+    if (paths.empty()) return ".";
+    std::string common = sys::path::parent_path(paths.front()).str();
+    for (const std::string &p : paths) {
+        while (!common.empty() && !(StringRef(p).starts_with(common + "/"))) common = sys::path::parent_path(common).str();
+    }
+    return common.empty() ? "." : common;
+}
+
+void Program::internalize() {
+    Module &M = *module_;
+    // Roots: main, interrupt vectors and anything named from inline asm.
+    StringSet<> keep;
+    keep.insert("main");
+    for (Function &F : M)
+        if (F.hasFnAttribute(kAttrInterrupt) || F.hasFnAttribute(kAttrAsmRef)) keep.insert(F.getName());
+    for (GlobalVariable &GV : M.globals())
+        if (GV.getMetadata(kAttrAsmRef)) keep.insert(GV.getName());
+    internalizeModule(M, [&](const GlobalValue &GV) {
+        return keep.contains(GV.getName()) || GV.isDeclaration() || GV.getName().starts_with("llvm.");
+    });
+    // Roots stay alive through llvm.compiler.used; mark them so after DCE.
+    ModuleAnalysisManager MAM;
+    PassBuilder PB;
+    PB.registerModuleAnalyses(MAM);
+    GlobalDCEPass().run(M, MAM);
+}
+
+void Program::prepare() {}
+
+bool Program::optimize(const std::string &pipeline) {
+    LoopAnalysisManager LAM;
+    FunctionAnalysisManager FAM;
+    CGSCCAnalysisManager CGAM;
+    ModuleAnalysisManager MAM;
+    PassBuilder PB;
+    PB.registerModuleAnalyses(MAM);
+    PB.registerCGSCCAnalyses(CGAM);
+    PB.registerFunctionAnalyses(FAM);
+    PB.registerLoopAnalyses(LAM);
+    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+    ModulePassManager MPM;
+    if (auto err = PB.parsePassPipeline(MPM, pipeline.empty() ? kDefaultPipeline : pipeline)) {
+        errs() << "mcc51: invalid pass pipeline: " << toString(std::move(err)) << "\n";
+        return false;
+    }
+    MPM.run(*module_, MAM);
+    return true;
+}
+
+bool Program::verify(bool final) {
+    Module &M = *module_;
+    unsigned before = errors_;
+    std::string text;
+    raw_string_ostream os(text);
+    if (verifyModule(M, &os)) {
+        error("mcc51.program", "invalid IR: " + text);
+        return false;
+    }
+    if (!final) return true;
+    static const StringSet<> runtime = {kCriticalEnter, kCriticalRestore};
+    std::map<std::string, std::vector<std::string>> undefined;
+    for (Function &F : M) {
+        if (F.isDeclaration()) {
+            if (F.isIntrinsic() || F.use_empty() || runtime.contains(F.getName())) continue;
+            for (User *U : F.users())
+                if (auto *I = dyn_cast<Instruction>(U))
+                    undefined[F.getName().str()].push_back(where(*I));
+            continue;
+        }
+        if (F.isVarArg()) error(where(F), "variadic function definitions are not supported: " + F.getName().str());
+        for (Instruction &I : instructions(F)) {
+            if (I.getType()->isFloatingPointTy() || isa<FPMathOperator>(&I)) {
+                error(where(I), "floating-point arithmetic is not supported");
+                continue;
+            }
+            if (auto *AI = dyn_cast<AllocaInst>(&I))
+                if (!AI->isStaticAlloca()) error(where(I), "variable-length arrays are not supported");
+            if (auto *CB = dyn_cast<CallBase>(&I)) {
+                if (Function *callee = CB->getCalledFunction(); callee && callee->isVarArg() &&
+                                                               !callee->isDeclaration())
+                    error(where(I), "calls to variadic functions are not supported");
+            }
+            auto checkPtr = [&](Value *P, bool store) {
+                unsigned as = P->getType()->getPointerAddressSpace();
+                if (!isKnownAddrSpace(as)) error(where(I), "unknown address space " + std::to_string(as));
+                else if (as == AS_PDATA) error(where(I), "__pdata is not supported");
+                else if (store && as == AS_CODE) error(where(I), "store to __code memory");
+            };
+            if (auto *LI = dyn_cast<LoadInst>(&I)) checkPtr(LI->getPointerOperand(), false);
+            if (auto *SI = dyn_cast<StoreInst>(&I)) checkPtr(SI->getPointerOperand(), true);
+            if (isa<AtomicRMWInst>(&I) || isa<AtomicCmpXchgInst>(&I) || isa<FenceInst>(&I))
+                error(where(I), "atomic operations are not supported");
+        }
+    }
+    for (GlobalVariable &GV : M.globals()) {
+        if (GV.getName().starts_with("llvm.")) continue;
+        unsigned as = GV.getAddressSpace();
+        if (as == AS_PDATA) error(where(GV), "__pdata is not supported");
+        if (!isKnownAddrSpace(as)) error(where(GV), "unknown address space");
+        if (GV.getValueType()->isFloatingPointTy()) error(where(GV), "floating-point objects are not supported");
+    }
+    for (auto &[name, sites] : undefined) {
+        std::string msg = "undefined reference to '" + name + "'";
+        if (sites.size() > 1) msg += " (and " + std::to_string(sites.size() - 1) + " more)";
+        error(sites.front(), msg);
+    }
+    return errors_ == before;
+}
+
+} // namespace mcc51

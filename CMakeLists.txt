@@ -31,6 +31,7 @@ add_executable(mcc51
   src/Driver.cpp
   src/Frontend.cpp
   src/Link.cpp
+  src/Program.cpp
 )
 target_include_directories(mcc51 PRIVATE src ${CMAKE_BINARY_DIR}/generated ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(mcc51 PRIVATE ${LLVM_DEFINITIONS_LIST})
@@ -38,3 +39,20 @@ target_link_libraries(mcc51 PRIVATE LLVM)
 
 enable_testing()
 add_subdirectory(tests)
+
+# Runtime library: C sources compiled by mcc51 itself. mcc51 link pulls in
+# the modules a program needs, each exactly once.
+file(GLOB MCC51_RUNTIME_C CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/runtime/lib/*.c)
+file(GLOB MCC51_RUNTIME_H CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/runtime/include/*.h
+     ${CMAKE_SOURCE_DIR}/runtime/include/mcc51/*.h)
+set(MCC51_RUNTIME_BC)
+foreach(src ${MCC51_RUNTIME_C})
+  get_filename_component(name ${src} NAME_WE)
+  set(bc ${CMAKE_BINARY_DIR}/runtime/${name}.bc)
+  add_custom_command(OUTPUT ${bc}
+    COMMAND mcc51 -c ${src} -o ${bc}
+    DEPENDS mcc51 ${src} ${MCC51_RUNTIME_H}
+    COMMENT "mcc51 runtime ${name}.c")
+  list(APPEND MCC51_RUNTIME_BC ${bc})
+endforeach()
+add_custom_target(runtime ALL DEPENDS ${MCC51_RUNTIME_BC})

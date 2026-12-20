@@ -1,0 +1,69 @@
+// Whole-program IR: load and normalize units, link, internalize, verify
+// and optimize. The code generator consumes the resulting module.
+#pragma once
+
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
+
+#include <map>
+#include <set>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace mcc51 {
+
+struct ProgramOptions {
+    std::vector<std::string> inputs; // unit bitcode files
+    std::string pipeline;            // empty: kDefaultPipeline
+    std::string runtimeDir;          // runtime bitcode modules
+    bool verbose = false;
+};
+
+extern const char *const kDefaultPipeline;
+
+// Source position of an instruction or global, "file:line" or "<unknown>".
+std::string where(const llvm::Instruction &I);
+std::string where(const llvm::GlobalValue &GV);
+
+// Longest common directory of the given paths ("." if none).
+std::string commonDirectory(const std::vector<std::string> &paths);
+
+// Unit path recorded on a global object ("" if none).
+std::string unitOf(const llvm::GlobalObject &GO);
+
+class Program {
+public:
+    explicit Program(llvm::LLVMContext &ctx) : ctx_(ctx) {}
+    // Load, normalize and link all units. Returns false after diagnostics.
+    bool load(const ProgramOptions &opts);
+    // Internalize everything except roots and delete unreachable code.
+    void internalize();
+    // Lower SDCC hooks and recognised runtime calls before optimization.
+    void prepare();
+    bool optimize(const std::string &pipeline);
+    // Check IR validity. With final, also check that the module uses only
+    // constructs the backend supports and that every reference resolves.
+    bool verify(bool final);
+    llvm::Module &module() { return *module_; }
+    unsigned errors() const { return errors_; }
+
+private:
+    std::unique_ptr<llvm::Module> parse(const std::string &path);
+    bool normalizeUnit(llvm::Module &M, const std::string &unit, unsigned index);
+    void error(const std::string &loc, const std::string &msg);
+
+    llvm::LLVMContext &ctx_;
+    std::unique_ptr<llvm::Module> module_;
+    unsigned errors_ = 0;
+    std::set<std::string> reported_;
+    // Absolute objects by name: address space and address, for consistency.
+    struct Abs {
+        unsigned as;
+        uint32_t addr;
+        std::string loc;
+    };
+    std::map<std::string, Abs> absolute_;
+};
+
+} // namespace mcc51
