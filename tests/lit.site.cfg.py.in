@@ -1,0 +1,4 @@
+config.mcc51 = "@CMAKE_BINARY_DIR@/mcc51"
+config.llvm_tools_dir = "@LLVM_TOOLS_BINARY_DIR@"
+config.mcc51_src = "@CMAKE_SOURCE_DIR@"
+lit_config.load_config(config, "@CMAKE_CURRENT_SOURCE_DIR@/lit.cfg.py")
