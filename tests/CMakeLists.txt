@@ -4,7 +4,7 @@ configure_file(lit.site.cfg.py.in ${CMAKE_CURRENT_BINARY_DIR}/lit.site.cfg.py @O
 add_test(NAME lit COMMAND ${LIT} -sv ${CMAKE_CURRENT_BINARY_DIR})
 add_custom_target(check COMMAND ${LIT} -sv ${CMAKE_CURRENT_BINARY_DIR} DEPENDS mcc51 runtime USES_TERMINAL)
 
-# Not part of check: about ten minutes on 14 cores.
+# Not part of check: about 16 minutes with 11 jobs. The default is half the cores.
 set(MCC51_GENERATED_SEEDS 1-4000 CACHE STRING "Seeds of the programs check-generated runs")
 add_custom_target(check-generated
     COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/generated/check.py
