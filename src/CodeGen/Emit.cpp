@@ -23,6 +23,7 @@ struct ROp {
     std::string direct;    // direct-address spelling when kind == Rn (or B)
     int reg = -1;          // Rn number
     int label = -1;
+    bool slot = false;     // a frame byte, which only this function accesses
 };
 
 const char *opName(Op op) {
@@ -104,6 +105,7 @@ private:
                 r.direct = direct(rnAddr(l.index));
             } else {
                 r.kind = RK::Dir;
+                r.slot = true;
                 r.text = direct(int(MF.slotBase + l.index));
             }
             return r;
@@ -193,7 +195,8 @@ void FunctionEmitter::emitMove(const ROp &d, const ROp &s) {
         }
     };
     if (d.kind == RK::Rn && s.kind == RK::Rn && d.reg == s.reg) return;
-    if (d.kind == RK::Dir && s.kind == RK::Dir && d.text == s.text) return;
+    // A device register or volatile object moved to itself is still accessed.
+    if (d.kind == RK::Dir && s.kind == RK::Dir && d.slot && s.slot && d.text == s.text) return;
     if (d.kind == RK::A && s.kind == RK::A) return;
     if (d.kind == RK::Rn && s.kind == RK::Rn) {
         add(op + d.text + "," + s.direct, 2);
