@@ -32,13 +32,18 @@ std::string commonDirectory(const std::vector<std::string> &paths);
 // Unit path recorded on a global object ("" if none).
 std::string unitOf(const llvm::GlobalObject &GO);
 
+// Multiplications by constants with at most this many set bits are
+// expanded into shifts and adds by the selector, not runtime calls.
+constexpr unsigned kSparseFactorBits = 3;
+bool isSparseFactor(const llvm::Value *V);
+
 class Program {
 public:
     explicit Program(llvm::LLVMContext &ctx) : ctx_(ctx) {}
     // Load, normalize and link all units. Returns false after diagnostics.
     bool load(const ProgramOptions &opts);
     // Internalize everything except roots and delete unreachable code.
-    void internalize();
+    void internalize(bool keepHelpers = false);
     // Lower SDCC hooks and recognised runtime calls before optimization.
     void prepare();
     bool optimize(const std::string &pipeline);
@@ -55,6 +60,7 @@ private:
     std::unique_ptr<llvm::Module> parse(const std::string &path);
     bool normalizeUnit(llvm::Module &M, const std::string &unit, unsigned index);
     bool linkRuntime();
+    bool lowerOps();
     void error(const std::string &loc, const std::string &msg);
 
     llvm::LLVMContext &ctx_;

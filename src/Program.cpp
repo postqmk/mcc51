@@ -339,7 +339,12 @@ bool Program::linkRuntime() {
 // Replace operations the backend leaves to the runtime with calls:
 // division and remainder (except unsigned 8-bit, which DIV AB does) and
 // multiplication wider than 16 bits.
-bool Program::lowerLibcalls(const std::string &pipeline) {
+bool isSparseFactor(const Value *V) {
+    auto *CI = dyn_cast<ConstantInt>(V);
+    return CI && CI->getValue().popcount() <= kSparseFactorBits;
+}
+
+bool Program::lowerOps() {
     Module &M = *module_;
     bool lowered = false;
     for (Function &F : M)
@@ -354,7 +359,11 @@ bool Program::lowerLibcalls(const std::string &pipeline) {
             case Instruction::URem: op = "urem"; break;
             case Instruction::SDiv: op = "sdiv"; isSigned = true; break;
             case Instruction::SRem: op = "srem"; isSigned = true; break;
-            case Instruction::Mul: op = w > 16 ? "mul" : nullptr; break;
+            case Instruction::Mul:
+                // The selector expands sparse constant factors into shifts and adds.
+                op = w > 16 && !isSparseFactor(BO->getOperand(0)) && !isSparseFactor(BO->getOperand(1)) ? "mul"
+                                                                                                       : nullptr;
+                break;
             default: break;
             }
             if (!op || (w <= 8 && !isSigned && BO->getOpcode() != Instruction::Mul)) continue;
@@ -374,13 +383,25 @@ bool Program::lowerLibcalls(const std::string &pipeline) {
             BO->eraseFromParent();
             lowered = true;
         }
-    if (!lowered) return errors_ == 0;
+    return lowered;
+}
+
+bool Program::lowerLibcalls(const std::string &pipeline) {
+    if (!lowerOps()) return errors_ == 0;
     if (!linkRuntime()) {
         error("mcc51", "runtime helpers for division or 32-bit multiplication are missing");
         return false;
     }
-    internalize();
-    return optimize(pipeline) && errors_ == 0;
+    // Keep the helpers external while optimizing so their arguments are not
+    // propagated into them: a constant operand would let instcombine form
+    // the very operation the helper implements.
+    internalize(true);
+    if (!optimize(pipeline)) return false;
+    // Optimization may have formed new operations; lower those without
+    // optimizing again.
+    if (lowerOps()) linkRuntime();
+    internalize(false);
+    return errors_ == 0;
 }
 
 std::string commonDirectory(const std::vector<std::string> &paths) {
@@ -392,11 +413,14 @@ std::string commonDirectory(const std::vector<std::string> &paths) {
     return common.empty() ? "." : common;
 }
 
-void Program::internalize() {
+void Program::internalize(bool keepHelpers) {
     Module &M = *module_;
     // Roots: main, interrupt vectors and anything named from inline asm.
     StringSet<> keep;
     keep.insert("main");
+    if (keepHelpers)
+        for (Function &F : M)
+            if (F.getName().starts_with("__mcc51_") && !F.isDeclaration()) keep.insert(F.getName());
     for (Function &F : M)
         if (F.hasFnAttribute(kAttrInterrupt) || F.hasFnAttribute(kAttrAsmRef)) keep.insert(F.getName());
     for (GlobalVariable &GV : M.globals())

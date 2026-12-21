@@ -1,0 +1,7 @@
+Check that the execution tests catch a broken code generation rule: with
+the carry dropped between bytes of additions, the arithmetic corpus must
+fail, while the same build without the fault passes.
+
+RUN: env MCC51_FAULT=addc %run %S/arith.c > %t.fault || true
+RUN: not FileCheck %S/arith.c < %t.fault
+RUN: %run %S/arith.c | FileCheck %S/arith.c

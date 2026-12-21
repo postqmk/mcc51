@@ -11,6 +11,8 @@
 #include <llvm/IR/Operator.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include <cstdlib>
+
 using namespace llvm;
 using mcc51::mir::bit;
 using mcc51::mir::Inst;
@@ -44,6 +46,21 @@ struct Addr {
     Operand lo, hi; // *Ptr: pointer bytes (physical for Xram/Code/Idata, generic otherwise)
     bool genericXram = false; // XramPtr from a generic pointer: high byte needs +0x40
 };
+
+// Byte offset and type of an extractvalue/insertvalue element.
+static std::pair<unsigned, Type *> aggregateElement(const DataLayout &DL, Type *T, ArrayRef<unsigned> idx) {
+    unsigned off = 0;
+    for (unsigned i : idx) {
+        if (auto *ST = dyn_cast<StructType>(T)) {
+            off += unsigned(DL.getStructLayout(ST)->getElementOffset(i).getFixedValue());
+            T = ST->getElementType(i);
+        } else {
+            T = T->isArrayTy() ? T->getArrayElementType() : cast<VectorType>(T)->getElementType();
+            off += i * unsigned(DL.getTypeAllocSize(T).getFixedValue());
+        }
+    }
+    return {off, T};
+}
 
 class Selector {
 public:
@@ -241,6 +258,17 @@ Operand Selector::byteOf(const Value *V, unsigned i) {
         return Operand::imm(int(v.extractBitsAsZExtValue(std::min(8u, v.getBitWidth() - i * 8), i * 8)));
     }
     if (isa<UndefValue>(V) || isa<PoisonValue>(V) || isa<ConstantAggregateZero>(V)) return Operand::imm(0);
+    if (auto *K = dyn_cast<Constant>(V); K && K->getType()->isAggregateType()) {
+        // Find the element that holds byte i.
+        Type *T = K->getType();
+        unsigned n = T->isStructTy() ? T->getStructNumElements() : unsigned(T->getArrayNumElements());
+        for (unsigned e = 0; e < n; ++e) {
+            auto [off, ET] = aggregateElement(DL, T, {e});
+            unsigned size = unsigned(DL.getTypeAllocSize(ET).getFixedValue());
+            if (i >= off && i < off + size) return byteOf(K->getAggregateElement(e), i - off);
+        }
+        return Operand::imm(0); // padding
+    }
     if (auto *K = dyn_cast<Constant>(V)) {
         if (K->getType()->isPointerTy() || isa<ConstantExpr>(K)) {
             PtrConst p;
@@ -395,6 +423,21 @@ void Selector::select(Instruction &I) {
         return selectCall(cast<CallInst>(I));
     case Instruction::Alloca:
         return; // frame offset, see byteOf
+    case Instruction::ExtractValue: {
+        auto &EV = cast<ExtractValueInst>(I);
+        unsigned off = aggregateElement(DL, EV.getAggregateOperand()->getType(), EV.getIndices()).first;
+        for (unsigned i = 0, n = sizeOf(&I); i < n; ++i) copy(dst(&I, i), byteOf(EV.getAggregateOperand(), off + i));
+        return;
+    }
+    case Instruction::InsertValue: {
+        auto &IV = cast<InsertValueInst>(I);
+        auto [off, ET] = aggregateElement(DL, IV.getType(), IV.getIndices());
+        unsigned size = unsigned(DL.getTypeStoreSize(ET).getFixedValue());
+        for (unsigned i = 0, n = sizeOf(&I); i < n; ++i)
+            copy(dst(&I, i), i >= off && i < off + size ? byteOf(IV.getInsertedValueOperand(), i - off)
+                                                        : byteOf(IV.getAggregateOperand(), i));
+        return;
+    }
     case Instruction::Freeze: {
         unsigned n = sizeOf(&I);
         for (unsigned i = 0; i < n; ++i) copy(dst(&I, i), byteOf(I.getOperand(0), i));
@@ -403,6 +446,16 @@ void Selector::select(Instruction &I) {
     default:
         fail(std::string("unsupported instruction: ") + I.getOpcodeName());
     }
+}
+
+// Deliberate miscompilation for checking that the execution tests notice:
+// MCC51_FAULT=addc drops the carry between bytes of additions.
+static bool faultAddc() {
+    static const bool on = [] {
+        const char *f = getenv("MCC51_FAULT");
+        return f && std::string(f) == "addc";
+    }();
+    return on;
 }
 
 void Selector::selectBinary(BinaryOperator &I) {
@@ -421,7 +474,7 @@ void Selector::selectBinary(BinaryOperator &I) {
         if (sub && i < n) emit(Op::CLR, Operand::reg(CY));
         for (unsigned k = i; k < n; ++k) {
             toA(x, k);
-            Op op = sub ? Op::SUBB : (k == i ? Op::ADD : Op::ADDC);
+            Op op = sub ? Op::SUBB : (k == i || faultAddc() ? Op::ADD : Op::ADDC);
             emit(op, Operand::reg(A), byteOf(y, k));
             fromA(dst(&I, k));
         }
@@ -477,6 +530,54 @@ void Selector::selectMul(BinaryOperator &I) {
         emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
         emit(Op::ADD, Operand::reg(A), Operand::vreg(t));
         fromA(dst(&I, 1));
+        return;
+    }
+    Value *cx = x, *cy = y;
+    if (isa<ConstantInt>(cx)) std::swap(cx, cy);
+    if (n > 2 && isSparseFactor(cy)) {
+        // Sum of shifted copies, one per set bit of the factor.
+        APInt k = cast<ConstantInt>(cy)->getValue();
+        std::vector<Operand> acc;
+        for (unsigned i = 0; i < n; ++i) acc.push_back(Operand::imm(0));
+        std::vector<Operand> cur;
+        for (unsigned i = 0; i < n; ++i) cur.push_back(byteOf(cx, i));
+        unsigned shifted = 0;
+        bool first = true;
+        for (unsigned b = 0; b < n * 8; ++b) {
+            if (!k[b]) continue;
+            // cur := x << b, from the previous shift.
+            unsigned by = b - shifted;
+            shifted = b;
+            if (by) {
+                std::vector<Operand> next;
+                for (unsigned i = 0; i < n; ++i) next.push_back(Operand::vreg(MF.newVReg()));
+                unsigned bytes = by / 8, bits = by % 8;
+                for (unsigned i = n; i-- > 0;) copy(next[i], i >= bytes ? cur[i - bytes] : Operand::imm(0));
+                for (unsigned r = 0; r < bits; ++r)
+                    for (unsigned i = bytes; i < n; ++i) {
+                        movA(next[i]);
+                        if (i == bytes) emit(Op::ADD, Operand::reg(A), Operand::reg(A));
+                        else emit(Op::RLC, Operand::reg(A));
+                        fromA(next[i]);
+                    }
+                cur = next;
+            }
+            if (first) {
+                for (unsigned i = 0; i < n; ++i) {
+                    acc[i] = Operand::vreg(MF.newVReg());
+                    copy(acc[i], cur[i]);
+                }
+                first = false;
+                continue;
+            }
+            unsigned low = b / 8; // bytes of cur below this are zero
+            for (unsigned i = low; i < n; ++i) {
+                movA(acc[i]);
+                emit(i == low ? Op::ADD : Op::ADDC, Operand::reg(A), cur[i]);
+                fromA(acc[i]);
+            }
+        }
+        for (unsigned i = 0; i < n; ++i) copy(dst(&I, i), acc[i]);
         return;
     }
     if (n == 4) {
