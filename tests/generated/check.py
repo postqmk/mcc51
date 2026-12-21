@@ -6,7 +6,7 @@
 
 Each program is linked with every pipeline in --modes and must print what
 progen.py's interpreter predicts. A failing program is saved under --out.
-A program that does not fit internal RAM is counted, not failed.
+A program that does not fit internal RAM or flash is counted, not failed.
 """
 import argparse
 import concurrent.futures
@@ -25,7 +25,7 @@ from run import simulate  # noqa: E402
 
 MODES = {"release": [], "reduced": ["--pipeline", "globaldce"], "nopeep": ["--no-peephole"]}
 LIMIT = 100000000  # cycles. Most programs need about 100,000, slow ones with a busy timer 50 million.
-FULL = re.compile(r"past the end of internal RAM|past the direct RAM limit|do not fit|does not fit")
+FULL = re.compile(r"past the end of internal RAM|past the direct RAM limit|do not fit|does not fit|Insufficient ROM")
 
 
 def attempt(args, source, expected, modes, limit=LIMIT):

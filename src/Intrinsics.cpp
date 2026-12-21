@@ -1,5 +1,6 @@
 // Expansion of LLVM integer intrinsics into plain operations.
 #include "Intrinsics.h"
+#include "Program.h"
 
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InstIterator.h>
@@ -49,24 +50,51 @@ Value *countOnes(IRBuilder<> &B, Value *x) {
     return sum;
 }
 
+// The product modulo 2^64 of two i64 below 2^33, from 32-bit products of
+// 16-bit halves.
+Value *product33(IRBuilder<> &B, Value *a, Value *b) {
+    Type *T = B.getInt64Ty();
+    auto half = [&](Value *v, unsigned at) {
+        return B.CreateZExt(B.CreateTrunc(B.CreateLShr(v, at), B.getInt16Ty()), B.getInt32Ty());
+    };
+    auto term = [&](Value *u, Value *v, unsigned at) { return B.CreateShl(B.CreateZExt(B.CreateMul(u, v), T), at); };
+    // Bit 32 of u times v. Its own product with bit 32 of v is a multiple of 2^64.
+    auto top = [&](Value *u, Value *v) {
+        return B.CreateSelect(B.CreateICmpUGT(u, B.getInt64(0xffffffff)), B.CreateShl(v, 32), B.getInt64(0));
+    };
+    Value *al = half(a, 0), *ah = half(a, 16), *bl = half(b, 0), *bh = half(b, 16);
+    Value *p = B.CreateAdd(term(al, bl, 0), B.CreateAdd(term(al, bh, 16), term(ah, bl, 16)));
+    return B.CreateAdd(B.CreateAdd(p, term(ah, bh, 32)), B.CreateAdd(top(a, b), top(b, a)));
+}
+
 } // namespace
 
 bool expandMulOverflow(Function &F) {
     bool changed = false;
-    for (IntrinsicInst *II : intrinsicsIn(F)) {
+    std::vector<IntrinsicInst *> work = intrinsicsIn(F);
+    for (size_t k = 0; k < work.size(); ++k) {
+        IntrinsicInst *II = work[k];
         bool isSigned = II->getIntrinsicID() == Intrinsic::smul_with_overflow;
         if (!isSigned && II->getIntrinsicID() != Intrinsic::umul_with_overflow) continue;
         Value *x = II->getArgOperand(0), *y = II->getArgOperand(1);
         unsigned w = x->getType()->getIntegerBitWidth();
         IRBuilder<> B(II);
+        auto extend = [&](Value *v, Type *T) { return isSigned ? B.CreateSExt(v, T) : B.CreateZExt(v, T); };
         Value *r, *o;
-        if (w <= 16) {
+        if (w > 16 && w < 32) {
+            // Clang needs i17 for int16_t times int16_t into uint16_t.
+            // Checked again as a 32-bit product, which is expanded next.
+            Value *p = B.CreateIntrinsic(II->getIntrinsicID(), {B.getInt32Ty()}, {extend(x, B.getInt32Ty()), extend(y, B.getInt32Ty())});
+            work.push_back(cast<IntrinsicInst>(p));
+            Value *v = B.CreateExtractValue(p, 0);
+            r = B.CreateTrunc(v, x->getType());
+            o = B.CreateOr(B.CreateExtractValue(p, 1), B.CreateICmpNE(extend(r, B.getInt32Ty()), v));
+        } else if (w <= 16) {
             // The exact product fits twice the width.
             Type *T = B.getIntNTy(2 * w);
-            auto ext = [&](Value *v) { return isSigned ? B.CreateSExt(v, T) : B.CreateZExt(v, T); };
-            Value *p = B.CreateMul(ext(x), ext(y));
+            Value *p = B.CreateMul(extend(x, T), extend(y, T));
             r = B.CreateTrunc(p, x->getType());
-            o = B.CreateICmpNE(ext(r), p);
+            o = B.CreateICmpNE(extend(r, T), p);
         } else if (w == 32) {
             Value *a = x, *b = y;
             Value *zero = B.getInt32(0);
@@ -90,10 +118,39 @@ bool expandMulOverflow(Function &F) {
                 o = B.CreateOr(o, B.CreateICmpUGT(r, limit));
                 r = B.CreateSelect(neg, B.CreateNeg(r), r);
             }
+        } else if (w == 33) {
+            // And i33 for int32_t times int32_t into uint32_t. The product of
+            // the magnitudes modulo 2^64 is exact unless one is at least 2^32
+            // and the other exceeds 1, and that overflows.
+            Type *T = B.getInt64Ty();
+            Value *a = extend(x, T), *b = extend(y, T), *zero = B.getInt64(0), *neg = B.getFalse();
+            if (isSigned) {
+                neg = B.CreateICmpSLT(B.CreateXor(a, b), zero);
+                a = B.CreateSelect(B.CreateICmpSLT(a, zero), B.CreateNeg(a), a);
+                b = B.CreateSelect(B.CreateICmpSLT(b, zero), B.CreateNeg(b), b);
+            }
+            Value *p = product33(B, a, b);
+            Value *ah = B.CreateICmpUGT(a, B.getInt64(0xffffffff)), *bh = B.CreateICmpUGT(b, B.getInt64(0xffffffff));
+            uint64_t max = isSigned ? 0xffffffff : 0x1ffffffff;
+            o = B.CreateICmpUGT(p, B.CreateAdd(B.getInt64(max), B.CreateZExt(neg, T)));
+            o = B.CreateOr(o, B.CreateAnd(ah, B.CreateICmpUGT(b, B.getInt64(1))));
+            o = B.CreateOr(o, B.CreateAnd(bh, B.CreateICmpUGT(a, B.getInt64(1))));
+            r = B.CreateTrunc(B.CreateSelect(neg, B.CreateNeg(p), p), x->getType());
         } else {
             continue; // reported as unsupported
         }
         replaceOverflow(II, r, o);
+        changed = true;
+    }
+    // The optimizer drops the check from an i33 product that always fits.
+    for (Instruction &I : make_early_inc_range(instructions(F))) {
+        if (I.getOpcode() != Instruction::Mul || !I.getType()->isIntegerTy(33)) continue;
+        if (isSparseFactor(I.getOperand(0)) || isSparseFactor(I.getOperand(1))) continue;
+        IRBuilder<> B(&I);
+        Type *T = B.getInt64Ty();
+        Value *p = product33(B, B.CreateZExt(I.getOperand(0), T), B.CreateZExt(I.getOperand(1), T));
+        I.replaceAllUsesWith(B.CreateTrunc(p, I.getType()));
+        I.eraseFromParent();
         changed = true;
     }
     return changed;

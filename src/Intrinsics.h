@@ -6,7 +6,8 @@ class Function;
 }
 
 namespace mcc51 {
-// Expand multiplications with an overflow check, up to 32 bits. The result
+// Expand multiplications with an overflow check, up to 33 bits, and plain
+// ones of 33 bits, which an unneeded check leaves behind. The result
 // can hold 32-bit multiplications, so run this before those become helper
 // calls. Returns true if the function changed.
 bool expandMulOverflow(llvm::Function &F);

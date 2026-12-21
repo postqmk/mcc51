@@ -1,0 +1,6 @@
+Integer operations at widths C does not have, as LLVM IR.
+The check-generated target covers more widths.
+
+RUN: python3 %S/widths.py %tools -j 2 15 17 | FileCheck %s
+CHECK-NOT: FAIL
+CHECK: all operations agree on 2 widths

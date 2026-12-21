@@ -23,6 +23,14 @@ void main(void) {
     SHOW(sub, uint8_t, sim_hex8, s8, t8);      // CHECK: 01 fe
     SHOW(sub, uint8_t, sim_hex8, t8, s8);      // CHECK-NEXT: 00 02
     SHOW(add, uint16_t, sim_hex16, s16, t16);  // CHECK-NEXT: 01 ffff
+    SHOW(mul, uint16_t, sim_hex16, a16, b16);  // CHECK-NEXT: 01 ce80
+    SHOW(mul, uint16_t, sim_hex16, t8, b16);   // CHECK-NEXT: 01 b968
+    SHOW(mul, uint32_t, sim_hex32, s32, s32);  // CHECK-NEXT: 01 00000000
+    SHOW(mul, uint32_t, sim_hex32, s32, t32);  // CHECK-NEXT: 01 00000000
+    SHOW(mul, uint32_t, sim_hex32, t32, b16);  // CHECK-NEXT: 00 58480000
+    SHOW(mul, int32_t, sim_hex32, s32, u8);    // CHECK-NEXT: 00 ff8c0000
+    // Two int16_t always fit 33 bits: a plain multiplication and a sign test.
+    SHOW(mul, uint32_t, sim_hex32, a16, (int32_t)b16); // CHECK-NEXT: 01 fa3ece80
     SHOW(sub, uint32_t, sim_hex32, one32, t32); // CHECK-NEXT: 01 ffff0001
     sim_exit();
 }

@@ -9,4 +9,6 @@ set(MCC51_GENERATED_SEEDS 1-4000 CACHE STRING "Seeds of the programs check-gener
 add_custom_target(check-generated
     COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/generated/check.py
         --mcc51 $<TARGET_FILE:mcc51> --s51 ${MCC51_S51} ${MCC51_GENERATED_SEEDS}
+    COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/generated/widths.py
+        --mcc51 $<TARGET_FILE:mcc51> --s51 ${MCC51_S51}
     DEPENDS mcc51 runtime USES_TERMINAL VERBATIM)

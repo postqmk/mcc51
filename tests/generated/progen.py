@@ -175,7 +175,7 @@ def stmts(body, pad):
             line = f"{k[0]} = ({cname(s.kids[0].t)}){f}({', '.join(args)});"
         elif s.kind == "overflow":
             t = cname(s.t)
-            line = (f"{{\n{i}{t} r;\n{i}{k[0]} = __builtin_{s.op}_overflow(({t}){k[2]}, ({t}){k[3]}, &r);\n"
+            line = (f"{{\n{i}{t} r;\n{i}{k[0]} = __builtin_{s.op}_overflow(({cname(s.a)}){k[2]}, ({cname(s.b)}){k[3]}, &r);\n"
                     f"{i}{k[1]} = r;\n{pad}}}")
         elif s.kind == "copy":
             line = f"{s.to} = {s.source};"
@@ -413,7 +413,7 @@ class Machine:
                 name = s.func if s.table is None else self.tables[s.table][self.ev(k[s.pick], env) & 1]
                 self.store(k[0], self.call(self.funcs[name], args), env)
             elif s.kind == "overflow":
-                a, b = wrap(s.t, self.ev(k[2], env)), wrap(s.t, self.ev(k[3], env))
+                a, b = wrap(s.a, self.ev(k[2], env)), wrap(s.b, self.ev(k[3], env))
                 r = {"add": a + b, "sub": a - b, "mul": a * b}[s.op]
                 self.store(k[0], int(wrap(s.t, r) != r), env)
                 self.store(k[1], wrap(s.t, r), env)
@@ -586,8 +586,11 @@ class Generator:
             return self.call(scope)
         if kind == "overflow":
             flag, to = self.place(scope, write=True), self.place(scope, write=True)
-            return flag and to and Node(kind, r.choice(TYPES), [flag, to, self.expr(scope, 2), self.expr(scope, 2)],
-                                        op=r.choice(["add", "sub", "mul"]))
+            # Half of them mix types: Clang then computes in 9, 17 or 33 bits.
+            t = r.choice(TYPES)
+            a, b = (r.choice(TYPES), r.choice(TYPES)) if r.random() < 0.5 else (t, t)
+            return flag and to and Node(kind, t, [flag, to, self.expr(scope, 2), self.expr(scope, 2)],
+                                        op=r.choice(["add", "sub", "mul"]), a=a, b=b)
         if kind == "copy":
             structs = [g.name for g in self.p.globals if g.t is None]
             to = [g.name for g in self.p.globals if g.t is None and not g.const]
