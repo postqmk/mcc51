@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Steady-state matrix rate and press-to-EP2 latency of Sink87G builds.
 
+Reproduces the M4 to m5l timing on their archived images only. It breaks at
+matrix_task, action_exec, rgb_task_flush, protocol_pre_task and
+process_record, which those builds kept out of line. Release builds inline
+them. Measure new images with the lab's HEX-only benchmark instead
+(scripts/validate-rk87.sh runs it).
+
 Adapted from the lab's out/sink-boot/idle-tick-2026-12-20/steady.py, whose
 SH68F90 uCsim build it runs. Each argument is an archived object directory
 holding the HEX and map (scripts/archive-rk87.sh). Breakpoints come from the
