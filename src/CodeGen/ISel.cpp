@@ -782,8 +782,7 @@ void Selector::selectCast(CastInst &I) {
         for (unsigned i = 0; i < n; ++i) copy(dst(&I, i), i < m ? byteOf(x, i) : Operand::imm(0));
         return;
     case Instruction::SExt: {
-        for (unsigned i = 0; i < m; ++i) copy(dst(&I, i), byteOf(x, i));
-        if (n == m) return;
+        // A boolean is one byte holding 0 or 1, so even byte 0 changes.
         if (x->getType()->isIntegerTy(1)) {
             emit(Op::CLR, Operand::reg(CY));
             emit(Op::CLR, Operand::reg(A));
@@ -791,6 +790,8 @@ void Selector::selectCast(CastInst &I) {
             for (unsigned i = 0; i < n; ++i) fromA(dst(&I, i));
             return;
         }
+        for (unsigned i = 0; i < m; ++i) copy(dst(&I, i), byteOf(x, i));
+        if (n == m) return;
         toA(x, m - 1);
         emit(Op::RLC, Operand::reg(A));
         emit(Op::SUBB, Operand::reg(A), Operand::reg(A));
