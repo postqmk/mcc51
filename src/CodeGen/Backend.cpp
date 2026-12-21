@@ -1029,7 +1029,20 @@ bool Backend::emitProgramModule() {
 	djnz	r6,00007$
 00006$:
 )";
-    for (auto &[addr, expr] : iramInit) os << "\tmov\t" << hex(addr, 2) << ",#" << expr << "\n";
+    unsigned r0 = 0;
+    for (auto &[addr, expr] : iramInit) {
+        if (addr < 0x80) {
+            os << "\tmov\t" << hex(addr, 2) << ",#" << expr << "\n";
+            continue;
+        }
+        // Up here a direct address is a special function register.
+        if (r0 && addr == r0 + 1)
+            os << "\tinc\tr0\n";
+        else
+            os << "\tmov\tr0,#" << hex(addr, 2) << "\n";
+        os << "\tmov\t@r0,#" << expr << "\n";
+        r0 = addr;
+    }
     if (mainIdx >= 0) os << "\tlcall\t" << funcs[mainIdx].MF.name << "\n";
     os << "00008$:\n\tsjmp\t00008$\n";
 
