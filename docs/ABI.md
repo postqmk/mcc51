@@ -37,6 +37,10 @@ A generic pointer is a 16-bit value `g`:
 - `0x0001 ≤ g ≤ 0xBFFF` is CODE address `g`.
 - `0xC001 ≤ g ≤ 0xFEFF` is XRAM address `g − 0xC000`.
 
+Bits and SFRs have no pointers. When the optimizer merges accesses to
+several of them into one through a choice of addresses, the backend
+switches to one direct access per candidate (`tests/exec/bit-select.c`).
+
 An XDATA pointer becomes generic by adding 0xC0 to its high byte. A generic
 pointer becomes XDATA by adding 0x40. XDATA above 0x3EFF and CODE above
 0xC000 have no generic value. The link rejects a conversion of such an
@@ -137,9 +141,10 @@ The backend expands the LLVM intrinsics for minima, maxima, absolute
 value, saturation, overflow checks, three-way comparison, rotates, bit
 counts, bit and byte reversal (`tests/exec/intrinsics.c`,
 `tests/exec/onebit.c`). Checked multiplication works up to 33 bits, which
-covers every mix of 8, 16 and 32-bit types.
-64-bit multiplication and division and floating point are not supported
-and are reported.
+covers every mix of 8, 16 and 32-bit types, but not 64-bit operands.
+Multiplication of 64-bit integers becomes 32-bit multiplications.
+Division and remainder call runtime helpers, as at 16 and 32 bits.
+Floating point is not supported and is reported.
 
 LLVM also forms integers that are not whole bytes, such as i9 for an
 overflow check that mixes `int8_t` and `uint8_t`. They are widened to whole
@@ -168,6 +173,13 @@ under its own contract.
 - A `__critical` function or block saves EA through C and PSW, clears EA,
   and restores the saved value on exit (`tests/exec/interrupts.c`). A
   `__critical` function is never inlined (`tests/exec/critical.c`).
+- The front end tells the two forms of `__critical` apart by brace depth,
+  which its own scanner counts in the preprocessed text before Clang
+  runs. The scanner knows string and character literals and C23 digit
+  separators (`tests/frontend/adapter.c`,
+  `tests/exec/digit-separators.c`). The function form carries `nothrow`,
+  which Clang refuses on a statement, so a miscount cannot silently turn
+  a block into the function form.
 
 ## Startup
 
