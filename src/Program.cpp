@@ -25,6 +25,7 @@
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/IPO/Internalize.h>
 #include <llvm/Transforms/Scalar/InferAddressSpaces.h>
+#include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 
 #include <cctype>
@@ -42,7 +43,7 @@ const char *const kDefaultPipeline =
     "instcombine<no-verify-fixpoint>,mcc51-infer-address-spaces,simplifycfg,reassociate,"
     "loop-mssa(licm<allowspeculation>),gvn,sccp,dse,adce,simplifycfg,"
     "instcombine<no-verify-fixpoint>)),"
-    "globalopt,globaldce,constmerge";
+    "mcc51-narrow-pointer-args,globalopt,globaldce,constmerge";
 
 std::string where(const Instruction &I) {
     if (const DebugLoc &DL = I.getDebugLoc()) {
@@ -524,12 +525,177 @@ struct SpecializeGlobalsPass : PassInfoMixin<SpecializeGlobalsPass> {
     }
 };
 
+// The space a generic pointer argument or result is known to come from.
+constexpr int kAnySpace = -1, kNoSpace = -2;
+
+int originSpace(const Value *V) {
+    if (isa<ConstantPointerNull>(V) || isa<UndefValue>(V)) return kAnySpace;
+    if (auto *C = dyn_cast<AddrSpaceCastOperator>(V)) {
+        unsigned from = C->getSrcAddressSpace();
+        if (C->getDestAddressSpace() == AS_GENERIC && (from == AS_XDATA || from == AS_CODE)) return int(from);
+    }
+    // An offset from such a pointer: the GEP is rebuilt in that space.
+    if (auto *G = dyn_cast<GEPOperator>(V)) {
+        int sp = originSpace(G->getPointerOperand());
+        if (sp >= 0) return sp;
+    }
+    return kNoSpace;
+}
+
+int meetSpace(int a, int b) {
+    if (a == kAnySpace) return b;
+    if (b == kAnySpace) return a;
+    return a == b ? a : kNoSpace;
+}
+
+// V, whose origin space is compatible with as, as a pointer in that space.
+// A GEP instruction is rebuilt before at.
+Value *inSpace(Value *V, unsigned as, Instruction *at) {
+    if (auto *C = dyn_cast<AddrSpaceCastOperator>(V)) return C->getOperand(0);
+    if (auto *G = dyn_cast<GEPOperator>(V)) {
+        Value *base = inSpace(G->getPointerOperand(), as, at);
+        std::vector<Value *> idx(G->idx_begin(), G->idx_end());
+        if (auto *K = dyn_cast<Constant>(base); K && isa<Constant>(G))
+            return ConstantExpr::getGetElementPtr(G->getSourceElementType(), K,
+                                                  ArrayRef(reinterpret_cast<Constant *const *>(idx.data()), idx.size()),
+                                                  G->getNoWrapFlags());
+        auto *N = GetElementPtrInst::Create(G->getSourceElementType(), base, idx, "", at->getIterator());
+        N->setNoWrapFlags(G->getNoWrapFlags());
+        return N;
+    }
+    auto *T = PointerType::get(V->getContext(), as);
+    if (isa<ConstantPointerNull>(V)) return ConstantPointerNull::get(T);
+    if (isa<PoisonValue>(V)) return PoisonValue::get(T);
+    return UndefValue::get(T);
+}
+
+// Give generic pointer parameters and results of internal functions the
+// space every caller passes or every return yields. The body sees an
+// addrspacecast of the new parameter, and callers convert the result back,
+// so values are unchanged and inference can carry the space inward. Rounds
+// repeat because a narrowed parameter can make its callees' arguments
+// specific in turn. Functions the harness or assembly may call, and those
+// whose address is taken, keep their signature.
+struct NarrowPointerArgsPass : PassInfoMixin<NarrowPointerArgsPass> {
+    static bool eligible(const Function &F) {
+        if (F.isDeclaration() || !F.hasLocalLinkage() || F.isVarArg() || F.hasFnAttribute(Attribute::Naked) ||
+            F.hasFnAttribute(kAttrInterrupt) || F.hasFnAttribute(kAttrKeep) || F.hasFnAttribute(kAttrAsmRef))
+            return false;
+        for (const Use &U : F.uses()) {
+            auto *CI = dyn_cast<CallInst>(U.getUser());
+            if (!CI || !CI->isCallee(&U) || CI->getFunctionType() != F.getFunctionType() || CI->isMustTailCall())
+                return false;
+        }
+        return !F.use_empty();
+    }
+
+    // Rewrite F if any generic parameter or result has one origin space.
+    static Function *narrow(Function &F, SmallPtrSetImpl<Function *> &changed) {
+        LLVMContext &Ctx = F.getContext();
+        std::vector<int> spaces(F.arg_size(), kNoSpace);
+        std::vector<CallInst *> calls;
+        for (User *U : F.users()) calls.push_back(cast<CallInst>(U));
+        bool any = false;
+        for (Argument &A : F.args()) {
+            auto *PT = dyn_cast<PointerType>(A.getType());
+            if (!PT || PT->getAddressSpace() != AS_GENERIC || A.hasByValAttr() || A.hasStructRetAttr() ||
+                A.hasInAllocaAttr() || A.hasPreallocatedAttr() || A.hasAttribute(Attribute::ByRef))
+                continue;
+            int sp = kAnySpace;
+            for (CallInst *CI : calls) sp = meetSpace(sp, originSpace(CI->getArgOperand(A.getArgNo())));
+            if (sp >= 0) spaces[A.getArgNo()] = sp, any = true;
+        }
+        int retSpace = kNoSpace;
+        auto *RT = dyn_cast<PointerType>(F.getReturnType());
+        if (RT && RT->getAddressSpace() == AS_GENERIC) {
+            int sp = kAnySpace;
+            bool sawReturn = false;
+            for (BasicBlock &BB : F)
+                if (auto *R = dyn_cast<ReturnInst>(BB.getTerminator()))
+                    sp = meetSpace(sp, originSpace(R->getReturnValue())), sawReturn = true;
+            if (sawReturn && sp >= 0) retSpace = sp, any = true;
+        }
+        if (!any) return nullptr;
+
+        std::vector<Type *> params;
+        for (Argument &A : F.args())
+            params.push_back(spaces[A.getArgNo()] >= 0 ? PointerType::get(Ctx, spaces[A.getArgNo()]) : A.getType());
+        Type *ret = retSpace >= 0 ? PointerType::get(Ctx, retSpace) : F.getReturnType();
+        FunctionType *FT = FunctionType::get(ret, params, false);
+        Function *NF = Function::Create(FT, F.getLinkage(), F.getAddressSpace(), "", F.getParent());
+        NF->copyAttributesFrom(&F);
+        NF->copyMetadata(&F, 0);
+        NF->takeName(&F);
+        NF->splice(NF->begin(), &F);
+        IRBuilder<> B(&*NF->getEntryBlock().getFirstInsertionPt());
+        for (Argument &A : F.args()) {
+            Argument *N = NF->getArg(A.getArgNo());
+            N->takeName(&A);
+            if (spaces[A.getArgNo()] >= 0) A.replaceAllUsesWith(B.CreateAddrSpaceCast(N, A.getType()));
+            else A.replaceAllUsesWith(N);
+        }
+        if (retSpace >= 0)
+            for (BasicBlock &BB : *NF)
+                if (auto *R = dyn_cast<ReturnInst>(BB.getTerminator()))
+                    R->setOperand(0, inSpace(R->getReturnValue(), retSpace, R));
+
+        for (CallInst *CI : calls) {
+            std::vector<Value *> args;
+            for (unsigned i = 0; i < CI->arg_size(); ++i)
+                args.push_back(spaces[i] >= 0 ? inSpace(CI->getArgOperand(i), spaces[i], CI) : CI->getArgOperand(i));
+            auto *N = CallInst::Create(FT, NF, args, "", CI->getIterator());
+            N->setCallingConv(CI->getCallingConv());
+            N->setAttributes(CI->getAttributes());
+            N->setTailCallKind(CI->getTailCallKind());
+            N->copyMetadata(*CI);
+            Value *result = N;
+            if (retSpace >= 0 && !CI->use_empty())
+                result = new AddrSpaceCastInst(N, CI->getType(), "", std::next(N->getIterator()));
+            CI->replaceAllUsesWith(result);
+            N->takeName(CI);
+            changed.insert(CI->getFunction());
+            CI->eraseFromParent();
+        }
+        F.eraseFromParent();
+        changed.insert(NF);
+        return NF;
+    }
+
+    PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM) {
+        FunctionAnalysisManager &FAM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+        bool any = false;
+        for (unsigned round = 0; round < 16; ++round) {
+            SmallPtrSet<Function *, 16> changed;
+            std::vector<Function *> work;
+            for (Function &F : M)
+                if (eligible(F)) work.push_back(&F);
+            for (Function *F : work) narrow(*F, changed);
+            if (changed.empty()) break;
+            any = true;
+            for (Function *F : changed) {
+                FAM.invalidate(*F, PreservedAnalyses::none());
+                PreservedAnalyses PA = InferAddressSpacesPass(AS_GENERIC).run(*F, FAM);
+                FAM.invalidate(*F, PA);
+                for (Instruction &I : make_early_inc_range(instructions(*F)))
+                    if (isInstructionTriviallyDead(&I)) I.eraseFromParent();
+            }
+        }
+        return any ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    }
+};
+
 void registerTargetPasses(PassBuilder &PB) {
     PB.registerPipelineParsingCallback(
         [](StringRef name, ModulePassManager &MPM, ArrayRef<PassBuilder::PipelineElement>) {
-            if (name != "mcc51-specialize-globals") return false;
-            MPM.addPass(SpecializeGlobalsPass());
-            return true;
+            if (name == "mcc51-specialize-globals") {
+                MPM.addPass(SpecializeGlobalsPass());
+                return true;
+            }
+            if (name == "mcc51-narrow-pointer-args") {
+                MPM.addPass(NarrowPointerArgsPass());
+                return true;
+            }
+            return false;
         });
     PB.registerPipelineParsingCallback(
         [](StringRef name, FunctionPassManager &FPM, ArrayRef<PassBuilder::PipelineElement>) {
