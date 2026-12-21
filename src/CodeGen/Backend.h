@@ -3,6 +3,7 @@
 
 #include <llvm/IR/Module.h>
 
+#include <set>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,10 @@ struct BackendOptions {
     std::string sdld = "sdld";
     bool verbose = false;
     bool peephole = true; // post-allocation clean-ups (Peephole.h)
+    // Place XDATA objects whose address never escapes in free direct RAM.
+    bool promoteData = true;
+    std::set<std::string> promote; // the objects so placed; chosen when empty
+    bool quiet = false;            // trial runs: count errors without printing
 };
 
 // What was assembled and handed to sdld, program module first.
@@ -29,6 +34,12 @@ struct BackendResult {
     unsigned frameBase = 0, frameEnd = 0; // static frames in direct IRAM
     unsigned stackStart = 0, stackNeed = 0; // worst case over main and handlers
     unsigned xovlSize = 0;                  // XRAM frame overlay
+    struct DirectObject {
+        std::string symbol, unit;
+        unsigned address = 0, size = 0; // a bit address and 1 for bits
+        bool bit = false;
+    };
+    std::vector<DirectObject> direct; // XDATA objects placed in direct RAM or bit memory
 };
 
 // Generate assembly for every unit plus the program module, assemble and

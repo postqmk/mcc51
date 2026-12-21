@@ -26,7 +26,7 @@ namespace {
 int usage() {
     errs() << "usage: mcc51 link [--code-size N] [--xram-size N] [--pipeline P] [--emit-ir F]\n"
               "                  [--stop-after link|ir] [--keep-function NAME]... [--inline-threshold N]\n"
-              "                  [--no-peephole] [-v]\n"
+              "                  [--no-peephole] [--no-promote-data] [-v]\n"
               "                  unit.bc... -o firmware.hex\n";
     return 2;
 }
@@ -67,6 +67,13 @@ bool writeStamp(const std::string &output, const Program &program, const Backend
         if (auto buf = MemoryBuffer::getFile(m.asmFile)) first = (*buf)->getBuffer().split('\n').first.str();
         modules.push_back(json::Object{{"asm", m.asmFile}, {"rel", m.relFile}, {"header", first}});
     }
+    json::Array direct;
+    for (const auto &d : result.direct)
+        direct.push_back(json::Object{{"symbol", d.symbol},
+                                      {"unit", d.unit},
+                                      {"space", d.bit ? "bit" : "data"},
+                                      {"address", d.address},
+                                      {"size", d.size}});
     json::Object stamp{{"compiler", "mcc51 " MCC51_VERSION " (LLVM " MCC51_LLVM_VERSION ", " MCC51_CLANG ")"},
                        {"output", output},
                        {"sha256", fileSha256(output)},
@@ -76,7 +83,8 @@ bool writeStamp(const std::string &output, const Program &program, const Backend
                                              {"stack_start", result.stackStart},
                                              {"stack_need", result.stackNeed},
                                              {"peak", result.stackStart + result.stackNeed}}},
-                       {"xovl", result.xovlSize}};
+                       {"xovl", result.xovlSize},
+                       {"direct", std::move(direct)}};
     std::error_code ec;
     raw_fd_ostream os(base + ".mcc51.json", ec, sys::fs::OF_Text);
     if (ec) {
@@ -95,7 +103,7 @@ int linkMain(int argc, char **argv) {
     std::string output, emitIR, stopAfter;
     std::string sdas = MCC51_SDAS, sdld = MCC51_SDLD;
     std::string inlineThreshold = std::to_string(kDefaultInlineThreshold);
-    bool peephole = true;
+    bool peephole = true, promoteData = true;
     if (const char *e = getenv("MCC51_SDAS")) sdas = e;
     if (const char *e = getenv("MCC51_SDLD")) sdld = e;
     unsigned long codeSize = 0xc000, xramSize = 0x1000;
@@ -131,6 +139,8 @@ int linkMain(int argc, char **argv) {
             if (!value(stopAfter)) return usage();
         } else if (a == "--no-peephole") {
             peephole = false;
+        } else if (a == "--no-promote-data") {
+            promoteData = false;
         } else if (a == "-v") {
             opts.verbose = true;
         } else if (a[0] == '-') {
@@ -171,6 +181,7 @@ int linkMain(int argc, char **argv) {
     bopts.sdld = sdld;
     bopts.verbose = opts.verbose;
     bopts.peephole = peephole;
+    bopts.promoteData = promoteData;
     BackendResult result;
     if (!generateProgram(program.module(), bopts, &result)) return 1;
     return writeStamp(output, program, result) ? 0 : 1;

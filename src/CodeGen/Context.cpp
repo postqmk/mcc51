@@ -29,7 +29,7 @@ unsigned Context::byteSize(Type *T) const {
 }
 
 void Context::error(const std::string &loc, const std::string &msg) {
-    errs() << loc << ": error: " << msg << "\n";
+    if (!quiet) errs() << loc << ": error: " << msg << "\n";
     ++errors;
 }
 

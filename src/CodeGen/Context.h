@@ -52,6 +52,7 @@ public:
     unsigned byteSize(llvm::Type *T) const;
 
     unsigned errors = 0;
+    bool quiet = false; // count errors without printing them (trial layouts)
     void error(const std::string &loc, const std::string &msg);
 
 private:

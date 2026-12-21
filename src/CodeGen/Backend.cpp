@@ -15,6 +15,7 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Operator.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/Format.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -26,6 +27,7 @@
 #include <cctype>
 #include <map>
 #include <set>
+#include <tuple>
 
 using namespace llvm;
 using mcc51::mir::Inst;
@@ -100,8 +102,18 @@ struct FuncInfo {
 
 class Backend {
 public:
-    Backend(Module &M, const BackendOptions &opts) : M(M), opts(opts), C(M) {}
+    Backend(Module &M, const BackendOptions &opts) : M(M), opts(opts), C(M) { C.quiet = opts.quiet; }
     bool run();
+    // Everything up to and including the IRAM layout.
+    bool layout();
+
+    // An XDATA object every use of which loads or stores at a fixed offset.
+    struct Promotable {
+        std::string name;
+        unsigned size = 0, accesses = 0;
+    };
+    const std::vector<Promotable> &promotable() const { return promotable_; }
+    unsigned directFree() const { return frameEnd < kDirectEnd ? kDirectEnd - frameEnd : 0; }
 
 private:
     Module &M;
@@ -113,7 +125,8 @@ private:
     int mainIdx = -1;
     std::set<int> banks{0};
     std::vector<bool> reserved = std::vector<bool>(kIramEnd, false);
-    std::vector<GlobalVariable *> dataVars, idataVars;
+    std::vector<GlobalVariable *> dataVars, idataVars, bitVars;
+    std::vector<Promotable> promotable_;
     std::map<std::string, unsigned> equates; // program-wide symbol names
     std::map<std::string, std::map<std::string, unsigned>> unitEquates; // C names, per unit
     std::vector<std::pair<unsigned, std::string>> iramInit; // address, byte expression
@@ -139,7 +152,20 @@ private:
     bool assembleAndLink();
 
 public:
-    BackendResult result() const { return {linked, frameBase, frameEnd, stackStart, stackNeed, xovlSize}; }
+    BackendResult result() const {
+        BackendResult r{linked, frameBase, frameEnd, stackStart, stackNeed, xovlSize, {}};
+        for (const auto &[GV, p] : C.globals)
+            if (p.kind == GlobalPlace::Data && opts.promote.count(GV->getName().str()))
+                r.direct.push_back({C.sym(p.sym), p.unit, p.addr, std::max(1u, p.size), false});
+        for (const GlobalVariable *GV : bitVars) {
+            const GlobalPlace &p = C.globals.at(GV);
+            r.direct.push_back({C.sym(p.sym), p.unit, p.addr, 1, true});
+        }
+        std::sort(r.direct.begin(), r.direct.end(), [](const auto &a, const auto &b) {
+            return std::tie(a.bit, a.address) < std::tie(b.bit, b.address);
+        });
+        return r;
+    }
 
 private:
 
@@ -251,6 +277,28 @@ bool Backend::serialize(const Constant *K, std::vector<std::string> &out) {
     return false;
 }
 
+// Whether every use of V loads or stores at a constant offset from it, so
+// the object can live in any space without a pointer to it existing.
+static bool onlyFixedAccesses(const Value *V, unsigned &accesses) {
+    for (const User *U : V->users()) {
+        if (isa<LoadInst>(U)) {
+            ++accesses;
+        } else if (auto *S = dyn_cast<StoreInst>(U)) {
+            if (S->getValueOperand() == V) return false;
+            ++accesses;
+        } else if (auto *CE = dyn_cast<ConstantExpr>(U)) {
+            // Inference leaves volatile accesses on the generic pointer; a
+            // constant conversion that only they use still pins the object.
+            bool fixed = CE->getOpcode() == Instruction::AddrSpaceCast ||
+                         (CE->getOpcode() == Instruction::GetElementPtr && cast<GEPOperator>(CE)->hasAllConstantIndices());
+            if (!fixed || !onlyFixedAccesses(CE, accesses)) return false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Backend::placeGlobals() {
     bool ok = true;
     // Absolute objects are spelled by their C name (as SDCC does, and as
@@ -295,6 +343,21 @@ bool Backend::placeGlobals() {
             ok = false;
             continue;
         }
+        bool promotedBit = false;
+        if (p.kind == GlobalPlace::Xram && !GV.isDeclaration() && !GV.getMetadata(kMDAt) &&
+            !GV.getMetadata(kAttrAsmRef)) {
+            unsigned accesses = 0;
+            if (onlyFixedAccesses(&GV, accesses) && accesses) {
+                // A boolean that starts false costs one bit and no budget.
+                if (opts.promoteData && GV.getValueType()->isIntegerTy(1) && GV.getInitializer()->isNullValue()) {
+                    p.kind = GlobalPlace::Bit;
+                    promotedBit = true;
+                } else {
+                    promotable_.push_back({GV.getName().str(), std::max(1u, p.size), accesses});
+                    if (opts.promote.count(GV.getName().str())) p.kind = GlobalPlace::Data;
+                }
+            }
+        }
         if (MDNode *at = GV.getMetadata(kMDAt)) {
             p.absolute = true;
             p.addr = unsigned(mdconst::extract<ConstantInt>(at->getOperand(0))->getZExtValue());
@@ -313,7 +376,9 @@ bool Backend::placeGlobals() {
             continue;
         } else {
             p.initialized = !GV.getInitializer()->isNullValue();
-            if (p.kind == GlobalPlace::Sfr || p.kind == GlobalPlace::Bit) {
+            if (promotedBit) {
+                bitVars.push_back(&GV);
+            } else if (p.kind == GlobalPlace::Sfr || p.kind == GlobalPlace::Bit) {
                 C.error(where(GV), "__sfr and __bit objects need an __at address");
                 ok = false;
             }
@@ -589,6 +654,22 @@ bool Backend::layoutFrames() {
             for (size_t k = 0; k < bytes.size(); ++k) iramInit.push_back({p.addr + unsigned(k), bytes[k]});
         }
     };
+    // Promoted booleans: whole free bytes of the bit-addressable area.
+    for (size_t i = 0, byte = 0x20; i < bitVars.size(); ++i) {
+        if (i % 8 == 0) {
+            while (byte < 0x30 && reserved[byte]) ++byte;
+            if (byte == 0x30) {
+                C.error(where(*bitVars[i]), "no room in bit memory for '" + bitVars[i]->getName().str() + "'");
+                ok = false;
+                break;
+            }
+            reserved[byte] = true;
+        }
+        GlobalPlace &p = C.globals.at(bitVars[i]);
+        p.addr = unsigned((byte - 0x20) * 8 + i % 8);
+        equates[C.sym(p.sym)] = p.addr;
+        if (i % 8 == 7) ++byte;
+    }
     for (GlobalVariable *GV : dataVars) placeIram(GV, kDirectEnd);
 
     // Static frames: overlay along the call graph, contexts disjoint.
@@ -966,7 +1047,7 @@ bool Backend::assembleAndLink() {
     return true;
 }
 
-bool Backend::run() {
+bool Backend::layout() {
     if (!prepareForCodeGen(M)) return false;
     if (!placeGlobals()) return false;
     if (!selectAll()) return false;
@@ -979,7 +1060,11 @@ bool Backend::run() {
     if (!buildCallGraph()) return false;
     computeRegUse();
     insertFrameCode();
-    if (!layoutFrames()) return false;
+    return layoutFrames() && !C.errors;
+}
+
+bool Backend::run() {
+    if (!layout()) return false;
     if (!emitUnits() || C.errors) return false;
     if (!emitProgramModule()) return false;
     if (opts.verbose)
@@ -990,7 +1075,60 @@ bool Backend::run() {
 
 } // namespace
 
-bool generateProgram(Module &M, const BackendOptions &opts, BackendResult *result) {
+// Choose the XDATA objects to place in direct RAM. A trial layout without
+// promotion gives the room the static frames leave below 0x80. Objects
+// with the most accesses per byte go first. Direct accesses need fewer
+// temporaries, so frames usually shrink: while a trial layout with the
+// choice leaves room, more objects are added. A failing trial drops the
+// last object added.
+static void choosePromotions(Module &M, BackendOptions &opts) {
+    BackendOptions trial = opts;
+    trial.quiet = true;
+    std::unique_ptr<Module> probeModule = CloneModule(M);
+    Backend probe(*probeModule, trial);
+    if (!probe.layout()) return;
+    auto cands = probe.promotable();
+    std::stable_sort(cands.begin(), cands.end(), [](const auto &a, const auto &b) {
+        if (a.accesses * b.size != b.accesses * a.size) return a.accesses * b.size > b.accesses * a.size;
+        return a.name < b.name;
+    });
+    std::vector<std::string> chosen;
+    std::set<std::string> taken;
+    auto add = [&](unsigned room) {
+        bool grew = false;
+        for (const auto &c : cands)
+            if (!taken.count(c.name) && c.size <= room) {
+                chosen.push_back(c.name);
+                taken.insert(c.name);
+                room -= c.size;
+                grew = true;
+            }
+        return grew;
+    };
+    bool grew = add(probe.directFree()), shrinking = false;
+    while (grew && !chosen.empty()) {
+        trial.promote = std::set<std::string>(chosen.begin(), chosen.end());
+        std::unique_ptr<Module> trialModule = CloneModule(M);
+        Backend check(*trialModule, trial);
+        if (check.layout()) {
+            grew = !shrinking && add(check.directFree());
+        } else {
+            taken.erase(chosen.back());
+            chosen.pop_back();
+            shrinking = grew = true;
+        }
+    }
+    opts.promote = std::set<std::string>(chosen.begin(), chosen.end());
+}
+
+bool generateProgram(Module &M, const BackendOptions &givenOpts, BackendResult *result) {
+    BackendOptions opts = givenOpts;
+    if (opts.promoteData && opts.promote.empty()) choosePromotions(M, opts);
+    if (opts.verbose && !opts.promote.empty()) {
+        errs() << "mcc51: direct RAM for";
+        for (const std::string &n : opts.promote) errs() << " " << n;
+        errs() << "\n";
+    }
     Backend B(M, opts);
     if (!B.run()) return false;
     if (result) *result = B.result();
