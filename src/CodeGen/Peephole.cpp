@@ -256,6 +256,33 @@ UseDef useDef(const Function &MF, const Inst &I, unsigned n) {
 
 } // namespace
 
+namespace {
+
+bool isBranchOp(Op op) {
+    switch (op) {
+    case Op::JZ: case Op::JNZ: case Op::JC: case Op::JNC: case Op::JB: case Op::JNB: case Op::CJNE: case Op::DJNZ:
+    case Op::SJMP: case Op::LJMP: case Op::JMP: case Op::JTAB:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Whether I may read or write DPL or DPH. Calls, assembly and jumps count.
+bool touchesDptr(const Inst &I) {
+    if (I.op == Op::TEXT || I.op == Op::ASM || I.op == Op::LCALL || I.op == Op::LJMP || I.op == Op::SJMP ||
+        I.op == Op::JMP || I.op == Op::JTAB || I.op == Op::MOVC || I.op == Op::RET || I.op == Op::RETI)
+        return true;
+    if ((I.uses | I.defs) & (bit(DPL) | bit(DPH))) return true;
+    for (const Operand *o : {&I.a, &I.b, &I.c}) {
+        if (o->isReg(DPL) || o->isReg(DPH)) return true;
+        if (o->kind == Operand::IndDptr || o->kind == Operand::AtADptr || o->kind == Operand::Dptr) return true;
+    }
+    return false;
+}
+
+} // namespace
+
 unsigned foldDeadCopies(Function &MF) {
     if (MF.naked) return 0;
     for (const Block &B : MF.blocks)
@@ -327,6 +354,32 @@ unsigned foldDeadCopies(Function &MF) {
                             if (u.all) live.set();
                             live.reset(u.def);
                             live |= u.use;
+                            continue;
+                        }
+                    }
+                }
+                // mov R,src ; ... ; mov dpl,R  (R dead after; nothing between
+                // touches DPTR or R, and no branch) -> mov dpl,src ; ...
+                if (I.op == Op::MOV && !I.defs && (I.a.isReg(DPL) || I.a.isReg(DPH))) {
+                    int r = liveIndex(MF, I.b);
+                    if (r >= 0 && !live.test(unsigned(r))) {
+                        size_t j = i;
+                        bool ok = false;
+                        while (j-- > 0 && i - j <= 8) {
+                            const Inst &K = insts[j];
+                            if (K.op == Op::MOV && !K.defs && liveIndex(MF, K.a) == r) {
+                                ok = movExists(MovClass::Direct, movClass(MF, K.b));
+                                break;
+                            }
+                            if (K.op == Op::LABEL || isBranchOp(K.op) || touchesDptr(K)) break;
+                            UseDef ku = useDef(MF, K, n);
+                            if (ku.all || ku.use.test(unsigned(r)) || ku.def.test(unsigned(r))) break;
+                        }
+                        if (ok) {
+                            insts[j].a = I.a;
+                            insts[j].uses |= I.uses;
+                            insts.erase(insts.begin() + long(i));
+                            ++changed;
                             continue;
                         }
                     }
