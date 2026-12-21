@@ -18,7 +18,7 @@ set error memory off
 set error stack off
 set opt selfjump_stop 0
 set hw simif xram 0x7654
-step 400000000 vclk
+step {limit} vclk
 quit
 """
 
@@ -55,6 +55,19 @@ def build_sdcc(args, work):
     return ihx
 
 
+def simulate(s51, image, limit=400000000):
+    """Run an image for up to limit cycles. Returns what it printed and why it
+    stopped, or None and the log."""
+    r = subprocess.run([s51, "-t32", "-S", "in=/dev/null,out=/dev/null", image],
+                       input=SIM_COMMANDS.format(limit=limit), capture_output=True, text=True, errors="replace", timeout=120)
+    log = r.stdout
+    m = re.search(r"words read from [^\n]*\n", log)
+    stop = log.rfind("\nStop at 0x")
+    if not m or stop < 0:
+        return None, log + r.stderr
+    return log[m.end():stop], log[stop + 1:].splitlines()[0]
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--cc", choices=["mcc51", "sdcc"], default="mcc51")
@@ -71,18 +84,12 @@ def main():
         work = args.keep or tmp
         os.makedirs(work, exist_ok=True)
         image = (build_mcc51 if args.cc == "mcc51" else build_sdcc)(args, work)
-        r = subprocess.run([args.s51, "-t32", "-S", "in=/dev/null,out=/dev/null", image],
-                           input=SIM_COMMANDS, capture_output=True, text=True, timeout=120)
-    log = r.stdout
-    m = re.search(r"words read from [^\n]*\n", log)
-    stop = log.rfind("\nStop at 0x")
-    if not m or stop < 0:
-        sys.stderr.write(log + r.stderr)
+        out, reason = simulate(args.s51, image)
+    if out is None:
+        sys.stderr.write(reason)
         print("RUN: simulator did not stop")
         sys.exit(1)
-    out = log[m.end():stop]
     sys.stdout.write(out)
-    reason = log[stop + 1:].splitlines()[0]
     if "Program stopped itself" not in reason:
         print(f"\nRUN: {reason}")
         sys.exit(1)

@@ -1214,8 +1214,14 @@ bool Backend::relaxPagedSites() {
                 std::istringstream bytes(m[2].str());
                 std::vector<unsigned> b;
                 for (std::string x; bytes >> x;) b.push_back(unsigned(std::stoul(x, nullptr, 16)));
-                if (b.size() != 3 || (b[0] != 0x02 && b[0] != 0x12)) continue; // already short
                 unsigned at = unsigned(std::stoul(m[1].str(), nullptr, 16));
+                if (b.size() == 2 && (at & 0x7ff) >= 0x7fe) {
+                    // The CPU takes the page of the next instruction. sdld
+                    // checks the page of this one, and they differ here.
+                    bad.insert(it->second);
+                    continue;
+                }
+                if (b.size() != 3 || (b[0] != 0x02 && b[0] != 0x12)) continue; // already short
                 unsigned target = b[1] << 8 | b[2];
                 if (((at + 2) & 0xf800) == (target & 0xf800)) grow.insert(it->second);
             }
@@ -1231,7 +1237,6 @@ bool Backend::relaxPagedSites() {
         if (!emitUnits() || C.errors) return false;
         last = assembleAndLink(true);
         if (last < 0) return false;
-        if (last == 0 && round > 2) return true;
     }
 }
 

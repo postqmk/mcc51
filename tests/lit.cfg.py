@@ -10,6 +10,7 @@ config.excludes = ["Inputs", "run.py", "lit.cfg.py", "lit.site.cfg.py.in", "CMak
 config.substitutions.append(("%mcc51", config.mcc51))
 config.substitutions.append(("%opt", os.path.join(config.llvm_tools_dir, "opt")))
 config.substitutions.append(("%dis", os.path.join(config.llvm_tools_dir, "llvm-dis")))
+config.substitutions.append(("%tools", "--mcc51 %s --s51 %s" % (config.mcc51, config.s51)))
 config.substitutions.append(("%src", config.mcc51_src))
 config.environment["PATH"] = os.pathsep.join([config.llvm_tools_dir, config.environment.get("PATH", "")])
 

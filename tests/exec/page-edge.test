@@ -1,0 +1,5 @@
+A short jump on the last two bytes of a 2 KiB page takes the next page.
+sdld does not report it, so the link has to.
+
+RUN: python3 %S/Inputs/page-edge.py %tools | FileCheck %s
+CHECK: page edge ok
