@@ -1,0 +1,126 @@
+# mcc51 ABI
+
+mcc51 owns its ABI. It does not need to match SDCC's, and it will change
+whenever a measurement says it should. Code outside mcc51 depends only on
+what this file states. That means inline assembly, the lab harness and any
+hand-written assembly. Tests that pin a rule are named next to it.
+
+## Types and layout
+
+Clang 23 with `-triple avr` defines the C types (see `tests/frontend/types.c`):
+
+- char is unsigned 8-bit. short and int are 16-bit, long is 32-bit and long long is 64-bit.
+- Pointers, size_t and ptrdiff_t are 16-bit. Floating point is rejected.
+- Every type has alignment 1, so structs never pad. Enums take one byte when they fit.
+- Bitfields use Clang's LSB-first packing and may straddle bytes
+  (`tests/frontend/bitfields.c`).
+- Multi-byte values are little-endian in memory and in registers. Byte 0 is
+  the least significant byte.
+
+## Address spaces
+
+| Qualifier | LLVM AS | Storage | Pointer |
+| --- | ---: | --- | --- |
+| (none) | 0 | XRAM, or CODE for const objects | 16-bit generic |
+| functions | 1 | CODE | 16-bit code address |
+| `__xdata` | 20 | XRAM | 16-bit |
+| `__code` | 21 | CODE | 16-bit |
+| `__idata` | 22 | IRAM, indirect | 8-bit |
+| `__data` | 23 | IRAM below 0x80, direct | 8-bit |
+| `__sfr` | 24 | SFR, needs `__at` | none |
+| `__sbit`, `__bit` | 25 | bit space, needs `__at` | none |
+| `__pdata` | 26 | rejected | none |
+
+A generic pointer is a 16-bit value `g`:
+
+- `g == 0` is null.
+- `0x0001 ≤ g ≤ 0xBFFF` is CODE address `g`.
+- `0xC001 ≤ g ≤ 0xFEFF` is XRAM address `g − 0xC000`.
+
+An XDATA pointer becomes generic by adding 0xC0 to its high byte. A generic
+pointer becomes XDATA by adding 0x40. A conversion that may lose
+information is diagnosed. Loads and stores through a generic pointer call
+`__mcc51_gget` or `__mcc51_gput`, unless the compiler can tell which
+object the pointer refers to.
+
+## Memory map
+
+- IRAM 0x00–0x07 holds register bank 0. Banks 1–3 are reserved only when a
+  `__using` handler, or naked code such as `sh68f90_delay_iterations`,
+  selects them.
+- The bit area 0x20–0x2F is reserved byte by byte for absolute `__bit`
+  objects. `__data` objects come next, first fit, followed by the static
+  frames, `__idata` objects and the stack. A link fails if the worst-case
+  stack depth does not fit below 0x100.
+- XRAM starts at 0x0001. Address 0x0000 stays unused so that a null
+  `__xdata` pointer never aliases an object. The areas are XSEG (zeroed),
+  XISEG (initialized from XINIT) and XOVL (frame overlay).
+- CODE is `HOME` (vectors and startup) at 0, then `CSEG`, `CONST` and
+  `XINIT`. The application may use up to 0xC000 bytes.
+
+## Calling convention
+
+- Arguments are split into bytes in order, each value low byte first. The
+  bytes go to R7, R6, …, R0. Bytes beyond the eighth go to the callee's
+  overflow block `__oa<name>` in IRAM, where byte 8 sits at offset 0.
+- Results of up to 8 bytes come back the same way, starting at R7. A 16-bit
+  result is R7 (low) and R6 (high). Larger aggregates are returned through
+  a hidden first pointer argument, as Clang's AVR lowering decides.
+- All of R0–R7, A, B, PSW flags and DPTR belong to the caller. Callees
+  save nothing.
+- Naked functions take at most four argument bytes, in DPL, DPH, B and A,
+  and return nothing. Their bodies must be inline assembly.
+- Indirect calls go through `__mcc51_icall`, which jumps through DPTR with
+  `jmp @a+dptr`. The target is a 16-bit code address.
+- There are no reentrant functions, so recursion is rejected. Locals live
+  in static frames. Byte values live in R0–R7 or in IRAM slots, and
+  allocas live in XRAM. Frames overlay along the call graph. Main and each
+  interrupt handler are separate contexts and never overlay each other.
+- A function reachable from main and from a handler is cloned per context
+  (`name.isrN`). A clone without frame storage, in a bank-0 handler, is
+  replaced by the original (`tests/link/isr-share.c`).
+
+## Interrupts and critical sections
+
+- `__interrupt(n)` places an `ljmp` at vector `0x03 + 8n`.
+- The prologue pushes ACC, B, DPL, DPH and PSW.
+  - With `__using(b)`, it then selects bank `b`.
+  - Otherwise, it also pushes 0x00–0x07 if the handler's call tree uses
+    registers.
+- The epilogue restores in reverse order and ends with `reti`.
+- A `__critical` function or block saves EA through C and PSW, clears EA,
+  and restores the saved value on exit (`tests/exec/interrupts.c`).
+
+## Startup
+
+The program module `<output>_crt0.asm` does the following:
+
+1. Holds the vectors at 0.
+2. Sets SP above the worst-case stack base and clears IRAM.
+3. Zeroes XSEG.
+4. Copies XINIT to XISEG.
+5. Stores the initial values of `__data` and `__idata` objects.
+6. Calls `main`.
+
+There is no paged MOVX. mcc51 never calls SDCC's
+`__sdcc_external_startup` and warns if a program defines it
+(`tests/link/sdcc-hook.c`).
+
+## Inline assembly
+
+`__asm … __endasm` is emitted verbatim. It may reference C symbols as
+`_name`. These become roots, and absolute objects referenced this way are
+emitted as equates. The asm must follow the calling convention above. It
+may clobber A, B, DPTR, PSW and R0–R7 of the current bank. The compiler
+assumes that it reads and writes memory.
+
+## Build record
+
+`mcc51 -c` stamps each unit with `!mcc51.frontend` and the source file.
+`mcc51 link` refuses unstamped bitcode. After linking, it writes
+`<output>.mcc51.json` with:
+
+- the hash of every unit and runtime module, and its producer;
+- every module sdld received;
+- the IRAM layout (frames, stack start, worst-case stack) and the XRAM
+  overlay size (`tests/link/stamp.c`).
