@@ -38,8 +38,14 @@ A generic pointer is a 16-bit value `g`:
 - `0xC001 ≤ g ≤ 0xFEFF` is XRAM address `g − 0xC000`.
 
 An XDATA pointer becomes generic by adding 0xC0 to its high byte. A generic
-pointer becomes XDATA by adding 0x40. A conversion that may lose
-information is diagnosed. Loads and stores through a generic pointer call
+pointer becomes XDATA by adding 0x40. XDATA above 0x3EFF and CODE above
+0xC000 have no generic value. The link rejects a conversion of such an
+address, and of a computed address that it cannot bound
+(`tests/link/pointer-range.c`). It assumes that arithmetic on an object's
+address stays inside the object, and it does not check generic to XDATA
+conversions. In a static initializer, do arithmetic before converting a
+numeric `__xdata` address: Clang drops the address space otherwise
+(`tests/exec/pointerinit-arith.c`, an expected failure). Loads and stores through a generic pointer call
 `__mcc51_gget` or `__mcc51_gput`, unless the compiler can tell which
 object the pointer refers to.
 
@@ -61,7 +67,8 @@ object the pointer refers to.
   the access stays a single `mov`.
 - XRAM starts at 0x0001. Address 0x0000 stays unused so that a null
   `__xdata` pointer never aliases an object. The areas are XSEG (zeroed),
-  XISEG (initialized from XINIT) and XOVL (frame overlay).
+  XISEG (initialized from XINIT) and XOVL (frame overlay). A link fails if
+  an `__at` object overlaps them (`tests/link/xram-overlap.c`).
 - CODE is `HOME` (vectors and startup) at 0, then `CSEG`, `CONST` and
   `XINIT`. The application may use up to 0xC000 bytes.
 
@@ -113,11 +120,13 @@ under its own contract.
 - `__interrupt(n)` places an `ljmp` at vector `0x03 + 8n`.
 - The prologue pushes ACC, B, DPL, DPH and PSW.
   - With `__using(b)`, it then selects bank `b`.
-  - Otherwise, it also pushes 0x00–0x07 if the handler's call tree uses
-    registers.
+  - Otherwise, if the handler's call tree uses registers, it also pushes
+    0x00–0x07 and selects bank 0. The interrupted code may be on another
+    bank (`tests/exec/bank.c`).
 - The epilogue restores in reverse order and ends with `reti`.
 - A `__critical` function or block saves EA through C and PSW, clears EA,
-  and restores the saved value on exit (`tests/exec/interrupts.c`).
+  and restores the saved value on exit (`tests/exec/interrupts.c`). A
+  `__critical` function is never inlined (`tests/exec/critical.c`).
 
 ## Startup
 
