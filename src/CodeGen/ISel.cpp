@@ -1173,12 +1173,17 @@ void Selector::loadBytes(Addr &a, const std::vector<Operand> &out, bool) {
     unsigned n = unsigned(out.size());
     switch (a.mode) {
     case Addr::Direct:
+        // Registers and frame slots take a direct operand without A.
         for (unsigned i = 0; i < n; ++i) {
             Operand src = a.base;
             src.offset += int(i);
             if (src.kind == Operand::Dir) src.value += int(i);
-            emit(Op::MOV, Operand::reg(A), src);
-            fromA(out[i]);
+            if (out[i].isVReg()) {
+                emit(Op::MOV, out[i], src);
+            } else {
+                emit(Op::MOV, Operand::reg(A), src);
+                fromA(out[i]);
+            }
         }
         return;
     case Addr::Bit:
@@ -1240,7 +1245,7 @@ void Selector::storeBytes(Addr &a, const std::vector<Operand> &in, bool) {
             Operand d = a.base;
             d.offset += int(i);
             if (d.kind == Operand::Dir) d.value += int(i);
-            if (in[i].kind == Operand::Imm || in[i].kind == Operand::ImmSym) {
+            if (in[i].kind == Operand::Imm || in[i].kind == Operand::ImmSym || in[i].isVReg()) {
                 emit(Op::MOV, d, in[i]);
             } else {
                 movA(in[i]);
