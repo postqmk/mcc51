@@ -601,7 +601,7 @@ struct NarrowPointerArgsPass : PassInfoMixin<NarrowPointerArgsPass> {
     }
 
     // Rewrite F if any generic parameter or result has one origin space.
-    static Function *narrow(Function &F, SmallPtrSetImpl<Function *> &changed) {
+    static void narrow(Function &F, SmallPtrSetImpl<Function *> &changed, FunctionAnalysisManager &FAM) {
         LLVMContext &Ctx = F.getContext();
         std::vector<int> spaces(F.arg_size(), kNoSpace);
         std::vector<CallInst *> calls;
@@ -626,7 +626,7 @@ struct NarrowPointerArgsPass : PassInfoMixin<NarrowPointerArgsPass> {
                     sp = meetSpace(sp, originSpace(R->getReturnValue())), sawReturn = true;
             if (sawReturn && sp >= 0) retSpace = sp, any = true;
         }
-        if (!any) return nullptr;
+        if (!any) return;
 
         std::vector<Type *> params;
         for (Argument &A : F.args())
@@ -667,9 +667,11 @@ struct NarrowPointerArgsPass : PassInfoMixin<NarrowPointerArgsPass> {
             changed.insert(CI->getFunction());
             CI->eraseFromParent();
         }
-        F.eraseFromParent();
+        // F may be in the set as the caller of a function narrowed before it.
+        changed.erase(&F);
         changed.insert(NF);
-        return NF;
+        FAM.clear(F, NF->getName());
+        F.eraseFromParent();
     }
 
     PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM) {
@@ -680,7 +682,7 @@ struct NarrowPointerArgsPass : PassInfoMixin<NarrowPointerArgsPass> {
             std::vector<Function *> work;
             for (Function &F : M)
                 if (eligible(F)) work.push_back(&F);
-            for (Function *F : work) narrow(*F, changed);
+            for (Function *F : work) narrow(*F, changed, FAM);
             if (changed.empty()) break;
             any = true;
             for (Function *F : changed) {
