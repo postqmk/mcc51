@@ -4,6 +4,12 @@
 #include "CodeGen/MIR.h"
 
 namespace mcc51 {
+// Operand roles of an instruction: which of a/b/c are read and written.
+struct Roles {
+    bool aUse = false, aDef = false, bUse = false, bDef = false, cUse = false;
+};
+Roles roles(const mir::Inst &I);
+
 // Rebuild successor/predecessor lists and loop depths from the instructions.
 void computeCFG(mir::Function &MF);
 void allocateRegisters(mir::Function &MF);

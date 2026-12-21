@@ -10,6 +10,13 @@ namespace mcc51 {
 // Returns the number of instructions removed.
 unsigned removeRedundantAccMoves(mir::Function &MF);
 
+// With liveness of R0-R7 and frame slots: delete moves into a register or
+// slot that is dead afterwards, unless they read memory, and fold
+// "mov R,src; mov dst,R" with R dead afterwards into "mov dst,src" when
+// the 8051 has that form. A, B, C and DPTR are scratch within one IR
+// instruction and are not tracked. Run after allocation, before frame code.
+unsigned foldDeadCopies(mir::Function &MF);
+
 // Turn a call whose return is the function's own (nothing but labels and
 // jumps lead from it to a ret) into a jump. Handlers, critical and naked
 // functions, whose returns restore state, are left alone. Run on final

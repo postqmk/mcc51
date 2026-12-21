@@ -42,34 +42,6 @@ const Operand *branchTarget(const Inst &I) {
     return nullptr;
 }
 
-// Operand roles of an instruction: which of a/b/c are read and written.
-struct Roles {
-    bool aUse = false, aDef = false, bUse = false, bDef = false, cUse = false;
-};
-
-Roles roles(const Inst &I) {
-    Roles r;
-    switch (I.op) {
-    case Op::MOV: case Op::MOVX: case Op::MOVC: case Op::POP:
-        r.aDef = true; r.bUse = true; break;
-    case Op::ADD: case Op::ADDC: case Op::SUBB: case Op::ANL: case Op::ORL: case Op::XRL:
-        r.aUse = r.aDef = true; r.bUse = true; break;
-    case Op::INC: case Op::DEC: case Op::CPL: case Op::RL: case Op::RLC: case Op::RR: case Op::RRC:
-    case Op::SWAP: case Op::DA: case Op::DJNZ:
-        r.aUse = r.aDef = true; break;
-    case Op::CLR: case Op::SETB:
-        r.aDef = true; break;
-    case Op::XCH:
-        r.aUse = r.aDef = r.bUse = r.bDef = true; break;
-    case Op::PUSH:
-        r.aUse = true; break;
-    case Op::CJNE:
-        r.aUse = r.bUse = true; break;
-    default: break;
-    }
-    return r;
-}
-
 void forEachVReg(const Inst &I, bool wantDefs, const std::function<void(int)> &f) {
     if (I.op == Op::PCOPY) {
         for (const Operand &o : wantDefs ? I.dsts : I.srcs)
@@ -101,6 +73,29 @@ PhysMask physDefs(const Inst &I) {
 }
 
 } // namespace
+
+Roles roles(const Inst &I) {
+    Roles r;
+    switch (I.op) {
+    case Op::MOV: case Op::MOVX: case Op::MOVC: case Op::POP:
+        r.aDef = true; r.bUse = true; break;
+    case Op::ADD: case Op::ADDC: case Op::SUBB: case Op::ANL: case Op::ORL: case Op::XRL:
+        r.aUse = r.aDef = true; r.bUse = true; break;
+    case Op::INC: case Op::DEC: case Op::CPL: case Op::RL: case Op::RLC: case Op::RR: case Op::RRC:
+    case Op::SWAP: case Op::DA: case Op::DJNZ:
+        r.aUse = r.aDef = true; break;
+    case Op::CLR: case Op::SETB:
+        r.aDef = true; break;
+    case Op::XCH:
+        r.aUse = r.aDef = r.bUse = r.bDef = true; break;
+    case Op::PUSH:
+        r.aUse = true; break;
+    case Op::CJNE:
+        r.aUse = r.bUse = true; break;
+    default: break;
+    }
+    return r;
+}
 
 void computeCFG(mir::Function &MF) {
     std::map<int, int> index;

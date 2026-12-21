@@ -1,5 +1,8 @@
 // Post-allocation clean-ups on mcc51 machine IR. See Peephole.h.
 #include "CodeGen/Peephole.h"
+#include "CodeGen/RegAlloc.h"
+
+#include <llvm/ADT/BitVector.h>
 
 #include <algorithm>
 #include <vector>
@@ -174,6 +177,169 @@ unsigned removeRedundantAccMoves(Function &MF) {
         Bk.insts = std::move(out);
     }
     return removed;
+}
+
+namespace {
+
+// Liveness index: R0-R7 are 0-7, frame slot s is 8 + s. -1: untracked.
+int liveIndex(const Function &MF, const Operand &o) {
+    if (o.kind == Operand::VReg) {
+        const Loc &l = MF.locs.at(o.value);
+        if (l.kind == Loc::Reg) return l.index <= R7 ? int(l.index) : -1;
+        if (l.kind == Loc::Slot) return 8 + int(l.index);
+        return -1;
+    }
+    if (o.kind == Operand::Reg && o.value <= R7) return o.value;
+    return -1;
+}
+
+// MOV operand classes, for which source and destination pairs exist.
+enum class MovClass { Acc, Rn, Direct, Indirect, Immediate, Other };
+
+MovClass movClass(const Function &MF, const Operand &o) {
+    switch (o.kind) {
+    case Operand::VReg: {
+        const Loc &l = MF.locs.at(o.value);
+        if (l.kind == Loc::Reg) return MovClass::Rn;
+        if (l.kind == Loc::Slot) return MovClass::Direct;
+        return MovClass::Other;
+    }
+    case Operand::Reg:
+        if (o.value == A) return MovClass::Acc;
+        if (o.value <= R7) return MovClass::Rn;
+        if (o.value == B || o.value == DPL || o.value == DPH) return MovClass::Direct;
+        return MovClass::Other;
+    case Operand::Dir: case Operand::Sym: return MovClass::Direct;
+    case Operand::IndR0: case Operand::IndR1: return MovClass::Indirect;
+    case Operand::Imm: case Operand::ImmSym: return o.part == 2 ? MovClass::Other : MovClass::Immediate;
+    default: return MovClass::Other;
+    }
+}
+
+bool movExists(MovClass d, MovClass s) {
+    using M = MovClass;
+    switch (d) {
+    case M::Acc: return s == M::Rn || s == M::Direct || s == M::Indirect || s == M::Immediate;
+    case M::Rn: return s == M::Acc || s == M::Direct || s == M::Immediate;
+    case M::Direct: return s != M::Other;
+    case M::Indirect: return s == M::Acc || s == M::Direct || s == M::Immediate;
+    default: return false;
+    }
+}
+
+struct UseDef {
+    llvm::BitVector use, def;
+    bool all = false; // reads everything (inline text)
+};
+
+UseDef useDef(const Function &MF, const Inst &I, unsigned n) {
+    UseDef u{llvm::BitVector(n), llvm::BitVector(n)};
+    if (I.op == Op::TEXT || I.op == Op::ASM) u.all = true;
+    for (unsigned r = 0; r <= R7; ++r) {
+        if (I.uses & bit(Phys(r))) u.use.set(r);
+        if (I.defs & bit(Phys(r))) u.def.set(r);
+    }
+    Roles ro = roles(I);
+    auto mark = [&](const Operand &o, bool isUse, bool isDef) {
+        if (o.kind == Operand::IndR0) u.use.set(R0);
+        if (o.kind == Operand::IndR1) u.use.set(R1);
+        int k = liveIndex(MF, o);
+        if (k < 0) return;
+        if (isUse) u.use.set(unsigned(k));
+        if (isDef) u.def.set(unsigned(k));
+    };
+    mark(I.a, ro.aUse, ro.aDef);
+    mark(I.b, ro.bUse, ro.bDef);
+    mark(I.c, true, false);
+    return u;
+}
+
+} // namespace
+
+unsigned foldDeadCopies(Function &MF) {
+    if (MF.naked) return 0;
+    for (const Block &B : MF.blocks)
+        for (const Inst &I : B.insts)
+            if (I.op == Op::JMP || I.op == Op::PCOPY) return 0;
+    const unsigned n = 8 + MF.numSlots;
+    unsigned changed = 0;
+    for (int round = 0; round < 8; ++round) {
+        computeCFG(MF);
+        // Live-in per block, to a fixed point.
+        std::vector<llvm::BitVector> liveIn(MF.blocks.size(), llvm::BitVector(n));
+        for (bool again = true; again;) {
+            again = false;
+            for (size_t b = MF.blocks.size(); b-- > 0;) {
+                llvm::BitVector live(n);
+                for (int s : MF.blocks[b].succs) live |= liveIn[size_t(s)];
+                const auto &insts = MF.blocks[b].insts;
+                for (size_t i = insts.size(); i-- > 0;) {
+                    UseDef u = useDef(MF, insts[i], n);
+                    if (u.all) live.set();
+                    live.reset(u.def);
+                    live |= u.use;
+                }
+                if (live != liveIn[b]) liveIn[b] = live, again = true;
+            }
+        }
+        unsigned before = changed;
+        for (size_t b = 0; b < MF.blocks.size(); ++b) {
+            auto &insts = MF.blocks[b].insts;
+            llvm::BitVector live(n);
+            for (int s : MF.blocks[b].succs) live |= liveIn[size_t(s)];
+            // Walk backwards; erase or fuse with live sets after each point.
+            for (size_t i = insts.size(); i-- > 0;) {
+                Inst &I = insts[i];
+                int k = I.op == Op::MOV && !I.defs ? liveIndex(MF, I.a) : -1;
+                if (k >= 0 && !live.test(unsigned(k))) {
+                    MovClass s = movClass(MF, I.b);
+                    // A move nobody reads; memory reads may have effects.
+                    if (s == MovClass::Acc || s == MovClass::Rn || s == MovClass::Immediate ||
+                        (I.b.kind == Operand::VReg && s == MovClass::Direct) ||
+                        (I.b.kind == Operand::Reg && s == MovClass::Direct)) {
+                        insts.erase(insts.begin() + long(i));
+                        ++changed;
+                        continue;
+                    }
+                }
+                // mov R,src ; mov dst,R  (R dead after the second)
+                if (I.op == Op::MOV && !I.defs && i > 0) {
+                    Inst &P = insts[i - 1];
+                    int r = P.op == Op::MOV && !P.defs ? liveIndex(MF, P.a) : -1;
+                    if (r >= 0 && liveIndex(MF, I.b) == r && liveIndex(MF, I.a) != r && !live.test(unsigned(r))) {
+                        MovClass d = movClass(MF, I.a), s = movClass(MF, P.b);
+                        bool same = I.a == P.b || (liveIndex(MF, I.a) >= 0 && liveIndex(MF, I.a) == liveIndex(MF, P.b));
+                        if (same || movExists(d, s)) {
+                            PhysMask uses = I.uses | P.uses;
+                            Operand dst = I.a, src = P.b;
+                            insts.erase(insts.begin() + long(i));
+                            if (same && !(src.kind == Operand::Dir || src.kind == Operand::Sym)) {
+                                insts.erase(insts.begin() + long(i - 1));
+                            } else {
+                                insts[i - 1].a = dst;
+                                insts[i - 1].b = src;
+                                insts[i - 1].uses = uses;
+                            }
+                            ++changed;
+                            // Recompute from the fused instruction.
+                            --i;
+                            UseDef u = useDef(MF, insts[i], n);
+                            if (u.all) live.set();
+                            live.reset(u.def);
+                            live |= u.use;
+                            continue;
+                        }
+                    }
+                }
+                UseDef u = useDef(MF, I, n);
+                if (u.all) live.set();
+                live.reset(u.def);
+                live |= u.use;
+            }
+        }
+        if (changed == before) break;
+    }
+    return changed;
 }
 
 unsigned convertTailCalls(Function &MF) {

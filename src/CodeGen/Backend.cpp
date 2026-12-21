@@ -1054,7 +1054,11 @@ bool Backend::layout() {
     for (FuncInfo &fi : funcs) {
         allocateRegisters(fi.MF);
         lowerParallelCopies(fi.MF);
-        if (opts.peephole) removeRedundantAccMoves(fi.MF);
+        if (opts.peephole) {
+            removeRedundantAccMoves(fi.MF);
+            foldDeadCopies(fi.MF);
+            removeRedundantAccMoves(fi.MF);
+        }
     }
     mergeFramelessClones();
     if (!buildCallGraph()) return false;
