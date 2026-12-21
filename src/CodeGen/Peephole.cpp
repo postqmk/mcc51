@@ -342,6 +342,25 @@ unsigned foldDeadCopies(Function &MF) {
     return changed;
 }
 
+unsigned inlineReturns(Function &MF) {
+    if (MF.interrupt || MF.critical || MF.naked) return 0;
+    std::vector<const Inst *> retOf; // label -> its block's first instruction if that is a ret
+    for (const Block &B : MF.blocks) {
+        auto it = std::find_if(B.insts.begin(), B.insts.end(), [](const Inst &I) { return I.op != Op::LABEL; });
+        if (B.label >= int(retOf.size())) retOf.resize(B.label + 1, nullptr);
+        retOf[B.label] = it != B.insts.end() && it->op == Op::RET ? &*it : nullptr;
+    }
+    unsigned replaced = 0;
+    for (Block &B : MF.blocks)
+        for (Inst &I : B.insts)
+            if ((I.op == Op::SJMP || I.op == Op::LJMP) && I.a.kind == Operand::Label && I.a.value < int(retOf.size()) &&
+                retOf[I.a.value]) {
+                I = *retOf[I.a.value];
+                ++replaced;
+            }
+    return replaced;
+}
+
 unsigned convertTailCalls(Function &MF) {
     if (MF.interrupt || MF.critical || MF.naked) return 0;
     std::vector<int> blockOf;

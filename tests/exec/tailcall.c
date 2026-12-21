@@ -1,7 +1,7 @@
 // A call followed only by the caller's return becomes a jump: a void
 // call, a returned 8- and 16-bit result, one reached through a jump to a
 // shared return, and a pointer-sized result. Calls whose result is still
-// used, and calls in handlers, stay calls.
+// used stay calls. A jump to a block that only returns becomes a return.
 // RUN: rm -rf %t && mkdir -p %t
 // RUN: %run --keep %t %s | FileCheck %s
 // RUN: FileCheck %s --check-prefix=ASM < %t/u0_tailcall.asm
@@ -39,6 +39,18 @@ static NOINLINE uint16_t pick(uint8_t x) {
 
 static NOINLINE uint8_t plus(uint8_t x) { return (uint8_t)(twice(x) + 1); }
 
+volatile uint8_t lo = 2, hi = 9;
+
+// ASM-LABEL: _clamp:
+// ASM: ret
+// ASM-NOT: {{^_[a-z0-9_]+:$}}
+// ASM: ret
+static NOINLINE uint8_t clamp(uint8_t x) {
+    if (x > hi) return hi;
+    if (x < lo) return lo;
+    return x;
+}
+
 void main(void) {
     bump();
     sim_hex8(hits);
@@ -46,7 +58,10 @@ void main(void) {
     sim_hex16(pick(v));
     sim_hex16(pick(2));
     sim_hex8(plus(v));
+    sim_hex8(clamp(v));
+    sim_hex8(clamp(12));
+    sim_hex8(clamp(0));
     sim_putc('\n');
-    // CHECK: 03140a0006000b
+    // CHECK: 03140a0006000b050902
     sim_exit();
 }

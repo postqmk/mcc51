@@ -22,4 +22,8 @@ unsigned foldDeadCopies(mir::Function &MF);
 // functions, whose returns restore state, are left alone. Run on final
 // code, after frames and the call graph are laid out.
 unsigned convertTailCalls(mir::Function &MF);
+
+// Replace a jump to a block that only returns with the return itself.
+// Same restrictions and timing as convertTailCalls.
+unsigned inlineReturns(mir::Function &MF);
 } // namespace mcc51
