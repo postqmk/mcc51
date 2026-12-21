@@ -2,6 +2,7 @@
 // selector does not handle, clone code shared between interrupt handlers and
 // the main line (static frames, docs/ABI.md).
 #include "CodeGen/Prepare.h"
+#include "Intrinsics.h"
 #include "Program.h"
 #include "Target.h"
 
@@ -19,97 +20,6 @@ using namespace llvm;
 namespace mcc51 {
 
 namespace {
-
-// Expand min/max/abs/saturating intrinsics into compares and selects.
-bool expandIntrinsics(Function &F) {
-    bool changed = false;
-    for (Instruction &I : make_early_inc_range(instructions(F))) {
-        auto *II = dyn_cast<IntrinsicInst>(&I);
-        if (!II) continue;
-        IRBuilder<> B(II);
-        Value *r = nullptr;
-        switch (II->getIntrinsicID()) {
-        case Intrinsic::umin:
-            r = B.CreateSelect(B.CreateICmpULT(II->getArgOperand(0), II->getArgOperand(1)), II->getArgOperand(0),
-                               II->getArgOperand(1));
-            break;
-        case Intrinsic::umax:
-            r = B.CreateSelect(B.CreateICmpUGT(II->getArgOperand(0), II->getArgOperand(1)), II->getArgOperand(0),
-                               II->getArgOperand(1));
-            break;
-        case Intrinsic::smin:
-            r = B.CreateSelect(B.CreateICmpSLT(II->getArgOperand(0), II->getArgOperand(1)), II->getArgOperand(0),
-                               II->getArgOperand(1));
-            break;
-        case Intrinsic::smax:
-            r = B.CreateSelect(B.CreateICmpSGT(II->getArgOperand(0), II->getArgOperand(1)), II->getArgOperand(0),
-                               II->getArgOperand(1));
-            break;
-        case Intrinsic::abs: {
-            Value *x = II->getArgOperand(0);
-            r = B.CreateSelect(B.CreateICmpSLT(x, ConstantInt::get(x->getType(), 0)), B.CreateNeg(x), x);
-            break;
-        }
-        case Intrinsic::uadd_sat: {
-            Value *x = II->getArgOperand(0), *y = II->getArgOperand(1);
-            Value *sum = B.CreateAdd(x, y);
-            r = B.CreateSelect(B.CreateICmpULT(sum, x), ConstantInt::getAllOnesValue(x->getType()), sum);
-            break;
-        }
-        case Intrinsic::usub_sat: {
-            Value *x = II->getArgOperand(0), *y = II->getArgOperand(1);
-            r = B.CreateSelect(B.CreateICmpULT(x, y), ConstantInt::get(x->getType(), 0), B.CreateSub(x, y));
-            break;
-        }
-        case Intrinsic::bswap: {
-            Value *x = II->getArgOperand(0);
-            unsigned bytes = x->getType()->getIntegerBitWidth() / 8;
-            Value *acc = ConstantInt::get(x->getType(), 0);
-            for (unsigned i = 0; i < bytes; ++i) {
-                Value *byte = B.CreateAnd(B.CreateLShr(x, i * 8), 0xff);
-                acc = B.CreateOr(acc, B.CreateShl(byte, (bytes - 1 - i) * 8));
-            }
-            r = acc;
-            break;
-        }
-        case Intrinsic::fshl:
-        case Intrinsic::fshr: {
-            // Only constant shift amounts appear in practice.
-            auto *amt = dyn_cast<ConstantInt>(II->getArgOperand(2));
-            if (!amt) break;
-            Value *x = II->getArgOperand(0), *y = II->getArgOperand(1);
-            unsigned w = x->getType()->getIntegerBitWidth();
-            unsigned s = amt->getZExtValue() % w;
-            if (II->getIntrinsicID() == Intrinsic::fshr) s = (w - s) % w;
-            r = s == 0 ? x : B.CreateOr(B.CreateShl(x, s), B.CreateLShr(y, w - s));
-            break;
-        }
-        case Intrinsic::lifetime_start:
-        case Intrinsic::lifetime_end:
-        case Intrinsic::assume:
-        case Intrinsic::experimental_noalias_scope_decl:
-        case Intrinsic::dbg_value:
-        case Intrinsic::dbg_declare:
-        case Intrinsic::dbg_label:
-        case Intrinsic::donothing:
-        case Intrinsic::sideeffect:
-            II->eraseFromParent();
-            changed = true;
-            continue;
-        case Intrinsic::expect:
-            r = II->getArgOperand(0);
-            break;
-        default:
-            break;
-        }
-        if (r) {
-            II->replaceAllUsesWith(r);
-            II->eraseFromParent();
-            changed = true;
-        }
-    }
-    return changed;
-}
 
 bool isInterrupt(const Function &F) { return F.hasFnAttribute(kAttrInterrupt); }
 

@@ -37,6 +37,7 @@ configure_file(src/Config.h.in ${CMAKE_BINARY_DIR}/generated/Config.h @ONLY)
 add_executable(mcc51
   src/Driver.cpp
   src/Frontend.cpp
+  src/Intrinsics.cpp
   src/Link.cpp
   src/PointerRange.cpp
   src/Program.cpp

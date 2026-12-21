@@ -1,5 +1,6 @@
 // Whole-program IR. See Program.h and docs/PLAN.md (M2).
 #include "Program.h"
+#include "Intrinsics.h"
 #include "Target.h"
 
 #include <llvm/ADT/SetVector.h>
@@ -411,7 +412,8 @@ bool isSparseFactor(const Value *V) {
 bool Program::lowerOps() {
     Module &M = *module_;
     bool lowered = false;
-    for (Function &F : M)
+    for (Function &F : M) {
+        lowered |= expandMulOverflow(F);
         for (Instruction &I : make_early_inc_range(instructions(F))) {
             auto *BO = dyn_cast<BinaryOperator>(&I);
             if (!BO || !BO->getType()->isIntegerTy()) continue;
@@ -442,11 +444,16 @@ bool Program::lowerOps() {
             FunctionCallee fn = M.getOrInsertFunction(std::string("__mcc51_") + op + std::to_string(n),
                                                       FunctionType::get(T, {T, T}, false));
             CallInst *call = B.CreateCall(fn, {ext(BO->getOperand(0)), ext(BO->getOperand(1))});
-            call->setDebugLoc(BO->getDebugLoc());
+            // Hoisting drops an instruction's position, but the verifier
+            // wants one on calls in functions with debug info.
+            DebugLoc loc = BO->getDebugLoc();
+            if (DISubprogram *SP = F.getSubprogram(); SP && !loc) loc = DILocation::get(F.getContext(), 0, 0, SP);
+            call->setDebugLoc(loc);
             BO->replaceAllUsesWith(B.CreateTrunc(call, BO->getType()));
             BO->eraseFromParent();
             lowered = true;
         }
+    }
     return lowered;
 }
 
