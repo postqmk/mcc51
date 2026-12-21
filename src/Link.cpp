@@ -15,6 +15,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <string>
 
 using namespace llvm;
@@ -45,6 +46,20 @@ bool writeIR(Module &M, const std::string &path) {
 std::string fileSha256(const std::string &path) {
     auto buf = MemoryBuffer::getFile(path);
     return buf ? toHex(SHA256::hash(arrayRefFromStringRef((*buf)->getBuffer())), true) : "";
+}
+
+// A unit whose code all moved into other units writes no module. Remove
+// what an earlier build wrote in its place, so that tools reading listings
+// from the object tree never find a stale copy beside the bitcode.
+void removeStaleModules(const Program &program, const BackendResult &result) {
+    std::set<std::string> written;
+    for (const LinkedModule &m : result.linked) written.insert(m.asmFile);
+    for (const UnitRecord &u : program.units()) {
+        if (u.runtime || !StringRef(u.bitcode).ends_with(".bc")) continue;
+        std::string base = u.bitcode.substr(0, u.bitcode.size() - 3);
+        if (written.count(base + ".asm")) continue;
+        for (const char *ext : {".asm", ".lst", ".rel", ".rst", ".sym"}) sys::fs::remove(base + ext);
+    }
 }
 
 // <output base>.mcc51.json: the proof that mcc51 generated every unit. It
@@ -187,6 +202,7 @@ int linkMain(int argc, char **argv) {
     bopts.promoteData = promoteData;
     BackendResult result;
     if (!generateProgram(program.module(), bopts, &result)) return 1;
+    removeStaleModules(program, result);
     return writeStamp(output, program, result) ? 0 : 1;
 }
 
