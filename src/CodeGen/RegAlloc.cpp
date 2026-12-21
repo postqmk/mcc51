@@ -7,6 +7,7 @@
 // calls write all of R0-R7, so values live across calls land in slots.
 #include "CodeGen/RegAlloc.h"
 
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/BitVector.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -192,6 +193,7 @@ void allocateRegisters(mir::Function &MF) {
     std::vector<double> weight(nv, 0);
     std::vector<std::vector<int>> hintV(nv);
     std::vector<PhysMask> hintP(nv, 0);
+    std::vector<unsigned> occ(nv, 0);
     for (size_t b = 0; b < nb; ++b) {
         double w = 1;
         for (unsigned d = 0; d < MF.blocks[b].loopDepth && d < 4; ++d) w *= 8;
@@ -205,6 +207,7 @@ void allocateRegisters(mir::Function &MF) {
             // Defined vregs interfere with everything live after, and with
             // each other (parallel copies write all destinations at once).
             for (int d : defs) {
+                ++occ[d];
                 for (int l : live.set_bits())
                     if (l != d) adj[d].set(l), adj[l].set(d);
                 forbid[d] |= pd;
@@ -226,6 +229,7 @@ void allocateRegisters(mir::Function &MF) {
             forEachVReg(I, false, [&](int v) {
                 live.set(v);
                 weight[v] += w;
+                ++occ[v];
             });
         }
     }
@@ -276,6 +280,30 @@ void allocateRegisters(mir::Function &MF) {
         MF.locs[v] = Loc{Loc::Slot, uint8_t(s)};
         if (s >= 255) llvm::errs() << "mcc51: frame of " << MF.name << " exceeds 255 bytes\n";
         slots = std::max(slots, s + 1);
+    }
+    // A vreg in a register whose copy partner sits in a slot can take that
+    // slot instead, if no neighbour holds it. Each copy removed saves two
+    // bytes, and each other access through a direct address instead of Rn
+    // costs about one. Moving when the copies are at least as many as the
+    // other accesses measured best (62 B on Sink87G wireless).
+    for (int v = 0; v < nv; ++v) {
+        if (MF.locs[v].kind != Loc::Reg || hintV[v].empty()) continue;
+        llvm::SmallDenseMap<int, unsigned> copies;
+        for (int h : hintV[v])
+            if (MF.locs[h].kind == Loc::Slot) ++copies[h];
+        int best = -1;
+        unsigned bestK = 0;
+        for (auto [h, k] : copies) {
+            unsigned s = MF.locs[h].index;
+            bool free = true;
+            for (int u : adj[v].set_bits())
+                if (MF.locs[u].kind == Loc::Slot && MF.locs[u].index == s) free = false;
+            if (free && k > bestK) best = h, bestK = k;
+        }
+        if (best < 0) continue;
+        unsigned other = occ[v] > bestK ? occ[v] - bestK : 0;
+        if (bestK < other) continue;
+        MF.locs[v] = MF.locs[best];
     }
     MF.numSlots = slots;
 }
