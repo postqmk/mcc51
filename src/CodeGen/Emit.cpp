@@ -59,7 +59,7 @@ std::string hex4(int v) {
 class FunctionEmitter {
 public:
     FunctionEmitter(Context &C, const mir::Function &MF, std::set<int> &syms) : C(C), MF(MF), syms_(syms) {}
-    std::string run();
+    std::string run(std::vector<EmitSite> *sites);
 
 private:
     Context &C;
@@ -77,6 +77,8 @@ private:
         int label = -1;
         bool longForm = false;
         int shortSize = 0;
+        bool site = false;     // lcall or ljmp that may become acall or ajmp
+        bool paged = false;    // emitted as acall/ajmp (Context::shortSites)
     };
     std::vector<Line> lines_;
     int jumpTables_ = 0;
@@ -165,6 +167,16 @@ private:
         l.condText = prefix;
         l.target = label;
         l.size = l.shortSize = shortSize;
+        l.paged = C.shortSites.count({MF.name, int(lines_.size())}) != 0;
+        lines_.push_back(l);
+    }
+    // lcall or ljmp to a symbol; acall or ajmp when chosen.
+    void addFar(const std::string &op, const std::string &target) {
+        Line l;
+        l.site = true;
+        l.paged = C.shortSites.count({MF.name, int(lines_.size())}) != 0;
+        l.text = (l.paged ? (op == "lcall" ? "acall\t" : "ajmp\t") : op + "\t") + target;
+        l.size = l.paged ? 2 : 3;
         lines_.push_back(l);
     }
     void emitInst(const Inst &I);
@@ -317,13 +329,13 @@ void FunctionEmitter::emitInst(const Inst &I) {
         return;
     case Op::SJMP: case Op::LJMP:
         if (a.kind == RK::Label) addBranch(Op::SJMP, "sjmp", a.label, 2);
-        else add("ljmp\t" + a.text, 3);
+        else addFar("ljmp", a.text);
         return;
     case Op::JMP:
         add("jmp\t@a+dptr", 1);
         return;
     case Op::LCALL:
-        add("lcall\t" + a.text, 3);
+        addFar("lcall", a.text);
         return;
     case Op::RET: add("ret", 1); return;
     case Op::RETI: add("reti", 1); return;
@@ -334,7 +346,7 @@ void FunctionEmitter::emitInst(const Inst &I) {
     }
 }
 
-std::string FunctionEmitter::run() {
+std::string FunctionEmitter::run(std::vector<EmitSite> *sites) {
     for (const Block &B : MF.blocks)
         for (const Inst &I : B.insts) emitInst(I);
 
@@ -373,9 +385,10 @@ std::string FunctionEmitter::run() {
             long disp = at.at(l.target) - end[i];
             if (disp < -128 || disp > 127) {
                 l.longForm = true;
-                if (l.op == Op::SJMP) l.size = 3;
-                else if (l.op == Op::JZ || l.op == Op::JNZ || l.op == Op::JC || l.op == Op::JNC) l.size = 5;
-                else l.size = l.shortSize + 5; // cjne/djnz/jb/jnb + sjmp + ljmp
+                int jmp = l.paged ? 2 : 3; // ajmp or ljmp
+                if (l.op == Op::SJMP) l.size = jmp;
+                else if (l.op == Op::JZ || l.op == Op::JNZ || l.op == Op::JC || l.op == Op::JNC) l.size = 2 + jmp;
+                else l.size = l.shortSize + 2 + jmp; // cjne/djnz/jb/jnb + sjmp + ljmp
                 changed = true;
             }
         }
@@ -385,7 +398,16 @@ std::string FunctionEmitter::run() {
     llvm::raw_string_ostream os(out);
     // Ordinary symbols, so labels in inline assembly cannot end their scope.
     auto lab = [&](int l) { return MF.name + "$" + std::to_string(l); };
-    for (const Line &l : lines_) {
+    int lineNo = 0; // lines written so far
+    size_t counted = 0;
+    auto here = [&]() {
+        lineNo += int(std::count(out.begin() + long(counted), out.end(), '\n'));
+        counted = out.size();
+        return lineNo;
+    };
+    for (size_t li = 0; li < lines_.size(); ++li) {
+        const Line &l = lines_[li];
+        if (sites && l.site) sites->push_back({int(li), here()});
         if (l.isLabel) {
             os << lab(l.label) << ":\n";
             continue;
@@ -400,15 +422,21 @@ std::string FunctionEmitter::run() {
                     os << "\t" << l.condText << lab(l.target) << "\n";
                 continue;
             }
+            const char *jmp = l.paged ? "ajmp" : "ljmp";
+            int skip = l.paged ? 4 : 5;
             if (l.op == Op::SJMP) {
-                os << "\tljmp\t" << lab(l.target) << "\n";
+                if (sites) sites->push_back({int(li), here()});
+                os << "\t" << jmp << "\t" << lab(l.target) << "\n";
             } else if (l.op == Op::JZ || l.op == Op::JNZ || l.op == Op::JC || l.op == Op::JNC) {
                 const char *inv = l.op == Op::JZ ? "jnz" : l.op == Op::JNZ ? "jz" : l.op == Op::JC ? "jnc" : "jc";
-                os << "\t" << inv << "\t.+5\n\tljmp\t" << lab(l.target) << "\n";
+                os << "\t" << inv << "\t.+" << skip << "\n";
+                if (sites) sites->push_back({int(li), here()});
+                os << "\t" << jmp << "\t" << lab(l.target) << "\n";
             } else {
-                // branch to the ljmp when taken, otherwise skip it.
-                os << "\t" << l.condText << ".+" << l.shortSize + 2 << "\n\tsjmp\t.+5\n\tljmp\t" << lab(l.target)
-                   << "\n";
+                // branch to the jump when taken, otherwise skip it.
+                os << "\t" << l.condText << ".+" << l.shortSize + 2 << "\n\tsjmp\t.+" << skip << "\n";
+                if (sites) sites->push_back({int(li), here()});
+                os << "\t" << jmp << "\t" << lab(l.target) << "\n";
             }
             continue;
         }
@@ -424,9 +452,10 @@ std::string FunctionEmitter::run() {
 
 } // namespace
 
-std::string emitFunctionBody(Context &C, const mir::Function &MF, std::set<int> &symsUsed) {
+std::string emitFunctionBody(Context &C, const mir::Function &MF, std::set<int> &symsUsed,
+                             std::vector<EmitSite> *sites) {
     FunctionEmitter E(C, MF, symsUsed);
-    return E.run();
+    return E.run(sites);
 }
 
 } // namespace mcc51

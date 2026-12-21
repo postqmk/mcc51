@@ -17,6 +17,7 @@ struct BackendOptions {
     std::string sdld = "sdld";
     bool verbose = false;
     bool peephole = true; // post-allocation clean-ups (Peephole.h)
+    bool pagedJumps = true; // acall/ajmp where the linked layout allows
     // Place XDATA objects whose address never escapes in free direct RAM.
     bool promoteData = true;
     std::set<std::string> promote; // the objects so placed; chosen when empty

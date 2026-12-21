@@ -51,6 +51,10 @@ public:
 
     unsigned byteSize(llvm::Type *T) const;
 
+    // Call and jump sites emitted in the 2 KiB page forms (acall, ajmp),
+    // keyed by function symbol and emitter line; chosen by link feedback.
+    std::set<std::pair<std::string, int>> shortSites;
+
     unsigned errors = 0;
     bool quiet = false; // count errors without printing them (trial layouts)
     void error(const std::string &loc, const std::string &msg);

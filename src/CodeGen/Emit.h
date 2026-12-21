@@ -9,5 +9,11 @@
 namespace mcc51 {
 // Body of MF in sdas8051 syntax, after allocation and copy lowering.
 // Adds every symbol the body references to symsUsed.
-std::string emitFunctionBody(Context &C, const mir::Function &MF, std::set<int> &symsUsed);
+// A call or long jump in the emitted body: its key for Context::shortSites
+// and its line within the returned text, counted from 0.
+struct EmitSite {
+    int key, line;
+};
+std::string emitFunctionBody(Context &C, const mir::Function &MF, std::set<int> &symsUsed,
+                             std::vector<EmitSite> *sites = nullptr);
 } // namespace mcc51

@@ -25,8 +25,8 @@ uint8_t framed(uint8_t v) {
 
 // CHECK-LABEL: _isr_bank0:
 // CHECK: push 0x07
-// CHECK: lcall _leaf{{$}}
-// CHECK: lcall _framed.isr1
+// CHECK: {{[al]}}call _leaf{{$}}
+// CHECK: {{[al]}}call _framed.isr1
 // CHECK: reti
 void isr_bank0(void) __interrupt(1) {
     out1 = leaf(in);
@@ -34,7 +34,7 @@ void isr_bank0(void) __interrupt(1) {
 }
 
 // CHECK-LABEL: _isr_bank2:
-// CHECK: lcall _leaf.isr3
+// CHECK: {{[al]}}call _leaf.isr3
 // CHECK: reti
 void isr_bank2(void) __interrupt(3) __using(2) { out2 = leaf(in); }
 

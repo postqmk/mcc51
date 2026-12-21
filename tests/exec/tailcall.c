@@ -22,14 +22,14 @@ static NOINLINE uint8_t twice(uint8_t x) { return (uint8_t)(x * 2); }
 static NOINLINE uint16_t wide(uint8_t x) { return (uint16_t)x << 9; }
 
 // ASM-LABEL: _bump:
-// ASM: ljmp _count
+// ASM: {{[al]}}jmp _count
 static NOINLINE void bump(void) {
     hits += 2;
     count();
 }
 
 // ASM-LABEL: _quad:
-// ASM: ljmp _twice
+// ASM: {{[al]}}jmp _twice
 static NOINLINE uint8_t quad(uint8_t x) { return twice(twice(x)); }
 
 static NOINLINE uint16_t pick(uint8_t x) {

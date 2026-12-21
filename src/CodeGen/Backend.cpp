@@ -11,6 +11,8 @@
 #include "Target.h"
 #include "Util.h"
 
+#include <regex>
+#include <sstream>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
@@ -132,6 +134,8 @@ private:
     std::vector<std::pair<unsigned, std::string>> iramInit; // address, byte expression
     unsigned frameBase = 0, frameEnd = 0, stackStart = 0, stackNeed = 0, xovlSize = 0;
     std::vector<std::string> asmFiles;
+    // Per unit assembly file: 1-based line of each call or long jump site.
+    std::map<std::string, std::map<int, std::pair<std::string, int>>> siteLines;
     std::vector<LinkedModule> linked;
     std::string programAsm;
     std::string programUnit() const {
@@ -149,7 +153,10 @@ private:
     bool layoutFrames();
     bool emitUnits();
     bool emitProgramModule();
-    bool assembleAndLink();
+    // 0 linked, 1 linked except for 2 KiB page errors (pageErrorsOk only),
+    // -1 failed.
+    int assembleAndLink(bool pageErrorsOk = false);
+    bool relaxPagedSites();
 
 public:
     BackendResult result() const {
@@ -740,6 +747,8 @@ bool Backend::layoutFrames() {
 
 bool Backend::emitUnits() {
     bool ok = true;
+    asmFiles.clear();
+    siteLines.clear();
     std::map<std::string, std::vector<int>> unitFuncs;
     std::map<std::string, std::vector<GlobalVariable *>> unitVars;
     std::vector<std::string> unitOrder;
@@ -766,11 +775,17 @@ bool Backend::emitUnits() {
         raw_string_ostream os(text), ds(data);
         std::set<int> syms;
         std::vector<std::string> globls;
+        std::vector<std::pair<int, std::pair<std::string, int>>> sites; // line in text, from 0
+        int textLines = 1;
         os << "\t.area CSEG (CODE)\n";
         for (int f : unitFuncs[unit]) {
             mir::Function &MF = funcs[f].MF;
             globls.push_back(MF.name);
-            os << MF.name << ":\n" << emitFunctionBody(C, MF, syms);
+            std::vector<EmitSite> fs;
+            std::string body = emitFunctionBody(C, MF, syms, &fs);
+            for (const EmitSite &s : fs) sites.push_back({textLines + 1 + s.line, {MF.name, s.key}});
+            os << MF.name << ":\n" << body;
+            textLines += 1 + int(std::count(body.begin(), body.end(), '\n'));
         }
         std::string cnst, xseg, xiseg, xinit;
         raw_string_ostream cs(cnst), xs(xseg), xis(xiseg), xin(xinit);
@@ -822,6 +837,8 @@ bool Backend::emitUnits() {
             if (used.count(name)) hs << name << "\t= " << hex(addr) << "\n";
 
         std::string path = unit + ".asm";
+        int headerLines = int(std::count(header.begin(), header.end(), '\n'));
+        for (auto &[line, key] : sites) siteLines[path][headerLines + line + 1] = key;
         sys::fs::create_directories(sys::path::parent_path(path));
         if (!writeFile(path, header + text + data)) return false;
         asmFiles.push_back(path);
@@ -998,7 +1015,8 @@ int runTool(const std::string &tool, const std::vector<std::string> &args, bool 
     return rc;
 }
 
-bool Backend::assembleAndLink() {
+int Backend::assembleAndLink(bool pageErrorsOk) {
+    linked.clear();
     std::vector<std::string> rels;
     std::vector<std::string> all{programAsm};
     all.insert(all.end(), asmFiles.begin(), asmFiles.end());
@@ -1006,7 +1024,7 @@ bool Backend::assembleAndLink() {
         std::string rel = a.substr(0, a.size() - 4) + ".rel";
         if (runTool(opts.sdas, {"-plosgffw", rel, a}, opts.verbose) != 0) {
             errs() << "mcc51: assembling " << a << " failed\n";
-            return false;
+            return -1;
         }
         rels.push_back(rel);
         linked.push_back({a, rel});
@@ -1021,30 +1039,99 @@ bool Backend::assembleAndLink() {
     ls << "-b HOME = 0x0000\n-b XSEG = 0x0001\n";
     for (auto &r : rels) ls << r << "\n";
     ls << "-e\n";
-    if (!writeFile(lk, script)) return false;
+    if (!writeFile(lk, script)) return -1;
     std::string log = base + ".ldlog";
     sys::fs::remove(log); // redirection does not truncate an existing file
     int rc = runTool(opts.sdld, {"-nf", lk}, opts.verbose, log);
     auto buf = MemoryBuffer::getFile(log);
-    bool warned = false;
+    bool warned = false, paged = false;
     if (buf) {
         StringRef out = (*buf)->getBuffer();
-        if (!out.trim().empty()) errs() << out;
+        // Page errors are expected while acall and ajmp sites settle.
+        SmallVector<StringRef> lines;
+        out.split(lines, '\n');
+        std::string other;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (lines[i].contains("2K Page relocation error")) {
+                paged = true;
+                while (i + 1 < lines.size() && lines[i + 1].starts_with(" ")) ++i; // its detail lines
+                continue;
+            }
+            other += lines[i].str() + "\n";
+        }
+        if (!pageErrorsOk) other = out.str();
+        if (!StringRef(other).trim().empty()) errs() << other;
         warned = out.contains("Undefined") || out.contains("ERROR") || out.contains("overlap") ||
-                 out.contains("Insufficient");
+                 out.contains("Insufficient") || (paged && !pageErrorsOk);
+        if (StringRef(other).contains("Warning")) warned = true;
     }
+    if (paged && pageErrorsOk && !warned) return 1;
     if (rc != 0 || warned) {
         errs() << "mcc51: linking " << opts.output << " failed\n";
-        return false;
+        return -1;
     }
     // sdld always writes Intel HEX as .ihx.
     if (base + ".ihx" != opts.output) {
         if (auto ec = sys::fs::rename(base + ".ihx", opts.output)) {
             errs() << "mcc51: cannot rename " << base << ".ihx: " << ec.message() << "\n";
-            return false;
+            return -1;
         }
     }
-    return true;
+    return 0;
+}
+
+// Calls and long jumps whose target shares the 2 KiB page of the next
+// instruction can use acall and ajmp, a byte shorter. Only the linker knows
+// final addresses, so link with long forms, read each site's address and
+// target from the relocated listings, link again with the in-page sites
+// shortened, and demote every site sdld reports as out of page. Demotion
+// grows the code and may push other sites out, so repeat; sites are added
+// only in the first rounds, which makes the set shrink afterwards.
+bool Backend::relaxPagedSites() {
+    static const std::regex row(R"(^\s+([0-9A-F]{4,8})\s+((?:[0-9A-F]{2}\s)+)\s*\[\s*\d+\]\s+(\d+)\s)");
+    int last = 0; // the long-form link before the first round was clean
+    for (int round = 1;; ++round) {
+        std::set<std::pair<std::string, int>> grow, bad;
+        for (auto &[path, lines] : siteLines) {
+            auto buf = MemoryBuffer::getFile(path.substr(0, path.size() - 4) + ".rst");
+            if (!buf) {
+                errs() << "mcc51: cannot read the listing of " << path << "\n";
+                return false;
+            }
+            SmallVector<StringRef> rows;
+            (*buf)->getBuffer().split(rows, '\n');
+            for (size_t i = 0; i < rows.size(); ++i) {
+                std::cmatch m;
+                if (!std::regex_search(rows[i].begin(), rows[i].end(), m, row)) continue;
+                auto it = lines.find(std::stoi(m[3].str()));
+                if (it == lines.end()) continue;
+                // sdld writes the error before the row it relocates.
+                if (i > 0 && rows[i - 1].contains("2K Page relocation error")) {
+                    bad.insert(it->second);
+                    continue;
+                }
+                std::istringstream bytes(m[2].str());
+                std::vector<unsigned> b;
+                for (std::string x; bytes >> x;) b.push_back(unsigned(std::stoul(x, nullptr, 16)));
+                if (b.size() != 3 || (b[0] != 0x02 && b[0] != 0x12)) continue; // already short
+                unsigned at = unsigned(std::stoul(m[1].str(), nullptr, 16));
+                unsigned target = b[1] << 8 | b[2];
+                if (((at + 2) & 0xf800) == (target & 0xf800)) grow.insert(it->second);
+            }
+        }
+        bool changed = false;
+        for (auto &k : bad) changed |= C.shortSites.erase(k) != 0;
+        if (round <= 2)
+            for (auto &k : grow) changed |= C.shortSites.insert(k).second;
+        if (!changed) {
+            if (last != 0) errs() << "mcc51: 2 KiB page errors outside the call and jump sites\n";
+            return last == 0;
+        }
+        if (!emitUnits() || C.errors) return false;
+        last = assembleAndLink(true);
+        if (last < 0) return false;
+        if (last == 0 && round > 2) return true;
+    }
 }
 
 bool Backend::layout() {
@@ -1082,7 +1169,8 @@ bool Backend::run() {
     if (opts.verbose)
         errs() << "mcc51: frames " << hex(frameBase, 2) << "-" << hex(frameEnd, 2) << ", stack from "
                << hex(stackStart, 2) << " needs " << stackNeed << ", xovl " << xovlSize << "\n";
-    return assembleAndLink();
+    if (assembleAndLink() != 0) return false;
+    return !opts.pagedJumps || relaxPagedSites();
 }
 
 } // namespace
