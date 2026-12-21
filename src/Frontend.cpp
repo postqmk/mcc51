@@ -88,9 +88,12 @@ bool adaptPreprocessed(const std::string &in, std::string &out, std::string &err
             continue;
         }
         if (std::isdigit((unsigned char)c)) {
-            // pp-number: keep suffixes and exponents together.
+            // pp-number: keep suffixes, exponents and C23 digit separators
+            // (1'000) together. Only a quote that follows an identifier
+            // starts a character literal (u8'x').
             size_t j = i;
             while (j < in.size() && (isIdentChar(in[j]) || in[j] == '.' ||
+                                     (in[j] == '\'' && j + 1 < in.size() && isIdentChar(in[j + 1])) ||
                                      ((in[j] == '+' || in[j] == '-') && j > i &&
                                       std::strchr("eEpP", in[j - 1]))))
                 ++j;
@@ -152,7 +155,10 @@ bool adaptPreprocessed(const std::string &in, std::string &out, std::string &err
             }
             if (id == "__critical") {
                 if (depth == 0) {
-                    out += "__attribute__((annotate(\"mcc51.critical\")))";
+                    // Clang refuses nothrow on a statement. Should the brace
+                    // count ever be wrong, a block then fails to compile
+                    // instead of silently losing its critical section.
+                    out += "__attribute__((annotate(\"mcc51.critical\"), nothrow))";
                     i = j;
                     continue;
                 }
@@ -177,7 +183,7 @@ bool adaptPreprocessed(const std::string &in, std::string &out, std::string &err
             continue;
         }
         if (c == '{') ++depth;
-        if (c == '}') --depth;
+        if (c == '}' && --depth < 0) return fail("unbalanced '}'");
         out += c;
         ++i;
     }

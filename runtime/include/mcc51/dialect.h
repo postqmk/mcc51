@@ -36,7 +36,8 @@
  * declaration saves and clears EA, with a cleanup that restores it:
  *   { unsigned char __mcc51_ea __attribute__((cleanup(__mcc51_critical_exit)))
  *         = __mcc51_critical_enter(); ... }
- * A __critical function qualifier becomes annotate("mcc51.critical").
+ * A __critical function qualifier becomes annotate("mcc51.critical") with
+ * nothrow, which Clang refuses on a statement.
  * __asm ... __endasm becomes a volatile basic asm statement. */
 unsigned char __mcc51_critical_enter(void);
 void __mcc51_critical_exit(unsigned char *saved);
