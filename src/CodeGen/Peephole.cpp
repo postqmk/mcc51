@@ -431,6 +431,28 @@ unsigned useIncDec(Function &MF) {
     return changed;
 }
 
+unsigned compareInPlace(Function &MF) {
+    if (MF.naked) return 0;
+    unsigned changed = 0;
+    for (size_t b = 0; b < MF.blocks.size(); ++b) {
+        auto &insts = MF.blocks[b].insts;
+        for (size_t i = 0; i + 1 < insts.size(); ++i) {
+            Inst &L = insts[i], &C = insts[i + 1];
+            if (L.op != Op::MOV || !L.a.isReg(A) || L.defs || C.op != Op::CJNE || !C.a.isReg(A) || C.defs ||
+                C.b.kind != Operand::Imm)
+                continue;
+            MovClass x = movClass(MF, L.b);
+            if (x != MovClass::Rn && x != MovClass::Indirect) continue;
+            if (!deadAfter(MF, b, i + 1, A)) continue;
+            C.a = L.b;
+            C.uses |= L.uses;
+            insts.erase(insts.begin() + long(i));
+            ++changed;
+        }
+    }
+    return changed;
+}
+
 unsigned inlineReturns(Function &MF) {
     if (MF.interrupt || MF.critical || MF.naked) return 0;
     std::vector<const Inst *> retOf; // label -> its block's first instruction if that is a ret

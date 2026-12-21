@@ -23,6 +23,10 @@ unsigned foldDeadCopies(mir::Function &MF);
 // A or C.
 unsigned useIncDec(mir::Function &MF);
 
+// "mov a,X; cjne a,#k,L" with X a register or @Ri becomes "cjne X,#k,L"
+// when A is dead afterwards on the fall-through path.
+unsigned compareInPlace(mir::Function &MF);
+
 // Turn a call whose return is the function's own (nothing but labels and
 // jumps lead from it to a ret) into a jump. Handlers, critical and naked
 // functions, whose returns restore state, are left alone. Run on final
