@@ -151,6 +151,7 @@ private:
     void computeRegUse();
     void insertFrameCode();
     bool layoutFrames();
+    bool checkAbsoluteXdata();
     bool emitUnits();
     bool emitProgramModule();
     // 0 linked, 1 linked except for 2 KiB page errors (pageErrorsOk only),
@@ -748,6 +749,25 @@ bool Backend::layoutFrames() {
     return ok;
 }
 
+// XSEG, XISEG and XOVL follow each other from 0x0001. An __at object that
+// shares bytes with them would silently alias another object.
+bool Backend::checkAbsoluteXdata() {
+    unsigned end = 1 + xovlSize;
+    for (const auto &[GV, p] : C.globals)
+        if (p.kind == GlobalPlace::Xram && !p.absolute) end += std::max(1u, p.size);
+    bool ok = true;
+    for (GlobalVariable &GV : M.globals()) {
+        auto it = C.globals.find(&GV);
+        if (it == C.globals.end() || it->second.kind != GlobalPlace::Xram || !it->second.absolute) continue;
+        const GlobalPlace &p = it->second;
+        if (p.addr >= end || p.addr + std::max(1u, p.size) <= 1) continue;
+        C.error("mcc51", "'" + GV.getName().str() + "' at XDATA " + hex(p.addr) +
+                             " overlaps the program's own storage at 0x0001-" + hex(end - 1));
+        ok = false;
+    }
+    return ok;
+}
+
 bool Backend::emitUnits() {
     bool ok = true;
     asmFiles.clear();
@@ -1161,7 +1181,7 @@ bool Backend::layout() {
 }
 
 bool Backend::run() {
-    if (!layout()) return false;
+    if (!layout() || !checkAbsoluteXdata()) return false;
     if (opts.peephole)
         for (FuncInfo &fi : funcs) {
             convertTailCalls(fi.MF);
