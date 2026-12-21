@@ -52,6 +52,13 @@ object the pointer refers to.
   objects. `__data` objects come next, first fit, followed by the static
   frames, `__idata` objects and the stack. A link fails if the worst-case
   stack depth does not fit below 0x100.
+- An ordinary (XRAM) object can move to direct RAM if every access is a
+  load or store at a constant offset, so that it never escapes. A
+  boolean with a zero initializer goes to a free bit in 0x20–0x2F instead.
+  The linker tries layouts in order of accesses per byte and keeps the
+  largest set for which frames and the worst-case stack still fit
+  (`tests/exec/promote.c`, `--no-promote-data`). Volatile objects qualify:
+  the access stays a single `mov`.
 - XRAM starts at 0x0001. Address 0x0000 stays unused so that a null
   `__xdata` pointer never aliases an object. The areas are XSEG (zeroed),
   XISEG (initialized from XINIT) and XOVL (frame overlay).
@@ -72,6 +79,12 @@ object the pointer refers to.
   and return nothing. Their bodies must be inline assembly.
 - Indirect calls go through `__mcc51_icall`, which jumps through DPTR with
   `jmp @a+dptr`. The target is a 16-bit code address.
+- A call whose callee's return is also the caller's return becomes a
+  jump (`tests/exec/tailcall.c`). A return address on the stack therefore
+  does not always name the function that made the call.
+- Static functions may take narrowed pointers: a generic pointer
+  parameter or result whose every value comes from one space is passed in
+  that space's representation (`tests/exec/narrow.c`).
 - There are no reentrant functions, so recursion is rejected. Locals live
   in static frames. Byte values live in R0–R7 or in IRAM slots, and
   allocas live in XRAM. Frames overlay along the call graph. Main and each
@@ -123,4 +136,7 @@ assumes that it reads and writes memory.
 - the hash of every unit and runtime module, and its producer;
 - every module sdld received;
 - the IRAM layout (frames, stack start, worst-case stack) and the XRAM
-  overlay size (`tests/link/stamp.c`).
+  overlay size (`tests/link/stamp.c`);
+- `direct`: every object moved out of XRAM, with symbol, unit, space
+  (`data` or `bit`), address and size. Tools that look up an object's
+  address read it here, not from the map.
