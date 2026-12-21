@@ -813,6 +813,7 @@ bool Program::verify(bool final) {
         if (!isKnownAddrSpace(as)) error(where(GV), "unknown address space");
         if (GV.getValueType()->isFloatingPointTy()) error(where(GV), "floating-point objects are not supported");
     }
+    checkPointerRanges(M, [&](const std::string &loc, const std::string &msg) { error(loc, msg); });
     for (auto &[name, sites] : undefined) {
         std::string msg = "undefined reference to '" + name + "'";
         if (sites.size() > 1) msg += " (and " + std::to_string(sites.size() - 1) + " more)";

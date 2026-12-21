@@ -5,6 +5,7 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 
+#include <functional>
 #include <map>
 #include <set>
 #include <memory>
@@ -40,6 +41,11 @@ std::string commonDirectory(const std::vector<std::string> &paths);
 
 // Unit path recorded on a global object ("" if none).
 std::string unitOf(const llvm::GlobalObject &GO);
+
+// Report each conversion from a qualified to a generic pointer whose
+// address may have no place in the generic pointer map.
+void checkPointerRanges(llvm::Module &M,
+                        std::function<void(const std::string &loc, const std::string &msg)> report);
 
 // Multiplications by constants with at most this many set bits are
 // expanded into shifts and adds by the selector, not runtime calls.

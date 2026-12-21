@@ -38,6 +38,7 @@ add_executable(mcc51
   src/Driver.cpp
   src/Frontend.cpp
   src/Link.cpp
+  src/PointerRange.cpp
   src/Program.cpp
   src/CodeGen/Backend.cpp
   src/CodeGen/Context.cpp
