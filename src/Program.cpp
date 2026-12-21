@@ -309,6 +309,16 @@ bool Program::load(const ProgramOptions &opts) {
     }
     if (errors_) return false;
 
+    // SDCC calls this before its own static initialization. mcc51's startup
+    // already zeroes and initializes static storage, so a program that
+    // defines it for that purpose loses nothing. Anything else it does would
+    // be lost silently, so say so.
+    for (const char *name : {"__sdcc_external_startup", "_sdcc_external_startup"})
+        if (Function *hook = module_->getFunction(name); hook && !hook->isDeclaration())
+            errs() << where(*hook) << ": warning: '" << name
+                   << "' is SDCC's startup hook and is never called. mcc51's startup clears and "
+                      "initializes static storage before main\n";
+
     runtimeDir_ = opts.runtimeDir;
     keepFunctions_ = opts.keepFunctions;
     // One appendToCompilerUsed call: each call leaves the previous array
