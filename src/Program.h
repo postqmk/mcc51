@@ -18,9 +18,15 @@ struct ProgramOptions {
     std::string pipeline;            // empty: kDefaultPipeline
     std::string runtimeDir;          // runtime bitcode modules
     bool verbose = false;
+    // Functions to keep out of line under their own symbol, for probes and
+    // debugging. Matches the C name, including renamed statics (name.N).
+    std::vector<std::string> keepFunctions;
 };
 
 extern const char *const kDefaultPipeline;
+// Inliner threshold (LLVM's -inline-threshold). Code size dominates on
+// this target; see docs/LOG.md for the measurements behind the default.
+constexpr int kDefaultInlineThreshold = 0;
 
 // Source position of an instruction or global, "file:line" or "<unknown>".
 std::string where(const llvm::Instruction &I);
@@ -69,6 +75,7 @@ private:
     std::set<std::string> reported_;
     std::string runtimeDir_, runtimeUnitDir_;
     std::set<std::string> linkedRuntime_;
+    std::vector<std::string> keepFunctions_;
     unsigned nextUnit_ = 0;
     // Absolute objects by name: address space and address, for consistency.
     struct Abs {

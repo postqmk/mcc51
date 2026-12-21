@@ -286,6 +286,27 @@ bool Program::load(const ProgramOptions &opts) {
     if (errors_) return false;
 
     runtimeDir_ = opts.runtimeDir;
+    keepFunctions_ = opts.keepFunctions;
+    // One appendToCompilerUsed call: each call leaves the previous array
+    // holding the same addrspacecast, which then looks like a real use.
+    std::vector<GlobalValue *> kept;
+    for (const std::string &name : keepFunctions_) {
+        bool found = false;
+        for (Function &F : *module_) {
+            StringRef n = F.getName();
+            if (F.isDeclaration() || !(n == name || (n.starts_with(name + ".") &&
+                                                      n.drop_front(name.size() + 1).find_first_not_of("0123456789") ==
+                                                          StringRef::npos)))
+                continue;
+            F.addFnAttr(Attribute::NoInline);
+            F.addFnAttr(kAttrKeep);
+            kept.push_back(&F);
+            found = true;
+        }
+        // Probe lists are shared between builds; a function one build lacks is fine.
+        if (!found && opts.verbose) errs() << "mcc51: --keep-function " << name << ": not in this program\n";
+    }
+    if (!kept.empty()) appendToCompilerUsed(*module_, kept);
     runtimeUnitDir_ = commonDirectory(opts.inputs) + "/mcc51rt/";
     nextUnit_ = index;
     linkRuntime();
@@ -422,7 +443,8 @@ void Program::internalize(bool keepHelpers) {
         for (Function &F : M)
             if (F.getName().starts_with("__mcc51_") && !F.isDeclaration()) keep.insert(F.getName());
     for (Function &F : M)
-        if (F.hasFnAttribute(kAttrInterrupt) || F.hasFnAttribute(kAttrAsmRef)) keep.insert(F.getName());
+        if (F.hasFnAttribute(kAttrInterrupt) || F.hasFnAttribute(kAttrAsmRef) || F.hasFnAttribute(kAttrKeep))
+            keep.insert(F.getName());
     for (GlobalVariable &GV : M.globals())
         if (GV.getMetadata(kAttrAsmRef)) keep.insert(GV.getName());
     internalizeModule(M, [&](const GlobalValue &GV) {

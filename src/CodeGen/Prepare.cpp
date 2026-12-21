@@ -115,11 +115,90 @@ bool expandIntrinsics(Function &F) {
 
 bool isInterrupt(const Function &F) { return F.hasFnAttribute(kAttrInterrupt); }
 
+// A constant the selector encodes directly: a number, or a symbol plus a
+// constant offset, possibly converted between pointer spaces or to an integer.
+bool isSymbolic(const Constant *K) {
+    if (isa<ConstantInt>(K) || isa<GlobalValue>(K) || isa<ConstantPointerNull>(K) || isa<UndefValue>(K) ||
+        isa<ConstantAggregateZero>(K))
+        return true;
+    auto *CE = dyn_cast<ConstantExpr>(K);
+    if (!CE) return isa<ConstantAggregate>(K) || isa<ConstantDataSequential>(K);
+    switch (CE->getOpcode()) {
+    case Instruction::GetElementPtr:
+        for (unsigned i = 1; i < CE->getNumOperands(); ++i)
+            if (!isa<ConstantInt>(CE->getOperand(i))) return false;
+        return isSymbolic(CE->getOperand(0));
+    case Instruction::AddrSpaceCast:
+    case Instruction::BitCast:
+    case Instruction::PtrToInt:
+        return isSymbolic(CE->getOperand(0));
+    case Instruction::IntToPtr:
+        return isa<ConstantInt>(CE->getOperand(0));
+    default:
+        return false;
+    }
+}
+
+// Turn other constant expressions in instruction operands into instructions.
+bool expandConstantExprs(Function &F) {
+    bool changed = false;
+    std::vector<Instruction *> work;
+    for (Instruction &I : instructions(F)) work.push_back(&I);
+    while (!work.empty()) {
+        Instruction *I = work.back();
+        work.pop_back();
+        for (unsigned k = 0; k < I->getNumOperands(); ++k) {
+            auto *CE = dyn_cast<ConstantExpr>(I->getOperand(k));
+            if (!CE || isSymbolic(CE)) continue;
+            Instruction *NI = CE->getAsInstruction();
+            if (auto *Phi = dyn_cast<PHINode>(I)) NI->insertBefore(Phi->getIncomingBlock(k)->getTerminator()->getIterator());
+            else NI->insertBefore(I->getIterator());
+            NI->setDebugLoc(I->getDebugLoc());
+            I->setOperand(k, NI);
+            work.push_back(NI);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// Whether a constant's users reach anything other than the llvm.used
+// lists or dead constants.
+bool reachesRealUse(const Constant *K) {
+    for (const User *U : K->users()) {
+        if (auto *GV = dyn_cast<GlobalVariable>(U)) {
+            if (GV->getName() == "llvm.used" || GV->getName() == "llvm.compiler.used") continue;
+            return true;
+        }
+        auto *C = dyn_cast<Constant>(U);
+        if (!C || reachesRealUse(C)) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+// Address taken other than by direct calls and the llvm.used lists.
+bool isAddressTaken(const Function &F) {
+    for (const Use &U : F.uses()) {
+        const User *user = U.getUser();
+        if (auto *CB = dyn_cast<CallBase>(user); CB && CB->isCallee(&U)) continue;
+        if (auto *C = dyn_cast<Constant>(user); C && !isa<GlobalValue>(C) && !reachesRealUse(C)) continue;
+        if (auto *GV = dyn_cast<GlobalVariable>(user);
+            GV && (GV->getName() == "llvm.used" || GV->getName() == "llvm.compiler.used"))
+            continue;
+        return true;
+    }
+    return false;
+}
+
+namespace {
+
 // Functions that may be called indirectly with this type: address taken.
 std::vector<Function *> indirectTargets(Module &M, FunctionType *FT) {
     std::vector<Function *> out;
     for (Function &F : M)
-        if (!F.isDeclaration() && F.hasAddressTaken(nullptr, true, true, true, true) && F.getFunctionType() == FT)
+        if (!F.isDeclaration() && isAddressTaken(F) && F.getFunctionType() == FT)
             out.push_back(&F);
     return out;
 }
@@ -160,7 +239,10 @@ SetVector<Function *> reachable(Module &M, Function *root) {
 bool prepareForCodeGen(Module &M) {
     bool ok = true;
     for (Function &F : M)
-        if (!F.isDeclaration()) expandIntrinsics(F);
+        if (!F.isDeclaration()) {
+            expandIntrinsics(F);
+            expandConstantExprs(F);
+        }
 
     // Clone functions an interrupt handler shares with the main line or with
     // another handler, so each context has its own static frames.
@@ -187,7 +269,7 @@ bool prepareForCodeGen(Module &M) {
             std::vector<std::pair<Function *, Function *>> clones;
             for (Function *G : trees[k]) {
                 if (G == isrs[k] || (!mainline.contains(G) && contexts[G] == 1)) continue;
-                if (G->hasAddressTaken()) {
+                if (isAddressTaken(*G)) {
                     errs() << where(*G) << ": error: '" << G->getName()
                            << "' is called indirectly and from interrupt handler '" << isrs[k]->getName()
                            << "'; it needs a reentrant frame, which is not supported yet\n";

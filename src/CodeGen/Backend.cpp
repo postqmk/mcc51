@@ -113,11 +113,17 @@ private:
     std::set<int> banks{0};
     std::vector<bool> reserved = std::vector<bool>(kIramEnd, false);
     std::vector<GlobalVariable *> dataVars, idataVars;
-    std::map<std::string, unsigned> equates;
+    std::map<std::string, unsigned> equates; // program-wide symbol names
+    std::map<std::string, std::map<std::string, unsigned>> unitEquates; // C names, per unit
     std::vector<std::pair<unsigned, std::string>> iramInit; // address, byte expression
     unsigned frameBase = 0, frameEnd = 0, stackStart = 0, stackNeed = 0, xovlSize = 0;
     std::vector<std::string> asmFiles;
     std::string programAsm;
+    std::string programUnit() const {
+        std::string base = opts.output;
+        if (StringRef(base).ends_with(".hex")) base.resize(base.size() - 4);
+        return base + "_data";
+    }
 
     bool placeGlobals();
     bool selectAll();
@@ -239,12 +245,34 @@ bool Backend::serialize(const Constant *K, std::vector<std::string> &out) {
 
 bool Backend::placeGlobals() {
     bool ok = true;
+    // Absolute objects are spelled by their C name (as SDCC does, and as
+    // listing probes expect) unless another symbol or a different absolute
+    // object has that name.
+    std::map<std::string, std::set<std::pair<unsigned, unsigned>>> cnames;
+    for (GlobalVariable &GV : M.globals())
+        if (MDNode *at = GV.getMetadata(kMDAt))
+            if (MDNode *cn = GV.getMetadata(kMDCName))
+                cnames[cast<MDString>(cn->getOperand(0))->getString().str()].insert(
+                    {GV.getAddressSpace(), unsigned(mdconst::extract<ConstantInt>(at->getOperand(0))->getZExtValue())});
     for (GlobalVariable &GV : M.globals()) {
         if (GV.getName().starts_with("llvm.")) continue;
         GlobalPlace p;
         p.size = unsigned(C.DL.getTypeAllocSize(GV.getValueType()).getFixedValue());
         p.sym = C.intern(C.asmName(GV));
         p.unit = GV.isDeclaration() ? "" : unitOf(GV);
+        if (p.unit.empty() && !GV.isDeclaration()) {
+            // Created by the optimizer (split or promoted objects): place it
+            // with its first user, or in the program module.
+            std::vector<const User *> work(GV.user_begin(), GV.user_end());
+            while (!work.empty() && p.unit.empty()) {
+                const User *U = work.back();
+                work.pop_back();
+                if (auto *I = dyn_cast<Instruction>(U)) p.unit = unitOf(*I->getFunction());
+                else if (auto *G = dyn_cast<GlobalVariable>(U)) p.unit = unitOf(*G);
+                else work.insert(work.end(), U->user_begin(), U->user_end());
+            }
+            if (p.unit.empty()) p.unit = programUnit();
+        }
         unsigned as = GV.getAddressSpace();
         switch (as) {
         case AS_SFR: p.kind = GlobalPlace::Sfr; break;
@@ -262,9 +290,12 @@ bool Backend::placeGlobals() {
         if (MDNode *at = GV.getMetadata(kMDAt)) {
             p.absolute = true;
             p.addr = unsigned(mdconst::extract<ConstantInt>(at->getOperand(0))->getZExtValue());
+            if (MDNode *cn = GV.getMetadata(kMDCName)) {
+                std::string cname = cast<MDString>(cn->getOperand(0))->getString().str();
+                GlobalValue *other = M.getNamedValue(cname);
+                if ((!other || other == &GV) && cnames[cname].size() == 1) p.sym = C.intern("_" + cname);
+            }
             equates[C.sym(p.sym)] = p.addr;
-            if (MDNode *cn = GV.getMetadata(kMDCName))
-                equates["_" + cast<MDString>(cn->getOperand(0))->getString().str()] = p.addr;
             if (p.kind == GlobalPlace::Data || p.kind == GlobalPlace::Idata)
                 for (unsigned i = 0; i < p.size && p.addr + i < kIramEnd; ++i) reserved[p.addr + i] = true;
             if (p.kind == GlobalPlace::Bit && p.addr < 0x80) reserved[0x20 + p.addr / 8] = true;
@@ -283,16 +314,17 @@ bool Backend::placeGlobals() {
         }
         C.globals[&GV] = p;
     }
-    // Absolute __data and __idata objects named only in assembly.
+    // C names of each unit's absolute objects, for its inline assembly.
     if (NamedMDNode *units = M.getNamedMetadata(kMDUnits))
-        for (MDNode *u : units->operands())
+        for (MDNode *u : units->operands()) {
+            std::string unit = cast<MDString>(u->getOperand(0))->getString().str();
             for (const MDOperand &e : cast<MDNode>(u->getOperand(1))->operands()) {
                 auto *rec = cast<MDNode>(e.get());
                 std::string cname = "_" + cast<MDString>(rec->getOperand(0))->getString().str();
-                if (rec->getNumOperands() > 2)
-                    if (auto *CI = mdconst::dyn_extract<ConstantInt>(rec->getOperand(2)))
-                        equates.emplace(cname, unsigned(CI->getZExtValue()));
+                if (auto *CI = mdconst::dyn_extract<ConstantInt>(rec->getOperand(2)))
+                    unitEquates[unit][cname] = unsigned(CI->getZExtValue());
             }
+        }
     return ok;
 }
 
@@ -572,6 +604,7 @@ bool Backend::emitUnits() {
     };
     for (size_t i = 0; i < funcs.size(); ++i) {
         std::string u = unitOf(*funcs[i].F);
+        if (u.empty()) u = programUnit();
         note(u);
         unitFuncs[u].push_back(int(i));
     }
@@ -637,7 +670,11 @@ bool Backend::emitUnits() {
         hs << "\t.module " << sys::path::stem(unit) << "\n";
         for (const std::string &g : globls) hs << "\t.globl " << g << "\n";
         std::set<std::string> used = tokens(text + data);
-        for (const auto &[name, addr] : equates)
+        std::set<std::string> defined(globls.begin(), globls.end());
+        std::map<std::string, unsigned> eq = equates;
+        for (const auto &[name, addr] : unitEquates[unit])
+            if (!defined.count(name)) eq.emplace(name, addr);
+        for (const auto &[name, addr] : eq)
             if (used.count(name)) hs << name << "\t= " << hex(addr) << "\n";
 
         std::string path = unit + ".asm";
@@ -788,6 +825,7 @@ bool Backend::emitProgramModule() {
     std::string base = opts.output;
     if (StringRef(base).ends_with(".hex")) base.resize(base.size() - 4);
     programAsm = base + "_crt0.asm";
+    if (auto dir = sys::path::parent_path(programAsm); !dir.empty()) sys::fs::create_directories(dir);
     if (!writeFile(programAsm, text)) return false;
     return true;
 }
@@ -840,6 +878,7 @@ bool Backend::assembleAndLink() {
     ls << "-e\n";
     if (!writeFile(lk, script)) return false;
     std::string log = base + ".ldlog";
+    sys::fs::remove(log); // redirection does not truncate an existing file
     int rc = runTool(opts.sdld, {"-nf", lk}, opts.verbose, log);
     auto buf = MemoryBuffer::getFile(log);
     bool warned = false;

@@ -5,6 +5,7 @@
 #include "CodeGen/Backend.h"
 
 #include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/Support/CommandLine.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -20,7 +21,8 @@ namespace {
 
 int usage() {
     errs() << "usage: mcc51 link [--code-size N] [--xram-size N] [--pipeline P] [--emit-ir F]\n"
-              "                  [--stop-after link|ir] [-v] unit.bc... -o firmware.hex\n";
+              "                  [--stop-after link|ir] [--keep-function NAME]... [-v]\n"
+              "                  unit.bc... -o firmware.hex\n";
     return 2;
 }
 
@@ -42,6 +44,7 @@ int linkMain(int argc, char **argv) {
     opts.runtimeDir = MCC51_RUNTIME_DIR;
     std::string output, emitIR, stopAfter;
     std::string sdas = MCC51_SDAS, sdld = MCC51_SDLD;
+    std::string inlineThreshold = std::to_string(kDefaultInlineThreshold);
     if (const char *e = getenv("MCC51_SDAS")) sdas = e;
     if (const char *e = getenv("MCC51_SDLD")) sdld = e;
     unsigned long codeSize = 0xc000, xramSize = 0x1000;
@@ -66,6 +69,11 @@ int linkMain(int argc, char **argv) {
             if (!value(sdas)) return usage();
         } else if (a == "--sdld") {
             if (!value(sdld)) return usage();
+        } else if (a == "--keep-function") {
+            if (!value(v)) return usage();
+            opts.keepFunctions.push_back(v);
+        } else if (a == "--inline-threshold") {
+            if (!value(inlineThreshold)) return usage();
         } else if (a == "--emit-ir") {
             if (!value(emitIR)) return usage();
         } else if (a == "--stop-after") {
@@ -80,6 +88,11 @@ int linkMain(int argc, char **argv) {
         }
     }
     if (opts.inputs.empty() || (output.empty() && stopAfter.empty())) return usage();
+
+    // The inliner reads its threshold from LLVM's option registry.
+    std::string thresholdOpt = "-inline-threshold=" + inlineThreshold;
+    const char *llvmArgs[] = {"mcc51", thresholdOpt.c_str()};
+    cl::ParseCommandLineOptions(2, llvmArgs);
 
     LLVMContext ctx;
     Program program(ctx);
