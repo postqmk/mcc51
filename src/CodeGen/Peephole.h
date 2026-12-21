@@ -27,6 +27,10 @@ unsigned useIncDec(mir::Function &MF);
 // when A is dead afterwards on the fall-through path.
 unsigned compareInPlace(mir::Function &MF);
 
+// Within a block, a "mov dptr,#E" that reloads DPTR's known value is
+// dropped, and one that loads the next address becomes "inc dptr".
+unsigned trackDptr(mir::Function &MF);
+
 // Turn a call whose return is the function's own (nothing but labels and
 // jumps lead from it to a ret) into a jump. Handlers, critical and naked
 // functions, whose returns restore state, are left alone. Run on final

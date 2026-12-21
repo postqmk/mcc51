@@ -2,6 +2,7 @@
 #include "CodeGen/Peephole.h"
 #include "CodeGen/RegAlloc.h"
 
+#include <optional>
 #include <llvm/ADT/BitVector.h>
 
 #include <algorithm>
@@ -501,6 +502,54 @@ unsigned compareInPlace(Function &MF) {
             C.uses |= L.uses;
             insts.erase(insts.begin() + long(i));
             ++changed;
+        }
+    }
+    return changed;
+}
+
+unsigned trackDptr(Function &MF) {
+    if (MF.naked) return 0;
+    auto isConst = [](const Operand &o) { return (o.kind == Operand::ImmSym || o.kind == Operand::Imm) && o.part == 2; };
+    auto next = [](Operand o) {
+        if (o.kind == Operand::ImmSym) ++o.offset;
+        else o.value = (o.value + 1) & 0xffff;
+        return o;
+    };
+    unsigned changed = 0;
+    for (Block &B : MF.blocks) {
+        std::optional<Operand> cur;
+        auto &insts = B.insts;
+        for (size_t i = 0; i < insts.size(); ++i) {
+            Inst &I = insts[i];
+            if (I.op == Op::LABEL) {
+                cur.reset();
+                continue;
+            }
+            if (I.op == Op::MOV && I.a.kind == Operand::Dptr && !I.defs && isConst(I.b)) {
+                Operand v = I.b;
+                if (cur && *cur == v) {
+                    insts.erase(insts.begin() + long(i--));
+                    ++changed;
+                    continue;
+                }
+                if (cur && next(*cur) == v) {
+                    Inst N(Op::INC, Operand::of(Operand::Dptr));
+                    N.src = I.src;
+                    N.uses = I.uses;
+                    I = N;
+                    ++changed;
+                }
+                cur = v;
+                continue;
+            }
+            if (I.op == Op::INC && I.a.kind == Operand::Dptr && !I.defs) {
+                if (cur) cur = next(*cur);
+                continue;
+            }
+            // Reads through @dptr, @a+dptr and conditional branches keep it.
+            bool reads = (I.op == Op::MOVX || I.op == Op::MOVC) && !I.defs && !I.a.isReg(DPL) && !I.a.isReg(DPH);
+            if (!reads && touchesDptr(I) && !isBranchOp(I.op)) cur.reset();
+            if (I.op == Op::SJMP || I.op == Op::LJMP || I.op == Op::JMP || I.op == Op::JTAB) cur.reset();
         }
     }
     return changed;
