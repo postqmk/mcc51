@@ -162,6 +162,8 @@ private:
     // Carry := x <u y (borrow of x - y), comparing n bytes, optionally signed.
     void subtractCompare(Value *x, Value *y, bool isSigned);
     bool foldableCompare(const Value *cond) const;
+    // A boolean loaded from bit memory only to test it: jb/jnb at the test.
+    bool fusedBitLoad(const Value *V, Operand *bit = nullptr);
     // A GEP of a placed object plus one byte-scaled 16-bit index, used only
     // as the address of loads and stores: they form the address in DPTR.
     struct FoldedGEP {
@@ -394,6 +396,7 @@ void Selector::select(Instruction &I) {
     if (auto *Cmp = dyn_cast<ICmpInst>(&I); Cmp && foldableCompare(Cmp)) return;
     // Address arithmetic folded into its loads and stores.
     if (foldedGEP(&I) || zextOnlyForFoldedGEPs(I)) return;
+    if (fusedBitLoad(&I)) return;
     if (I.use_empty() && !I.mayHaveSideEffects()) return;
     switch (I.getOpcode()) {
     case Instruction::Add:
@@ -886,6 +889,23 @@ bool Selector::foldableCompare(const Value *cond) const {
     return false;
 }
 
+bool Selector::fusedBitLoad(const Value *V, Operand *bit) {
+    auto *L = dyn_cast<LoadInst>(V);
+    if (!L || !L->getType()->isIntegerTy(1) || !L->hasOneUse()) return false;
+    auto *K = dyn_cast<Constant>(L->getPointerOperand());
+    PtrConst pc;
+    if (!K || !ptrConst(K, pc) || pc.sym < 0 || !pc.gv || C.globals.at(pc.gv).kind != GlobalPlace::Bit) return false;
+    auto *U = cast<Instruction>(*L->user_begin());
+    if (U->getParent() != L->getParent()) return false;
+    if (!isa<CondBrInst>(U))
+        if (auto *Sel = dyn_cast<SelectInst>(U); !(Sel && Sel->getCondition() == L)) return false;
+    // The bit is read at the test instead: nothing in between may touch memory.
+    for (auto it = std::next(L->getIterator()); &*it != U; ++it)
+        if (it->mayReadOrWriteMemory()) return false;
+    if (bit) *bit = Operand{Operand::BitSym, 0, 0, pc.sym, int(pc.offset)};
+    return true;
+}
+
 void Selector::subtractCompare(Value *x, Value *y, bool isSigned) {
     unsigned n = std::max(sizeOf(x), sizeOf(y));
     emit(Op::CLR, Operand::reg(CY));
@@ -964,6 +984,14 @@ void Selector::condBranch(Value *cond, int T, int Fl, int next) {
     if (auto *CI = dyn_cast<ConstantInt>(cond)) {
         int target = CI->isZero() ? Fl : T;
         if (target != next) jump(target);
+        return;
+    }
+    if (Operand bit; fusedBitLoad(cond, &bit)) {
+        if (next == Fl) branch(Op::JB, bit, {}, T);
+        else {
+            branch(Op::JNB, bit, {}, Fl);
+            if (next != T) jump(T);
+        }
         return;
     }
     toA(cond, 0);
