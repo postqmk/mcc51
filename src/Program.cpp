@@ -163,7 +163,11 @@ bool Program::normalizeUnit(Module &M, const std::string &unit, unsigned index) 
                     if (*arg < 0 || *arg > 3) error(loc, "register bank out of range");
                     F->addFnAttr(kAttrUsing, std::to_string(*arg));
                 } else if (kind == "mcc51.critical" && F) {
+                    // The backend wraps the function in its critical section,
+                    // so the body must stay a function of its own.
                     F->addFnAttr(kAttrCritical);
+                    F->removeFnAttr(Attribute::AlwaysInline);
+                    F->addFnAttr(Attribute::NoInline);
                 } else if (kind == "mcc51.unsupported.banked") {
                     error(loc, "__banked functions are not supported");
                 } else {
