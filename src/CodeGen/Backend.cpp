@@ -4,6 +4,7 @@
 #include "CodeGen/Context.h"
 #include "CodeGen/Emit.h"
 #include "CodeGen/ISel.h"
+#include "CodeGen/Peephole.h"
 #include "CodeGen/Prepare.h"
 #include "CodeGen/RegAlloc.h"
 #include "Program.h"
@@ -972,6 +973,7 @@ bool Backend::run() {
     for (FuncInfo &fi : funcs) {
         allocateRegisters(fi.MF);
         lowerParallelCopies(fi.MF);
+        if (opts.peephole) removeRedundantAccMoves(fi.MF);
     }
     mergeFramelessClones();
     if (!buildCallGraph()) return false;

@@ -25,7 +25,8 @@ namespace {
 
 int usage() {
     errs() << "usage: mcc51 link [--code-size N] [--xram-size N] [--pipeline P] [--emit-ir F]\n"
-              "                  [--stop-after link|ir] [--keep-function NAME]... [-v]\n"
+              "                  [--stop-after link|ir] [--keep-function NAME]... [--inline-threshold N]\n"
+              "                  [--no-peephole] [-v]\n"
               "                  unit.bc... -o firmware.hex\n";
     return 2;
 }
@@ -94,6 +95,7 @@ int linkMain(int argc, char **argv) {
     std::string output, emitIR, stopAfter;
     std::string sdas = MCC51_SDAS, sdld = MCC51_SDLD;
     std::string inlineThreshold = std::to_string(kDefaultInlineThreshold);
+    bool peephole = true;
     if (const char *e = getenv("MCC51_SDAS")) sdas = e;
     if (const char *e = getenv("MCC51_SDLD")) sdld = e;
     unsigned long codeSize = 0xc000, xramSize = 0x1000;
@@ -127,6 +129,8 @@ int linkMain(int argc, char **argv) {
             if (!value(emitIR)) return usage();
         } else if (a == "--stop-after") {
             if (!value(stopAfter)) return usage();
+        } else if (a == "--no-peephole") {
+            peephole = false;
         } else if (a == "-v") {
             opts.verbose = true;
         } else if (a[0] == '-') {
@@ -166,6 +170,7 @@ int linkMain(int argc, char **argv) {
     bopts.sdas = sdas;
     bopts.sdld = sdld;
     bopts.verbose = opts.verbose;
+    bopts.peephole = peephole;
     BackendResult result;
     if (!generateProgram(program.module(), bopts, &result)) return 1;
     return writeStamp(output, program, result) ? 0 : 1;

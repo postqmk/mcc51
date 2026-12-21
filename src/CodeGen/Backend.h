@@ -15,6 +15,7 @@ struct BackendOptions {
     std::string sdas = "sdas8051";
     std::string sdld = "sdld";
     bool verbose = false;
+    bool peephole = true; // post-allocation clean-ups (Peephole.h)
 };
 
 // What was assembled and handed to sdld, program module first.
