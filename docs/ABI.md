@@ -107,6 +107,12 @@ object the pointer refers to.
   through a pointer reaches every function of the same type whose address
   is taken. A program can be rejected for a cycle it never runs. Giving the
   two functions different types resolves it.
+- Inline assembly counts as calling every C function it names, and as taking its
+  address too unless the name is the target of a call or a branch,
+  so a C pointer may reach the function too (`tests/exec/asm-address.c`).
+  A function's own name counts as a call to itself, except as the target
+  of a jump. Calling through a pointer of the wrong function type is
+  undefined in C, and mcc51 does not detect it.
 - Locals live in static frames. Byte values live in R0–R7 or in IRAM slots,
   and allocas live in XRAM. Frames overlay along the call graph. Main and
   each interrupt handler are separate contexts and never overlay each
@@ -130,9 +136,16 @@ is a `mov` and reads the pins.
 The backend expands the LLVM intrinsics for minima, maxima, absolute
 value, saturation, overflow checks, three-way comparison, rotates, bit
 counts, bit and byte reversal (`tests/exec/intrinsics.c`,
-`tests/exec/onebit.c`). Checked multiplication works up to 32 bits.
+`tests/exec/onebit.c`). Checked multiplication works up to 33 bits, which
+covers every mix of 8, 16 and 32-bit types.
 64-bit multiplication and division and floating point are not supported
 and are reported.
+
+LLVM also forms integers that are not whole bytes, such as i9 for an
+overflow check that mixes `int8_t` and `uint8_t`. They are widened to whole
+bytes before selection, with unspecified bits above their width. Whatever
+depends on those bits clears or sign-fills them first
+(`src/CodeGen/Widths.cpp`, `tests/generated/widths.py`).
 
 ## Compiler-owned SFRs
 
