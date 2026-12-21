@@ -1057,6 +1057,7 @@ bool Backend::layout() {
         if (opts.peephole) {
             removeRedundantAccMoves(fi.MF);
             foldDeadCopies(fi.MF);
+            useIncDec(fi.MF);
             removeRedundantAccMoves(fi.MF);
         }
     }

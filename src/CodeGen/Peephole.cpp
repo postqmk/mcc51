@@ -342,6 +342,95 @@ unsigned foldDeadCopies(Function &MF) {
     return changed;
 }
 
+namespace {
+
+bool readsPhys(const Inst &I, Phys p) {
+    if (I.op == Op::TEXT || I.op == Op::ASM) return true;
+    if (I.uses & bit(p)) return true;
+    Roles ro = roles(I);
+    if ((ro.aUse && I.a.isReg(p)) || (ro.bUse && I.b.isReg(p)) || I.c.isReg(p)) return true;
+    if (p == A) {
+        switch (I.op) {
+        case Op::JZ: case Op::JNZ: case Op::MUL: case Op::DIV: case Op::JMP: return true;
+        case Op::MOVC: return true; // @a+dptr or @a+pc
+        default: break;
+        }
+        // MOV/MOVX sources such as @dptr do not read A; a write from A does.
+        if (I.b.isReg(A) && !ro.bDef) return true;
+    }
+    if (p == CY) {
+        switch (I.op) {
+        case Op::ADDC: case Op::SUBB: case Op::RLC: case Op::RRC: case Op::JC: case Op::JNC: case Op::DA: return true;
+        default: break;
+        }
+        if (I.b.isReg(CY)) return true;
+    }
+    return false;
+}
+
+bool writesPhys(const Inst &I, Phys p) {
+    if (I.defs & bit(p)) return true;
+    Roles ro = roles(I);
+    if ((ro.aDef && I.a.isReg(p)) || (ro.bDef && I.b.isReg(p))) return true;
+    if (p == A && (I.op == Op::MUL || I.op == Op::DIV)) return true;
+    if (p == CY) {
+        switch (I.op) {
+        case Op::ADD: case Op::ADDC: case Op::SUBB: case Op::CJNE: case Op::RLC: case Op::RRC:
+        case Op::MUL: case Op::DIV: case Op::DA:
+            return true;
+        default: break;
+        }
+    }
+    return false;
+}
+
+// Whether p is dead after instruction i of block b. A block that does not
+// end in a jump falls into the next one, which may still read A (switch
+// chains do). Branch targets start fresh: A and C carry no value to them.
+bool deadAfter(const Function &MF, size_t b, size_t i, Phys p) {
+    for (size_t k = i + 1, hops = 0; hops < 8; ++hops, k = 0) {
+        const auto &insts = MF.blocks[b].insts;
+        for (; k < insts.size(); ++k) {
+            const Inst &I = insts[k];
+            if (readsPhys(I, p)) return false;
+            if (writesPhys(I, p)) return true;
+            if (I.op == Op::SJMP || I.op == Op::LJMP || I.op == Op::RET || I.op == Op::RETI) return true;
+        }
+        if (++b == MF.blocks.size()) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+unsigned useIncDec(Function &MF) {
+    if (MF.naked) return 0;
+    unsigned changed = 0;
+    for (size_t b = 0; b < MF.blocks.size(); ++b) {
+        auto &insts = MF.blocks[b].insts;
+        for (size_t i = 0; i + 2 < insts.size(); ++i) {
+            Inst &L = insts[i], &Ad = insts[i + 1], &S = insts[i + 2];
+            if (L.op != Op::MOV || !L.a.isReg(A) || L.defs || Ad.op != Op::ADD || !Ad.a.isReg(A) || Ad.defs ||
+                Ad.b.kind != Operand::Imm || (Ad.b.value != 1 && Ad.b.value != 0xff) || S.op != Op::MOV ||
+                !S.b.isReg(A) || S.defs)
+                continue;
+            const Operand &x = L.b;
+            bool same = x == S.a || (liveIndex(MF, x) >= 0 && liveIndex(MF, x) == liveIndex(MF, S.a));
+            MovClass c = movClass(MF, x);
+            if (!same || (c != MovClass::Rn && c != MovClass::Direct) || (x.kind == Operand::Reg && x.value > R7))
+                continue;
+            if (!deadAfter(MF, b, i + 2, A) || !deadAfter(MF, b, i + 2, CY)) continue;
+            Inst N(Ad.b.value == 1 ? Op::INC : Op::DEC, S.a);
+            N.src = S.src;
+            N.uses = L.uses | S.uses;
+            insts[i] = N;
+            insts.erase(insts.begin() + long(i) + 1, insts.begin() + long(i) + 3);
+            ++changed;
+        }
+    }
+    return changed;
+}
+
 unsigned inlineReturns(Function &MF) {
     if (MF.interrupt || MF.critical || MF.naked) return 0;
     std::vector<const Inst *> retOf; // label -> its block's first instruction if that is a ret

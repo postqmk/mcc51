@@ -17,6 +17,12 @@ unsigned removeRedundantAccMoves(mir::Function &MF);
 // instruction and are not tracked. Run after allocation, before frame code.
 unsigned foldDeadCopies(mir::Function &MF);
 
+// "mov a,X; add a,#1; mov X,a" becomes "inc X" (and #0xff "dec X") when A
+// and C are dead afterwards: written before they are read, following
+// fall-through into the next block. Branch targets never expect a value in
+// A or C.
+unsigned useIncDec(mir::Function &MF);
+
 // Turn a call whose return is the function's own (nothing but labels and
 // jumps lead from it to a ret) into a jump. Handlers, critical and naked
 // functions, whose returns restore state, are left alone. Run on final
