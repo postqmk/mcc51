@@ -4,6 +4,7 @@
 #include "Target.h"
 
 #include <llvm/Analysis/ValueTracking.h>
+#include <llvm/Support/KnownBits.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
@@ -74,6 +75,7 @@ private:
     mir::Function &MF;
     const DataLayout &DL;
     DenseMap<const Value *, std::vector<int>> vals_;
+    DenseMap<const Value *, KnownBits> known_;
     DenseMap<const BasicBlock *, int> labelOf_;
     int nextLabel_ = 0;
     int cur_ = -1;
@@ -301,6 +303,17 @@ Operand Selector::byteOf(const Value *V, unsigned i) {
         }
         if (i > 1) return Operand::imm(0);
         return Operand::immSym(xframeSym_, int(it->second + kGenericXdataBase), int(i));
+    }
+    // A byte whose bits are all known is that constant, wherever the value
+    // is used: zext's upper bytes, shl's lower bytes, masked bytes. Only
+    // integers: LLVM's pointer bits are addresses in the pointer's own
+    // space, and casts to generic rebase them (tests/exec/knownbytes.c).
+    if (auto *IT = dyn_cast<IntegerType>(V->getType()); IT && i * 8 < IT->getBitWidth()) {
+        auto it = known_.find(V);
+        if (it == known_.end()) it = known_.try_emplace(V, computeKnownBits(V, DL)).first;
+        unsigned w = std::min(8u, IT->getBitWidth() - i * 8);
+        KnownBits kb = it->second.extractBits(w, i * 8);
+        if (kb.isConstant()) return Operand::imm(int(kb.getConstant().getZExtValue()));
     }
     const auto &r = regs(V);
     if (i >= r.size()) return Operand::imm(0);
