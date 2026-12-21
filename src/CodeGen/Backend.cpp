@@ -127,6 +127,7 @@ private:
 
     bool placeGlobals();
     bool selectAll();
+    void mergeFramelessClones();
     bool buildCallGraph();
     void computeRegUse();
     void insertFrameCode();
@@ -350,6 +351,56 @@ bool Backend::selectAll() {
     return ok;
 }
 
+// A per-interrupt clone exists to give the handler its own static frames.
+// When neither copy nor anything they call has frame storage, and both run
+// in bank 0, the handler can share the original: it saves the registers.
+void Backend::mergeFramelessClones() {
+    std::map<const llvm::Function *, bool> frameless;
+    for (FuncInfo &fi : funcs)
+        frameless[fi.F] = !fi.MF.numSlots && !fi.MF.xframeSize && !fi.MF.overflowArgs && !fi.MF.naked;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (FuncInfo &fi : funcs) {
+            if (!frameless[fi.F]) continue;
+            for (llvm::Function *G : calleesOf(M, *fi.F))
+                if (index.count(G) && !frameless[G]) {
+                    frameless[fi.F] = false;
+                    changed = true;
+                    break;
+                }
+        }
+    }
+    std::map<int, int> replace; // clone index -> original index
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        llvm::Function *F = funcs[i].F;
+        if (!F->hasFnAttribute(kAttrCloneOf)) continue;
+        llvm::Function *O = M.getFunction(F->getFnAttribute(kAttrCloneOf).getValueAsString());
+        llvm::Function *H = M.getFunction(F->getFnAttribute(kAttrCloneFor).getValueAsString());
+        if (!O || !index.count(O) || !H || !index.count(H)) continue;
+        if (!frameless[F] || !frameless[O] || funcs[index[H]].MF.bank != 0) continue;
+        replace[int(i)] = index[O];
+    }
+    if (replace.empty()) return;
+    std::map<int, int> symMap;
+    for (auto [c, o] : replace) symMap[C.intern(funcs[c].MF.name)] = C.intern(funcs[o].MF.name);
+    for (FuncInfo &fi : funcs)
+        for (auto &B : fi.MF.blocks)
+            for (auto &I : B.insts)
+                if (I.op == Op::LCALL && I.a.kind == Operand::Func)
+                    if (auto it = symMap.find(I.a.sym); it != symMap.end()) I.a.sym = it->second;
+    for (auto [c, o] : replace) {
+        funcs[c].F->replaceAllUsesWith(funcs[o].F);
+        funcs[c].F->eraseFromParent();
+        funcs[c].F = nullptr;
+    }
+    std::vector<FuncInfo> kept;
+    for (FuncInfo &fi : funcs)
+        if (fi.F) kept.push_back(std::move(fi));
+    funcs = std::move(kept);
+    index.clear();
+    for (size_t i = 0; i < funcs.size(); ++i) index[funcs[i].F] = int(i);
+}
+
 bool Backend::buildCallGraph() {
     bool ok = true;
     std::map<std::string, int> byName;
@@ -376,12 +427,17 @@ bool Backend::buildCallGraph() {
     }
     for (size_t i = 0; i < funcs.size(); ++i)
         if (funcs[i].MF.interrupt) roots.push_back(int(i));
+    auto sharedOk = [&](int f) {
+        const mir::Function &MF = funcs[f].MF;
+        return !MF.numSlots && !MF.xframeSize && !MF.overflowArgs && !MF.naked;
+    };
     for (int r : roots) {
         std::vector<int> work{r};
         while (!work.empty()) {
             int f = work.back();
             work.pop_back();
             if (funcs[f].root == r) continue;
+            if (funcs[f].root >= 0 && sharedOk(f)) continue; // frameless, bank 0: shared
             if (funcs[f].root >= 0) {
                 C.error(where(*funcs[f].F), "'" + funcs[f].F->getName().str() + "' is reachable from both '" +
                                                 funcs[funcs[f].root].F->getName().str() + "' and '" +
@@ -910,6 +966,7 @@ bool Backend::run() {
         allocateRegisters(fi.MF);
         lowerParallelCopies(fi.MF);
     }
+    mergeFramelessClones();
     if (!buildCallGraph()) return false;
     computeRegUse();
     insertFrameCode();

@@ -278,6 +278,8 @@ bool prepareForCodeGen(Module &M) {
                 }
                 Function *C = CloneFunction(G, vmap);
                 C->setName(G->getName() + ".isr" + isrs[k]->getFnAttribute(kAttrInterrupt).getValueAsString());
+                C->addFnAttr(kAttrCloneOf, G->getName());
+                C->addFnAttr(kAttrCloneFor, isrs[k]->getName());
                 clones.push_back({G, C});
                 vmap[G] = C;
             }

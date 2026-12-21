@@ -56,6 +56,8 @@ constexpr const char *kAttrUsing = "mcc51-using";
 constexpr const char *kAttrCritical = "mcc51-critical";
 constexpr const char *kAttrAsmRef = "mcc51-asm-ref"; // referenced from inline asm
 constexpr const char *kAttrKeep = "mcc51-keep";       // --keep-function
+constexpr const char *kAttrCloneOf = "mcc51-clone-of";   // per-interrupt copy of this function
+constexpr const char *kAttrCloneFor = "mcc51-clone-for"; // ... made for this handler
 
 // Runtime hooks recognised by name. Declared in mcc51/dialect.h.
 constexpr const char *kCriticalEnter = "__mcc51_critical_enter";
