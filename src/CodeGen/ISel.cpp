@@ -1646,18 +1646,31 @@ void Selector::selectTerminator(Instruction &I) {
             edges.push_back({l, succ});
             return l;
         };
-        // Compare chain on the condition bytes.
+        // Cases grouped by their upper bytes, in order of first appearance.
+        // Each group compares the upper bytes once, then walks the low byte
+        // with a running difference: add a,#(previous - value); jz case.
+        std::vector<std::pair<uint64_t, std::vector<std::pair<int, int>>>> groups;
         for (auto &cs : Sw->cases()) {
-            int L = labelFor(cs.getCaseSuccessor());
             uint64_t v = cs.getCaseValue()->getZExtValue();
-            int skip = newLabel();
-            for (unsigned i = 0; i < n; ++i) {
+            int L = labelFor(cs.getCaseSuccessor());
+            auto it = std::find_if(groups.begin(), groups.end(), [&](const auto &g) { return g.first == v >> 8; });
+            if (it == groups.end()) it = groups.insert(groups.end(), {v >> 8, {}});
+            it->second.push_back({int(v & 0xff), L});
+        }
+        for (auto &[upper, cases] : groups) {
+            int next = newLabel();
+            for (unsigned i = 1; i < n; ++i) {
                 toA(cond, i);
-                int b = int((v >> (8 * i)) & 0xff);
-                branch(Op::CJNE, Operand::reg(A), Operand::imm(b), skip);
+                branch(Op::CJNE, Operand::reg(A), Operand::imm(int((upper >> (8 * (i - 1))) & 0xff)), next);
             }
-            jump(L);
-            startBlock(skip);
+            toA(cond, 0);
+            int prev = 0;
+            for (auto [lo, L] : cases) {
+                if (lo != prev) emit(Op::ADD, Operand::reg(A), Operand::imm((prev - lo) & 0xff));
+                prev = lo;
+                branch(Op::JZ, {}, {}, L);
+            }
+            startBlock(next);
         }
         jump(labelFor(Sw->getDefaultDest()));
         for (auto &[l, succ] : edges) {
