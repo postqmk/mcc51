@@ -728,6 +728,28 @@ bool Program::optimize(const std::string &pipeline) {
     return true;
 }
 
+// SFRs that generated code uses as scratch or for its stack and banks.
+// Reading SP is allowed, for stack measurements.
+static const char *compilerSfr(unsigned as, unsigned addr, bool store) {
+    if (as == AS_SFR) {
+        switch (addr) {
+        case 0x81: return store ? "SP" : nullptr;
+        case 0x82: return "DPL";
+        case 0x83: return "DPH";
+        case 0xd0: return "PSW";
+        case 0xe0: return "ACC";
+        case 0xf0: return "B";
+        default: return nullptr;
+        }
+    }
+    switch (addr & 0xf8) {
+    case 0xd0: return "a PSW bit";
+    case 0xe0: return "an ACC bit";
+    case 0xf0: return "a B bit";
+    default: return nullptr;
+    }
+}
+
 bool Program::verify(bool final) {
     Module &M = *module_;
     unsigned before = errors_;
@@ -766,6 +788,13 @@ bool Program::verify(bool final) {
                 if (!isKnownAddrSpace(as)) error(where(I), "unknown address space " + std::to_string(as));
                 else if (as == AS_PDATA) error(where(I), "__pdata is not supported");
                 else if (store && as == AS_CODE) error(where(I), "store to __code memory");
+                else if (auto *GV = dyn_cast<GlobalVariable>(P->stripPointerCasts()); GV && (as == AS_SFR || as == AS_BIT))
+                    if (MDNode *at = GV->getMetadata(kMDAt)) {
+                        auto addr = mdconst::extract<ConstantInt>(at->getOperand(0))->getZExtValue();
+                        if (const char *r = compilerSfr(as, unsigned(addr), store))
+                            error(where(I), std::string(r) + " belongs to the compiler; C code may not " +
+                                                (store ? "write" : "read") + " it");
+                    }
             };
             if (auto *LI = dyn_cast<LoadInst>(&I)) checkPtr(LI->getPointerOperand(), false);
             if (auto *SI = dyn_cast<StoreInst>(&I)) checkPtr(SI->getPointerOperand(), true);
