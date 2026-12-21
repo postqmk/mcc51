@@ -1,5 +1,6 @@
-// Arithmetic helpers that mcc51 calls for division, remainder and 32-bit
-// multiplication (see Program::lowerLibcalls). Written so that they never
+// Arithmetic helpers that mcc51 calls for division and remainder up to 64
+// bits and for 32-bit multiplication (see Program::lowerLibcalls). Written
+// so that they never
 // need themselves: shifts, subtraction and 8x8 products only.
 #include <stdint.h>
 
@@ -47,10 +48,26 @@ static inline uint32_t udivmod32(uint32_t n, uint32_t d, uint8_t rem) {
     return rem ? r : q;
 }
 
+static inline uint64_t udivmod64(uint64_t n, uint64_t d, uint8_t rem) {
+    uint64_t q = 0, r = 0;
+    for (uint8_t i = 64; i; --i) {
+        r = (r << 1) | (n >> 63);
+        n <<= 1;
+        q <<= 1;
+        if (r >= d) {
+            r -= d;
+            q |= 1;
+        }
+    }
+    return rem ? r : q;
+}
+
 HELPER uint16_t __mcc51_udiv16(uint16_t n, uint16_t d) { return udivmod16(n, d, 0); }
 HELPER uint16_t __mcc51_urem16(uint16_t n, uint16_t d) { return udivmod16(n, d, 1); }
 HELPER uint32_t __mcc51_udiv32(uint32_t n, uint32_t d) { return udivmod32(n, d, 0); }
 HELPER uint32_t __mcc51_urem32(uint32_t n, uint32_t d) { return udivmod32(n, d, 1); }
+HELPER uint64_t __mcc51_udiv64(uint64_t n, uint64_t d) { return udivmod64(n, d, 0); }
+HELPER uint64_t __mcc51_urem64(uint64_t n, uint64_t d) { return udivmod64(n, d, 1); }
 
 // Signed: truncate toward zero; the remainder takes the dividend's sign.
 HELPER int8_t __mcc51_sdiv8(int8_t n, int8_t d) {
@@ -76,6 +93,14 @@ HELPER int32_t __mcc51_sdiv32(int32_t n, int32_t d) {
 HELPER int32_t __mcc51_srem32(int32_t n, int32_t d) {
     uint32_t r = udivmod32(n < 0 ? -(uint32_t)n : (uint32_t)n, d < 0 ? -(uint32_t)d : (uint32_t)d, 1);
     return (int32_t)(n < 0 ? -r : r);
+}
+HELPER int64_t __mcc51_sdiv64(int64_t n, int64_t d) {
+    uint64_t q = udivmod64(n < 0 ? -(uint64_t)n : (uint64_t)n, d < 0 ? -(uint64_t)d : (uint64_t)d, 0);
+    return (int64_t)((n < 0) != (d < 0) ? -q : q);
+}
+HELPER int64_t __mcc51_srem64(int64_t n, int64_t d) {
+    uint64_t r = udivmod64(n < 0 ? -(uint64_t)n : (uint64_t)n, d < 0 ? -(uint64_t)d : (uint64_t)d, 1);
+    return (int64_t)(n < 0 ? -r : r);
 }
 
 // Low 32 bits of a product from the 8x8 partial products that reach them.

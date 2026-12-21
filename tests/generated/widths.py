@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "../exec"))
 from run import simulate  # noqa: E402
 
-WIDTHS = [1, 2, 3, 5, 7, 8, 9, 12, 15, 16, 17, 20, 24, 25, 31, 32, 33]
+WIDTHS = [1, 2, 3, 5, 7, 8, 9, 12, 15, 16, 17, 20, 24, 25, 31, 32, 33, 40, 63, 64]
 MODES = {"release": [], "reduced": ["--pipeline", "globaldce"], "nopeep": ["--no-peephole"]}
 
 HARNESS = """#include "sim.h"
@@ -57,6 +57,11 @@ def quotient(x, y):
     return q if (x < 0) == (y < 0) else -q
 
 
+def resize(op, value, n, m):
+    """A conversion from in to im, or a copy if the widths agree."""
+    return f"{op} i{n} {value} to i{m}" if n != m else f"freeze i{n} {value}"
+
+
 class Case:
     """One function: IR text, and a model from (x, y) to the values it reports."""
 
@@ -66,10 +71,10 @@ class Case:
     def ir(self, n):
         out = [f"define dso_local void @op_{self.name}() addrspace(1) noinline {{", "entry:",
                "  %a = load volatile i64, ptr @a, align 1", "  %b = load volatile i64, ptr @b, align 1"]
-        out += [f"  %x = trunc i64 %a to i{n}", f"  %y = trunc i64 %b to i{n}"] if n < 64 else []
+        out += [f"  %x = {resize('trunc', '%a', 64, n)}", f"  %y = {resize('trunc', '%b', 64, n)}"]
         out.append(self.body.rstrip())
         for k, (reg, width, ext) in enumerate(self.outs):
-            out += [f"  %out{k} = {ext} i{width} {reg} to i64", f"  call addrspace(1) void @put(i64 %out{k})"]
+            out += [f"  %out{k} = {resize(ext, reg, width, 64)}", f"  call addrspace(1) void @put(i64 %out{k})"]
         return "\n".join(out + ["  ret void", "}"])
 
 
@@ -107,10 +112,10 @@ def cases(n):
                 left = c if op == "fshl" else n - c
                 value(f"{op}{c}", f"  %r = call i{n} @llvm.{op}.i{n}(i{n} %x, i{n} %y, i{n} {c})",
                       lambda x, y, left=left: x << left | y >> (n - left))
-    if 1 < n <= 32:
+    if 1 < n:
         value("udiv", f"  %d = or i{n} %y, 1\n  %r = udiv i{n} %x, %d", lambda x, y: x // (y | 1))
         value("urem", f"  %d = or i{n} %y, 1\n  %r = urem i{n} %x, %d", lambda x, y: x % (y | 1))
-    if 2 < n <= 32:
+    if 2 < n:
         # A divisor of -1 could overflow: 1 or 3 plus the sign bit.
         div = f"  %e = and i{n} %y, {s(top | 2)}\n  %d = or i{n} %e, 1\n"
         d = lambda y: s(y & (top | 2) | 1)  # noqa: E731
@@ -159,7 +164,7 @@ done:""", lambda x, y: loop(x, y, mask))
               lambda x, y: x ^ 1 if x in labels else y)
     if n > 2:
         value("index", f"  %i = ashr i{n} %x, {n - 3}\n  %p = getelementptr i8, ptr getelementptr (i8, ptr @table, i16 4), i{n} %i\n"
-              f"  %v = load i8, ptr %p, align 1\n  %w = zext i8 %v to i64\n  %r = trunc i64 %w to i{n}",
+              f"  %v = load i8, ptr %p, align 1\n  %r = {resize('zext' if n > 8 else 'trunc', '%v', 8, n)}",
               lambda x, y: 11 * (4 + (s(x) >> (n - 3))) + 7)
     clamp = lambda v: max(lo, min(hi, v))  # noqa: E731
     for op, f in {"umin": min, "umax": max, "smin": lambda x, y: min(s(x), s(y)), "smax": lambda x, y: max(s(x), s(y)),
@@ -176,6 +181,8 @@ done:""", lambda x, y: loop(x, y, mask))
         out.append(Case(op, f"  %r = call i5 @llvm.{op}.i5.i{n}(i{n} %x, i{n} %y)", [("%r", 5, "sext")],
                         lambda x, y, c=c: [c(x, y) & M64]))
     for op, f in {"add": lambda x, y: x + y, "sub": lambda x, y: x - y, "mul": lambda x, y: x * y}.items():
+        if op == "mul" and n > 33:
+            continue  # not supported
         for sign in "us":
             def model(x, y, f=f, sign=sign):
                 r = f(s(x), s(y)) if sign == "s" else f(x, y)

@@ -67,6 +67,22 @@ Value *product33(IRBuilder<> &B, Value *a, Value *b) {
     return B.CreateAdd(B.CreateAdd(p, term(ah, bh, 32)), B.CreateAdd(top(a, b), top(b, a)));
 }
 
+// The product of two i64 modulo 2^64: the full product of the low halves
+// from 16-bit pieces, plus the cross products of the halves, shifted out
+// of the way by 32 bits.
+Value *product64(IRBuilder<> &B, Value *a, Value *b) {
+    Type *T = B.getInt64Ty(), *W = B.getInt32Ty();
+    auto low = [&](Value *v) { return B.CreateTrunc(v, W); };
+    auto high = [&](Value *v) { return B.CreateTrunc(B.CreateLShr(v, 32), W); };
+    auto half = [&](Value *v, unsigned at) { return B.CreateZExt(B.CreateTrunc(B.CreateLShr(v, at), B.getInt16Ty()), W); };
+    auto term = [&](Value *u, Value *v, unsigned at) { return B.CreateShl(B.CreateZExt(B.CreateMul(u, v), T), at); };
+    Value *al = half(a, 0), *ah = half(a, 16), *bl = half(b, 0), *bh = half(b, 16);
+    Value *p = B.CreateAdd(term(al, bl, 0), B.CreateAdd(term(al, bh, 16), term(ah, bl, 16)));
+    p = B.CreateAdd(p, term(ah, bh, 32));
+    Value *cross = B.CreateAdd(B.CreateMul(high(a), low(b)), B.CreateMul(low(a), high(b)));
+    return B.CreateAdd(p, B.CreateShl(B.CreateZExt(cross, T), 32));
+}
+
 } // namespace
 
 bool expandMulOverflow(Function &F) {
@@ -142,13 +158,16 @@ bool expandMulOverflow(Function &F) {
         replaceOverflow(II, r, o);
         changed = true;
     }
-    // The optimizer drops the check from an i33 product that always fits.
+    // Products of 33 to 64 bits: from C, or from the optimizer, which
+    // drops the check from an i33 product that always fits and widens
+    // some 32-bit ones.
     for (Instruction &I : make_early_inc_range(instructions(F))) {
-        if (I.getOpcode() != Instruction::Mul || !I.getType()->isIntegerTy(33)) continue;
-        if (isSparseFactor(I.getOperand(0)) || isSparseFactor(I.getOperand(1))) continue;
+        if (I.getOpcode() != Instruction::Mul) continue;
+        unsigned w = I.getType()->getIntegerBitWidth();
+        if (w <= 32 || w > 64 || isSparseFactor(I.getOperand(0)) || isSparseFactor(I.getOperand(1))) continue;
         IRBuilder<> B(&I);
         Type *T = B.getInt64Ty();
-        Value *p = product33(B, B.CreateZExt(I.getOperand(0), T), B.CreateZExt(I.getOperand(1), T));
+        Value *p = product64(B, B.CreateZExtOrTrunc(I.getOperand(0), T), B.CreateZExtOrTrunc(I.getOperand(1), T));
         I.replaceAllUsesWith(B.CreateTrunc(p, I.getType()));
         I.eraseFromParent();
         changed = true;

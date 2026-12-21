@@ -453,7 +453,9 @@ bool Program::lowerOps() {
             default: break;
             }
             if (!op || (w <= 8 && !isSigned && BO->getOpcode() != Instruction::Mul)) continue;
-            unsigned n = w <= 8 ? 8 : w <= 16 ? 16 : w <= 32 ? 32 : 0;
+            // Wider products were expanded into 32-bit ones before.
+            bool mul = BO->getOpcode() == Instruction::Mul;
+            unsigned n = w <= 8 ? 8 : w <= 16 ? 16 : w <= 32 ? 32 : w <= 64 && !mul ? 64 : 0;
             if (!n) {
                 error(where(*BO), std::to_string(w) + "-bit " + op + " is not supported");
                 continue;
