@@ -87,8 +87,10 @@ bool reachesRealUse(const Constant *K) {
 
 } // namespace
 
-// Address taken other than by direct calls and the llvm.used lists.
+// Address taken by C or inline assembly, other than by direct calls and the
+// llvm.used lists.
 bool isAddressTaken(const Function &F) {
+    if (F.hasFnAttribute(kAttrAsmAddr)) return true;
     for (const Use &U : F.uses()) {
         const User *user = U.getUser();
         if (auto *CB = dyn_cast<CallBase>(user); CB && CB->isCallee(&U)) continue;

@@ -1,5 +1,6 @@
 // Whole-program IR. See Program.h and docs/PLAN.md (M2).
 #include "Program.h"
+#include "AsmText.h"
 #include "Intrinsics.h"
 #include "Target.h"
 
@@ -120,6 +121,41 @@ void asmSymbols(StringRef text, StringSet<> &out) {
     }
 }
 
+// Mark the objects and functions that inline asm in M names: they must
+// survive and keep their storage. Returns those not marked before. Names
+// of static ones only count inside their own unit.
+std::vector<GlobalValue *> markAsmRefs(Module &M, bool oneUnit) {
+    StringSet<> names;
+    std::vector<std::string> texts;
+    for (Function &F : M)
+        for (Instruction &I : instructions(F))
+            if (auto *CB = dyn_cast<CallBase>(&I))
+                if (auto *IA = dyn_cast<InlineAsm>(CB->getCalledOperand())) {
+                    texts.push_back(IA->getAsmString().str());
+                    asmSymbols(texts.back(), names);
+                }
+    std::vector<GlobalValue *> marked;
+    for (auto &entry : names) {
+        StringRef name = entry.getKey();
+        auto *GO = dyn_cast_or_null<GlobalObject>(M.getNamedValue(name));
+        if (!GO) continue; // an equate, register or label
+        if (!oneUnit && GO->hasLocalLinkage()) continue;
+        if (GO->getMetadata(kMDAt)) continue; // emitted as an equate
+        bool fresh;
+        if (auto *F = dyn_cast<Function>(GO)) {
+            fresh = !F->hasFnAttribute(kAttrAsmRef);
+            F->addFnAttr(kAttrAsmRef);
+            std::string symbol = ("_" + name).str();
+            if (any_of(texts, [&](const std::string &t) { return asmUse(t, symbol).address; })) F->addFnAttr(kAttrAsmAddr);
+        } else {
+            fresh = !GO->getMetadata(kAttrAsmRef);
+            GO->setMetadata(kAttrAsmRef, MDNode::get(M.getContext(), {}));
+        }
+        if (fresh) marked.push_back(GO);
+    }
+    return marked;
+}
+
 MDNode *mdString(LLVMContext &ctx, StringRef s) { return MDNode::get(ctx, MDString::get(ctx, s)); }
 
 MDNode *mdInt(LLVMContext &ctx, uint32_t v) {
@@ -215,28 +251,10 @@ bool Program::normalizeUnit(Module &M, const std::string &unit, unsigned index) 
         V->setName(key);
     }
 
-    // Symbols named in inline asm must survive and keep their storage.
-    StringSet<> asmRefs;
-    for (Function &F : M)
-        for (Instruction &I : instructions(F))
-            if (auto *CB = dyn_cast<CallBase>(&I))
-                if (auto *IA = dyn_cast<InlineAsm>(CB->getCalledOperand())) {
-                    std::string text = IA->getAsmString().str();
-                    asmSymbols(text, asmRefs);
-                }
+    std::vector<GlobalValue *> named = markAsmRefs(M, true);
     std::vector<Metadata *> unitRefs;
-    for (auto &entry : asmRefs) {
-        StringRef name = entry.getKey();
-        GlobalValue *GV = M.getNamedValue(name);
-        if (!GV) continue; // an equate, register or label
-        if (auto *GO = dyn_cast<GlobalObject>(GV)) {
-            if (GO->getMetadata(kMDAt)) continue; // emitted as an equate
-            if (auto *F = dyn_cast<Function>(GO)) F->addFnAttr(kAttrAsmRef);
-            else GO->setMetadata(kAttrAsmRef, MDNode::get(ctx, {}));
-            appendToCompilerUsed(M, {GO});
-            unitRefs.push_back(MDString::get(ctx, name));
-        }
-    }
+    for (GlobalValue *GV : named) unitRefs.push_back(MDString::get(ctx, GV->getName()));
+    if (!named.empty()) appendToCompilerUsed(M, named);
 
     NamedMDNode *units = M.getOrInsertNamedMetadata(kMDUnits);
     units->addOperand(MDNode::get(ctx, {MDString::get(ctx, unit), MDNode::get(ctx, unitAbs),
@@ -330,7 +348,9 @@ bool Program::load(const ProgramOptions &opts) {
     keepFunctions_ = opts.keepFunctions;
     // One appendToCompilerUsed call: each call leaves the previous array
     // holding the same addrspacecast, which then looks like a real use.
-    std::vector<GlobalValue *> kept;
+    // A definition replaces a marked declaration from another unit, so mark
+    // the program again.
+    std::vector<GlobalValue *> kept = markAsmRefs(*module_, false);
     for (const std::string &name : keepFunctions_) {
         bool found = false;
         for (Function &F : *module_) {

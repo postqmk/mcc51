@@ -35,6 +35,7 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-rtti)
 configure_file(src/Config.h.in ${CMAKE_BINARY_DIR}/generated/Config.h @ONLY)
 
 add_executable(mcc51
+  src/AsmText.cpp
   src/Driver.cpp
   src/Frontend.cpp
   src/Intrinsics.cpp

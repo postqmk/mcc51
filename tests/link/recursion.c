@@ -9,6 +9,12 @@
 // RUN: not %mcc51 link %t.m.bc -o %t.hex 2>&1 | FileCheck --check-prefix=MUTUAL %s
 // RUN: %mcc51 -c -DASSEMBLY %s -o %t.a.bc
 // RUN: not %mcc51 link %t.a.bc -o %t.hex 2>&1 | FileCheck --check-prefix=ASSEMBLY %s
+// RUN: %mcc51 -c -DASMSELF %s -o %t.as.bc
+// RUN: not %mcc51 link %t.as.bc -o %t.hex 2>&1 | FileCheck --check-prefix=ASMSELF %s
+// RUN: %mcc51 -c -DASMADDRESS %s -o %t.aa.bc
+// RUN: not %mcc51 link %t.aa.bc -o %t.hex 2>&1 | FileCheck --check-prefix=ASMADDRESS %s
+// RUN: %mcc51 -c -DASMLOOP %s -o %t.al.bc
+// RUN: %mcc51 link %t.al.bc -o %t.hex
 // RUN: %mcc51 -c -DCHAIN %s -o %t.c.bc
 // RUN: not %mcc51 link %t.c.bc -o %t.hex 2>&1 | FileCheck --check-prefix=CHAIN %s
 // RUN: %mcc51 -c -DTYPES %s -o %t.t.bc
@@ -44,6 +50,19 @@ void second(void);
 __attribute__((noinline)) void first(void) { out = three; __asm__("lcall _second"); }
 __attribute__((noinline)) void second(void) { out = three; first(); }
 #define CALL (first(), 0)
+#elif defined ASMSELF
+// ASMSELF: error: recursive function 'down' {{.*}}(down -> down)
+void down(void) { volatile uint8_t l = three; if (three) { three--; __asm__("again: lcall _down ; once more"); } out += l; }
+#define CALL (down(), 0)
+#elif defined ASMADDRESS
+// Assembly that has its own address can call it.
+// ASMADDRESS: error: recursive function 'down' {{.*}}(down -> down)
+void down(void) { volatile uint8_t l = three; if (three) { three--; __asm__("mov dptr,#_down\n clr a\n jmp @a+dptr"); } out += l; }
+#define CALL (down(), 0)
+#elif defined ASMLOOP
+// A jump to its own start is a loop. Neither a declaration nor a comment is a call.
+__attribute__((naked)) void spin(void) { __asm__(".globl _spin\n jb 0x90,_spin ; not lcall _spin\n cjne a,#1,_spin\n ret"); }
+#define CALL (spin(), 0)
 #elif defined CHAIN
 // Not recursive at run time, but nothing here proves it.
 // CHAIN: error: recursive function 'outer' {{.*}}through a pointer

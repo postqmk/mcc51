@@ -1,6 +1,7 @@
 // MCS-51 code generation driver: placement, selection, allocation, static
 // frame overlay, assembly output and the sdas8051/sdld invocation.
 #include "CodeGen/Backend.h"
+#include "AsmText.h"
 #include "CodeGen/Context.h"
 #include "CodeGen/Emit.h"
 #include "CodeGen/ISel.h"
@@ -562,12 +563,18 @@ bool Backend::buildCallGraph() {
         std::set<int> cs;
         for (llvm::Function *G : calleesOf(M, *fi.F))
             if (auto it = index.find(G); it != index.end()) cs.insert(it->second);
-        // Calls and jumps from inline assembly.
+        // Calls and jumps from inline assembly. A jump to the function's own
+        // start is a loop, so it adds no activation.
+        auto callsItself = [](const std::string &text, const std::string &name) {
+            AsmUse use = asmUse(text, name);
+            return use.call || use.address;
+        };
         for (auto &B : fi.MF.blocks)
             for (auto &I : B.insts)
                 if (I.op == Op::ASM) {
                     for (const std::string &t : tokens(I.text))
-                        if (auto it = byName.find(t); it != byName.end() && it->second != int(i)) cs.insert(it->second);
+                        if (auto it = byName.find(t); it != byName.end() && (it->second != int(i) || callsItself(I.text, t)))
+                            cs.insert(it->second);
                     fi.ownStack = std::max(fi.ownStack, asmStack(I.text));
                 }
         fi.callees.assign(cs.begin(), cs.end());
