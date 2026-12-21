@@ -198,7 +198,10 @@ bool prepareForCodeGen(Module &M) {
                         if (Function *G = CB->getCalledFunction())
                             if (auto it = vmap.find(G); it != vmap.end()) CB->setCalledOperand(it->second);
             };
-            redirect(*isrs[k]);
+            // Functions only this handler reaches were not cloned, but they can
+            // call ones that were.
+            for (Function *G : trees[k])
+                if (!mainline.contains(G) && contexts[G] == 1) redirect(*G);
             for (auto &[G, C] : clones) redirect(*C);
         }
     }
