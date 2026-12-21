@@ -148,6 +148,7 @@ private:
     bool selectAll();
     void mergeFramelessClones();
     bool buildCallGraph();
+    bool rejectRecursion();
     void computeRegUse();
     void insertFrameCode();
     bool layoutFrames();
@@ -504,6 +505,54 @@ void Backend::mergeFramelessClones() {
     for (size_t i = 0; i < funcs.size(); ++i) index[funcs[i].F] = int(i);
 }
 
+// Static frames hold one activation, and the frame overlay and stack bound
+// need an acyclic graph. This is the graph they use, so it includes calls
+// through pointers and from inline assembly.
+bool Backend::rejectRecursion() {
+    bool ok = true;
+    std::vector<bool> reported(funcs.size(), false);
+    for (size_t start = 0; start < funcs.size(); ++start) {
+        if (reported[start]) continue;
+        // The shortest way back to start, breadth first.
+        std::vector<int> from(funcs.size(), -1), work{int(start)};
+        int last = -1;
+        for (size_t k = 0; k < work.size() && last < 0; ++k)
+            for (int c : funcs[work[k]].callees) {
+                if (c == int(start)) {
+                    last = work[k];
+                    break;
+                }
+                if (from[c] < 0) from[c] = work[k], work.push_back(c);
+            }
+        if (last < 0) continue;
+        std::vector<int> cycle{int(start)};
+        for (int f = last; f != int(start); f = from[f]) cycle.push_back(f);
+        std::reverse(cycle.begin() + 1, cycle.end());
+        cycle.push_back(int(start));
+        std::string path;
+        bool indirect = false;
+        for (size_t k = 0; k < cycle.size(); ++k) {
+            reported[cycle[k]] = true;
+            path += (k ? " -> " : "") + funcs[cycle[k]].F->getName().str();
+            if (k == 0) continue;
+            llvm::Function *callee = funcs[cycle[k]].F;
+            bool direct = false, pointer = false;
+            for (Instruction &I : instructions(*funcs[cycle[k - 1]].F))
+                if (auto *CB = dyn_cast<CallBase>(&I); CB && !CB->isInlineAsm()) {
+                    if (CB->getCalledFunction() == callee) direct = true;
+                    else if (!CB->getCalledFunction() && CB->getFunctionType() == callee->getFunctionType()) pointer = true;
+                }
+            indirect |= pointer && !direct;
+        }
+        C.error(where(*funcs[start].F),
+                "recursive function '" + funcs[start].F->getName().str() +
+                    "' needs a reentrant frame, which is not supported yet (" + path + ")" +
+                    (indirect ? "; a call through a pointer may reach any function of its type whose address is taken" : ""));
+        ok = false;
+    }
+    return ok;
+}
+
 bool Backend::buildCallGraph() {
     bool ok = true;
     std::map<std::string, int> byName;
@@ -524,6 +573,7 @@ bool Backend::buildCallGraph() {
         fi.callees.assign(cs.begin(), cs.end());
         for (int c : fi.callees) funcs[c].callers.push_back(int(i));
     }
+    if (!rejectRecursion()) return false;
     if (llvm::Function *main = M.getFunction("main"); main && index.count(main)) {
         mainIdx = index[main];
         roots.push_back(mainIdx);

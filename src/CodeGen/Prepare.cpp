@@ -1,13 +1,11 @@
 // IR preparation for MCS-51 instruction selection: expand intrinsics the
 // selector does not handle, clone code shared between interrupt handlers and
-// the main line, and reject recursion (static frames, docs/ABI.md).
+// the main line (static frames, docs/ABI.md).
 #include "CodeGen/Prepare.h"
 #include "Program.h"
 #include "Target.h"
 
-#include <llvm/ADT/SCCIterator.h>
 #include <llvm/ADT/SetVector.h>
-#include <llvm/Analysis/CallGraph.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -293,21 +291,6 @@ bool prepareForCodeGen(Module &M) {
             redirect(*isrs[k]);
             for (auto &[G, C] : clones) redirect(*C);
         }
-    }
-
-    // Static frames cannot represent recursion.
-    CallGraph CG(M);
-    for (auto it = scc_begin(&CG); !it.isAtEnd(); ++it) {
-        const auto &scc = *it;
-        bool cycle = scc.size() > 1 || it.hasCycle();
-        if (!cycle) continue;
-        for (CallGraphNode *N : scc)
-            if (Function *F = N->getFunction()) {
-                if (F->isDeclaration()) continue;
-                errs() << where(*F) << ": error: recursive function '" << F->getName()
-                       << "' needs a reentrant frame, which is not supported yet\n";
-                ok = false;
-            }
     }
     return ok;
 }
