@@ -1,0 +1,7 @@
+Random programs against the model in progen.py. Seed 42 has a short jump on a page edge
+in the reduced pipeline.
+The check-generated target runs 4,000.
+
+RUN: python3 %S/check.py %tools -j 2 36-47 | FileCheck %s
+CHECK-NOT: FAIL
+CHECK: all generated programs agree with the model
