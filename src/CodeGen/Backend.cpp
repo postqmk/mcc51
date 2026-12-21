@@ -1065,6 +1065,8 @@ bool Backend::layout() {
 
 bool Backend::run() {
     if (!layout()) return false;
+    if (opts.peephole)
+        for (FuncInfo &fi : funcs) convertTailCalls(fi.MF);
     if (!emitUnits() || C.errors) return false;
     if (!emitProgramModule()) return false;
     if (opts.verbose)

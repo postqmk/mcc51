@@ -9,4 +9,10 @@ namespace mcc51 {
 // registers and other memory are never assumed to keep their value.
 // Returns the number of instructions removed.
 unsigned removeRedundantAccMoves(mir::Function &MF);
+
+// Turn a call whose return is the function's own (nothing but labels and
+// jumps lead from it to a ret) into a jump. Handlers, critical and naked
+// functions, whose returns restore state, are left alone. Run on final
+// code, after frames and the call graph are laid out.
+unsigned convertTailCalls(mir::Function &MF);
 } // namespace mcc51

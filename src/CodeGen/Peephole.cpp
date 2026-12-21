@@ -176,4 +176,52 @@ unsigned removeRedundantAccMoves(Function &MF) {
     return removed;
 }
 
+unsigned convertTailCalls(Function &MF) {
+    if (MF.interrupt || MF.critical || MF.naked) return 0;
+    std::vector<int> blockOf;
+    for (size_t b = 0; b < MF.blocks.size(); ++b) {
+        int label = MF.blocks[b].label;
+        if (label >= int(blockOf.size())) blockOf.resize(label + 1, -1);
+        blockOf[label] = int(b);
+    }
+    // Whether execution from (b, i) reaches a ret through labels and jumps.
+    auto returns = [&](size_t b, size_t i) {
+        for (int hops = 0; hops < 8; ++hops) {
+            const auto &insts = MF.blocks[b].insts;
+            for (; i < insts.size() && insts[i].op == Op::LABEL; ++i) {
+            }
+            if (i == insts.size()) {
+                if (++b == MF.blocks.size()) return false;
+                i = 0;
+                continue;
+            }
+            const Inst &I = insts[i];
+            if (I.op == Op::RET) return true;
+            if ((I.op == Op::SJMP || I.op == Op::LJMP) && I.a.kind == Operand::Label && I.a.value < int(blockOf.size()) &&
+                blockOf[I.a.value] >= 0) {
+                b = size_t(blockOf[I.a.value]);
+                i = 0;
+                continue;
+            }
+            return false;
+        }
+        return false;
+    };
+    unsigned converted = 0;
+    for (size_t b = 0; b < MF.blocks.size(); ++b) {
+        auto &insts = MF.blocks[b].insts;
+        for (size_t k = 0; k < insts.size(); ++k) {
+            if (insts[k].op != Op::LCALL || insts[k].a.kind != Operand::Func || !returns(b, k + 1)) continue;
+            if (std::any_of(insts.begin() + long(k) + 1, insts.end(), [](const Inst &I) { return I.op == Op::LABEL; }))
+                continue;
+            insts[k].op = Op::LJMP;
+            // What followed only led to the ret.
+            insts.erase(insts.begin() + long(k) + 1, insts.end());
+            ++converted;
+            break;
+        }
+    }
+    return converted;
+}
+
 } // namespace mcc51
