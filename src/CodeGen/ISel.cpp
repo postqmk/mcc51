@@ -1,0 +1,1452 @@
+// Instruction selection: LLVM IR to mcc51 machine IR. See MIR.h.
+#include "CodeGen/ISel.h"
+#include "Program.h"
+#include "Target.h"
+
+#include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Operator.h>
+#include <llvm/Support/raw_ostream.h>
+
+using namespace llvm;
+using mcc51::mir::bit;
+using mcc51::mir::Inst;
+using mcc51::mir::kAllPhys;
+using mcc51::mir::kAllR;
+using mcc51::mir::kArgRegs;
+using mcc51::mir::kNakedArgRegs;
+using mcc51::mir::Op;
+using mcc51::mir::Operand;
+using mcc51::mir::Phys;
+using mcc51::mir::PhysMask;
+using enum mcc51::mir::Phys;
+
+namespace mcc51 {
+
+namespace {
+
+// A constant pointer: symbol + offset, or a plain number.
+struct PtrConst {
+    int sym = -1;
+    int64_t offset = 0;
+    const GlobalVariable *gv = nullptr;
+    const Function *fn = nullptr;
+    unsigned space = AS_GENERIC; // address space of the pointer value
+};
+
+// How a load or store reaches memory.
+struct Addr {
+    enum Mode { Direct, Bit, XramConst, CodeConst, IdataConst, XramPtr, CodePtr, IdataPtr, GenericPtr } mode;
+    Operand base; // Direct/Bit: symbol or number; *Const: ImmSym or Imm (16-bit)
+    Operand lo, hi; // *Ptr: pointer bytes (physical for Xram/Code/Idata, generic otherwise)
+    bool genericXram = false; // XramPtr from a generic pointer: high byte needs +0x40
+};
+
+class Selector {
+public:
+    Selector(Context &C, Function &F, mir::Function &MF) : C(C), F(F), MF(MF), DL(C.DL) {}
+    bool run();
+
+private:
+    Context &C;
+    Function &F;
+    mir::Function &MF;
+    const DataLayout &DL;
+    DenseMap<const Value *, std::vector<int>> vals_;
+    DenseMap<const BasicBlock *, int> labelOf_;
+    int nextLabel_ = 0;
+    int cur_ = -1;
+    std::map<const AllocaInst *, unsigned> allocaOffset_;
+    int xframeSym_ = -1;
+    const Instruction *srcInst_ = nullptr;
+    bool failed_ = false;
+
+    // --- emission ---
+    Inst &emit(Op op, Operand a = {}, Operand b = {}, Operand c = {}) {
+        MF.blocks[cur_].insts.emplace_back(op, a, b, c);
+        Inst &I = MF.blocks[cur_].insts.back();
+        I.src = srcInst_;
+        return I;
+    }
+    int newLabel() { return nextLabel_++; }
+    void startBlock(int label) {
+        MF.blocks.emplace_back();
+        cur_ = int(MF.blocks.size()) - 1;
+        MF.blocks[cur_].label = label;
+        emit(Op::LABEL, Operand::label(label));
+    }
+    // Conditional branch to label, continuing in a new fallthrough block.
+    void branch(Op op, Operand a, Operand b, int label) {
+        if (op == Op::CJNE) emit(op, a, b, Operand::label(label));
+        else if (op == Op::JB || op == Op::JNB || op == Op::DJNZ) emit(op, a, Operand::label(label));
+        else emit(op, Operand::label(label));
+        startBlock(newLabel());
+    }
+    void jump(int label) { emit(Op::SJMP, Operand::label(label)); }
+
+    void fail(const std::string &msg) {
+        C.error(srcInst_ ? where(*srcInst_) : where(F), msg);
+        failed_ = true;
+    }
+
+    // --- values ---
+    unsigned sizeOf(const Value *V) { return C.byteSize(V->getType()); }
+    const std::vector<int> &regs(const Value *V) {
+        auto &r = vals_[V];
+        if (r.empty()) {
+            unsigned n = std::max(1u, sizeOf(V));
+            for (unsigned i = 0; i < n; ++i) r.push_back(MF.newVReg());
+        }
+        return r;
+    }
+    Operand dst(const Value *V, unsigned i) { return Operand::vreg(regs(V)[i]); }
+    Operand byteOf(const Value *V, unsigned i);
+    bool ptrConst(const Constant *K, PtrConst &out);
+    Operand ptrConstByte(const PtrConst &p, unsigned i);
+
+    void copy(Operand d, Operand s) {
+        if (d == s) return;
+        Inst &I = emit(Op::PCOPY);
+        I.dsts.push_back(d);
+        I.srcs.push_back(s);
+    }
+    void movA(Operand s) {
+        if (s.isReg(A)) return;
+        emit(Op::MOV, Operand::reg(A), s);
+    }
+    void toA(const Value *V, unsigned i) { movA(byteOf(V, i)); }
+    void fromA(Operand d) { emit(Op::MOV, d, Operand::reg(A)); }
+
+    // --- instructions ---
+    void select(Instruction &I);
+    void selectBinary(BinaryOperator &I);
+    void selectMul(BinaryOperator &I);
+    void selectDiv(BinaryOperator &I);
+    void selectShift(BinaryOperator &I);
+    void selectCast(CastInst &I);
+    void selectICmp(ICmpInst &I);
+    void selectSelect(SelectInst &I);
+    void selectLoad(LoadInst &I);
+    void selectStore(StoreInst &I);
+    void selectGEP(GetElementPtrInst &I);
+    void selectCall(CallInst &I);
+    void selectTerminator(Instruction &I);
+    void selectMemIntrinsic(MemIntrinsic &I);
+    void phiCopies(const BasicBlock *from, const BasicBlock *to);
+
+    // Compare-and-branch. Emits branches so control reaches T if the
+    // predicate holds and F otherwise; next is the label placed after.
+    void condBranch(Value *cond, int T, int Fl, int next);
+    void compareBranch(CmpInst::Predicate pred, Value *x, Value *y, int T, int Fl, int next);
+    // Carry := x <u y (borrow of x - y), comparing n bytes, optionally signed.
+    void subtractCompare(Value *x, Value *y, bool isSigned);
+    bool foldableCompare(const Value *cond) const;
+
+    Addr address(Value *ptr, unsigned as);
+    void loadBytes(Addr &a, const std::vector<Operand> &out, bool isVolatile);
+    void storeBytes(Addr &a, const std::vector<Operand> &in, bool isVolatile);
+    void setDptr(Addr &a);
+
+    void addConst16(std::vector<Operand> &bytes, Operand x0, Operand x1, int64_t k, Operand d0, Operand d1);
+};
+
+bool Selector::ptrConst(const Constant *K, PtrConst &out) {
+    if (auto *GV = dyn_cast<GlobalVariable>(K)) {
+        auto it = C.globals.find(GV);
+        if (it == C.globals.end()) return false;
+        out.sym = it->second.sym;
+        out.gv = GV;
+        out.space = GV->getAddressSpace();
+        out.offset = 0;
+        return true;
+    }
+    if (auto *Fn = dyn_cast<Function>(K)) {
+        out.sym = C.funcSym(Fn);
+        out.fn = Fn;
+        out.space = AS_PROGRAM;
+        return true;
+    }
+    if (isa<ConstantPointerNull>(K)) {
+        out.sym = -1;
+        out.offset = 0;
+        out.space = K->getType()->getPointerAddressSpace();
+        return true;
+    }
+    if (auto *CE = dyn_cast<ConstantExpr>(K)) {
+        switch (CE->getOpcode()) {
+        case Instruction::GetElementPtr: {
+            auto *GEP = cast<GEPOperator>(CE);
+            APInt off(16, 0);
+            if (!GEP->accumulateConstantOffset(DL, off)) return false;
+            if (!ptrConst(cast<Constant>(GEP->getPointerOperand()), out)) return false;
+            out.offset += off.getSExtValue();
+            return true;
+        }
+        case Instruction::AddrSpaceCast: {
+            if (!ptrConst(CE->getOperand(0), out)) return false;
+            unsigned to = CE->getType()->getPointerAddressSpace();
+            // A numeric XDATA address moves between windows; null stays null.
+            if (out.sym < 0 && out.offset != 0) {
+                if (out.space == AS_XDATA && to == AS_GENERIC) out.offset += kGenericXdataBase;
+                else if (out.space == AS_GENERIC && to == AS_XDATA) out.offset -= kGenericXdataBase;
+            }
+            out.space = to;
+            return true;
+        }
+        case Instruction::BitCast:
+            return ptrConst(CE->getOperand(0), out);
+        case Instruction::IntToPtr:
+            if (auto *CI = dyn_cast<ConstantInt>(CE->getOperand(0))) {
+                out.sym = -1;
+                out.offset = CI->getZExtValue();
+                out.space = CE->getType()->getPointerAddressSpace();
+                return true;
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
+// Byte i of a constant pointer as a value of its own address space.
+Operand Selector::ptrConstByte(const PtrConst &p, unsigned i) {
+    int64_t adjust = 0;
+    if (p.gv && p.space == AS_GENERIC) {
+        const GlobalPlace &place = C.globals.at(p.gv);
+        if (place.kind == GlobalPlace::Xram) adjust = kGenericXdataBase;
+        if (place.kind == GlobalPlace::Data || place.kind == GlobalPlace::Idata ||
+            place.kind == GlobalPlace::Sfr || place.kind == GlobalPlace::Bit) {
+            fail("address of IRAM object '" + p.gv->getName().str() + "' cannot be a generic pointer");
+            return Operand::imm(0);
+        }
+        if (place.absolute && place.kind == GlobalPlace::Xram &&
+            place.addr + p.offset + kGenericXdataBase >= kGenericXdataEnd) {
+            fail("XDATA address of '" + p.gv->getName().str() + "' is outside the generic pointer map");
+        }
+    }
+    if (p.sym < 0) return Operand::imm(int((p.offset >> (8 * i)) & 0xff));
+    if (i > 1) return Operand::imm(0);
+    return Operand::immSym(p.sym, int(p.offset + adjust), int(i));
+}
+
+Operand Selector::byteOf(const Value *V, unsigned i) {
+    if (auto *CI = dyn_cast<ConstantInt>(V)) {
+        APInt v = CI->getValue();
+        if (i * 8 >= v.getBitWidth()) return Operand::imm(0);
+        return Operand::imm(int(v.extractBitsAsZExtValue(std::min(8u, v.getBitWidth() - i * 8), i * 8)));
+    }
+    if (isa<UndefValue>(V) || isa<PoisonValue>(V) || isa<ConstantAggregateZero>(V)) return Operand::imm(0);
+    if (auto *K = dyn_cast<Constant>(V)) {
+        if (K->getType()->isPointerTy() || isa<ConstantExpr>(K)) {
+            PtrConst p;
+            const Constant *base = K;
+            if (auto *CE = dyn_cast<ConstantExpr>(K); CE && CE->getOpcode() == Instruction::PtrToInt)
+                base = CE->getOperand(0);
+            if (ptrConst(base, p)) return ptrConstByte(p, i);
+        }
+        fail("unsupported constant expression");
+        return Operand::imm(0);
+    }
+    if (auto *AI = dyn_cast<AllocaInst>(V)) {
+        // Allocas live in this function's XRAM frame, addressed generically.
+        auto it = allocaOffset_.find(AI);
+        if (it == allocaOffset_.end()) {
+            fail("dynamic alloca");
+            return Operand::imm(0);
+        }
+        if (i > 1) return Operand::imm(0);
+        return Operand::immSym(xframeSym_, int(it->second + kGenericXdataBase), int(i));
+    }
+    const auto &r = regs(V);
+    if (i >= r.size()) return Operand::imm(0);
+    return Operand::vreg(r[i]);
+}
+
+// d = x + k for 16-bit values given as bytes.
+void Selector::addConst16(std::vector<Operand> &, Operand x0, Operand x1, int64_t k, Operand d0, Operand d1) {
+    int lo = int(k & 0xff), hi = int((k >> 8) & 0xff);
+    if (lo == 0) {
+        copy(d0, x0);
+        if (hi == 0) {
+            copy(d1, x1);
+        } else {
+            movA(x1);
+            emit(Op::ADD, Operand::reg(A), Operand::imm(hi));
+            fromA(d1);
+        }
+        return;
+    }
+    movA(x0);
+    emit(Op::ADD, Operand::reg(A), Operand::imm(lo));
+    fromA(d0);
+    movA(x1);
+    emit(Op::ADDC, Operand::reg(A), Operand::imm(hi));
+    fromA(d1);
+}
+
+bool Selector::run() {
+    MF.name = C.asmName(F);
+    MF.llvmName = F.getName().str();
+    MF.unit = unitOf(F);
+    MF.naked = F.hasFnAttribute(Attribute::Naked);
+    MF.interrupt = F.hasFnAttribute(kAttrInterrupt);
+    MF.critical = F.hasFnAttribute(kAttrCritical);
+    if (MF.interrupt) MF.vector = std::stoi(F.getFnAttribute(kAttrInterrupt).getValueAsString().str());
+    if (F.hasFnAttribute(kAttrUsing)) MF.bank = std::stoi(F.getFnAttribute(kAttrUsing).getValueAsString().str());
+    xframeSym_ = C.intern("__xf" + MF.name);
+
+    // Static allocas get offsets in the XRAM frame.
+    unsigned xoff = 0;
+    for (Instruction &I : F.getEntryBlock())
+        if (auto *AI = dyn_cast<AllocaInst>(&I))
+            if (AI->isStaticAlloca()) {
+                allocaOffset_[AI] = xoff;
+                xoff += unsigned(AI->getAllocationSize(DL)->getFixedValue());
+            }
+    MF.xframeSize = xoff;
+
+    for (BasicBlock &BB : F) labelOf_[&BB] = newLabel();
+
+    for (BasicBlock &BB : F) {
+        startBlock(labelOf_[&BB]);
+        if (&BB == &F.getEntryBlock() && !MF.naked) {
+            // Incoming arguments: parallel copy from the argument registers.
+            Inst I(Op::PCOPY);
+            unsigned k = 0;
+            for (Argument &Arg : F.args()) {
+                unsigned n = sizeOf(&Arg);
+                for (unsigned b = 0; b < n; ++b, ++k) {
+                    if (k >= 8) {
+                        // Overflow bytes arrive in a block after this frame.
+                        MF.overflowArgs = std::max(MF.overflowArgs, k - 7);
+                        if (!Arg.use_empty())
+                            emit(Op::MOV, dst(&Arg, b), Operand::symDir(C.intern("__oa" + MF.name), int(k - 8)));
+                        continue;
+                    }
+                    if (Arg.use_empty()) continue;
+                    I.dsts.push_back(dst(&Arg, b));
+                    I.srcs.push_back(Operand::reg(kArgRegs[k]));
+                }
+            }
+            if (!I.dsts.empty()) MF.blocks[cur_].insts.push_back(std::move(I));
+        }
+        for (Instruction &I : BB) {
+            srcInst_ = &I;
+            if (isa<PHINode>(&I)) continue; // copies are placed in predecessors
+            select(I);
+            if (failed_) return false;
+        }
+        srcInst_ = nullptr;
+    }
+    return !failed_;
+}
+
+void Selector::select(Instruction &I) {
+    if (I.isTerminator()) return selectTerminator(I);
+    if (MF.naked && !isa<CallInst>(&I)) {
+        fail("naked functions may only contain inline assembly");
+        return;
+    }
+    // Values only used by a fused compare-branch need no register.
+    if (auto *Cmp = dyn_cast<ICmpInst>(&I); Cmp && foldableCompare(Cmp)) return;
+    if (I.use_empty() && !I.mayHaveSideEffects()) return;
+    switch (I.getOpcode()) {
+    case Instruction::Add:
+    case Instruction::Sub:
+    case Instruction::And:
+    case Instruction::Or:
+    case Instruction::Xor:
+        return selectBinary(cast<BinaryOperator>(I));
+    case Instruction::Mul:
+        return selectMul(cast<BinaryOperator>(I));
+    case Instruction::UDiv:
+    case Instruction::URem:
+    case Instruction::SDiv:
+    case Instruction::SRem:
+        return selectDiv(cast<BinaryOperator>(I));
+    case Instruction::Shl:
+    case Instruction::LShr:
+    case Instruction::AShr:
+        return selectShift(cast<BinaryOperator>(I));
+    case Instruction::ZExt:
+    case Instruction::SExt:
+    case Instruction::Trunc:
+    case Instruction::PtrToInt:
+    case Instruction::IntToPtr:
+    case Instruction::BitCast:
+    case Instruction::AddrSpaceCast:
+        return selectCast(cast<CastInst>(I));
+    case Instruction::ICmp:
+        return selectICmp(cast<ICmpInst>(I));
+    case Instruction::Select:
+        return selectSelect(cast<SelectInst>(I));
+    case Instruction::Load:
+        return selectLoad(cast<LoadInst>(I));
+    case Instruction::Store:
+        return selectStore(cast<StoreInst>(I));
+    case Instruction::GetElementPtr:
+        return selectGEP(cast<GetElementPtrInst>(I));
+    case Instruction::Call:
+        return selectCall(cast<CallInst>(I));
+    case Instruction::Alloca:
+        return; // frame offset, see byteOf
+    case Instruction::Freeze: {
+        unsigned n = sizeOf(&I);
+        for (unsigned i = 0; i < n; ++i) copy(dst(&I, i), byteOf(I.getOperand(0), i));
+        return;
+    }
+    default:
+        fail(std::string("unsupported instruction: ") + I.getOpcodeName());
+    }
+}
+
+void Selector::selectBinary(BinaryOperator &I) {
+    unsigned n = sizeOf(&I);
+    Value *x = I.getOperand(0), *y = I.getOperand(1);
+    unsigned opc = I.getOpcode();
+    if (opc == Instruction::Add || opc == Instruction::Sub) {
+        bool sub = opc == Instruction::Sub;
+        // Leading zero bytes of a constant addend leave those bytes unchanged.
+        unsigned i = 0;
+        for (; i < n; ++i) {
+            Operand yb = byteOf(y, i);
+            if (!(yb.kind == Operand::Imm && yb.value == 0)) break;
+            copy(dst(&I, i), byteOf(x, i));
+        }
+        if (sub && i < n) emit(Op::CLR, Operand::reg(CY));
+        for (unsigned k = i; k < n; ++k) {
+            toA(x, k);
+            Op op = sub ? Op::SUBB : (k == i ? Op::ADD : Op::ADDC);
+            emit(op, Operand::reg(A), byteOf(y, k));
+            fromA(dst(&I, k));
+        }
+        return;
+    }
+    for (unsigned i = 0; i < n; ++i) {
+        Operand xb = byteOf(x, i), yb = byteOf(y, i);
+        if (xb.kind == Operand::Imm && yb.kind != Operand::Imm) std::swap(xb, yb);
+        if (yb.kind == Operand::Imm) {
+            int k = yb.value;
+            if (opc == Instruction::And && k == 0) { copy(dst(&I, i), Operand::imm(0)); continue; }
+            if (opc == Instruction::And && k == 0xff) { copy(dst(&I, i), xb); continue; }
+            if (opc != Instruction::And && k == 0) { copy(dst(&I, i), xb); continue; }
+            if (opc == Instruction::Or && k == 0xff) { copy(dst(&I, i), Operand::imm(0xff)); continue; }
+            if (opc == Instruction::Xor && k == 0xff) {
+                movA(xb);
+                emit(Op::CPL, Operand::reg(A));
+                fromA(dst(&I, i));
+                continue;
+            }
+        }
+        movA(xb);
+        emit(opc == Instruction::And ? Op::ANL : opc == Instruction::Or ? Op::ORL : Op::XRL, Operand::reg(A), yb);
+        fromA(dst(&I, i));
+    }
+}
+
+void Selector::selectMul(BinaryOperator &I) {
+    unsigned n = sizeOf(&I);
+    Value *x = I.getOperand(0), *y = I.getOperand(1);
+    if (n == 1) {
+        toA(x, 0);
+        emit(Op::MOV, Operand::reg(B), byteOf(y, 0));
+        emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
+        fromA(dst(&I, 0));
+        return;
+    }
+    if (n == 2) {
+        // lo(x*y) = x0*y0 + ((x0*y1 + x1*y0) << 8)
+        int t = MF.newVReg();
+        toA(x, 0);
+        emit(Op::MOV, Operand::reg(B), byteOf(y, 0));
+        emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
+        fromA(dst(&I, 0));
+        emit(Op::MOV, Operand::vreg(t), Operand::reg(B));
+        toA(x, 0);
+        emit(Op::MOV, Operand::reg(B), byteOf(y, 1));
+        emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
+        emit(Op::ADD, Operand::reg(A), Operand::vreg(t));
+        emit(Op::MOV, Operand::vreg(t), Operand::reg(A));
+        toA(x, 1);
+        emit(Op::MOV, Operand::reg(B), byteOf(y, 0));
+        emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
+        emit(Op::ADD, Operand::reg(A), Operand::vreg(t));
+        fromA(dst(&I, 1));
+        return;
+    }
+    if (n == 4) {
+        // Helper: R7..R4 = R7..R4 * R3..R0
+        Inst P(Op::PCOPY);
+        for (unsigned i = 0; i < 4; ++i) {
+            P.dsts.push_back(Operand::reg(kArgRegs[i]));
+            P.srcs.push_back(byteOf(x, i));
+            P.dsts.push_back(Operand::reg(kArgRegs[4 + i]));
+            P.srcs.push_back(byteOf(y, i));
+        }
+        P.src = srcInst_;
+        MF.blocks[cur_].insts.push_back(std::move(P));
+        Inst &call = emit(Op::LCALL, Operand::func(C.helper("__mcc51_mul32")));
+        call.uses = kAllR;
+        call.defs = kAllPhys;
+        Inst R(Op::PCOPY);
+        for (unsigned i = 0; i < 4; ++i) {
+            R.dsts.push_back(dst(&I, i));
+            R.srcs.push_back(Operand::reg(kArgRegs[i]));
+        }
+        R.src = srcInst_;
+        MF.blocks[cur_].insts.push_back(std::move(R));
+        return;
+    }
+    fail("unsupported multiplication width");
+}
+
+void Selector::selectDiv(BinaryOperator &I) {
+    unsigned n = sizeOf(&I);
+    bool rem = I.getOpcode() == Instruction::URem || I.getOpcode() == Instruction::SRem;
+    bool isSigned = I.getOpcode() == Instruction::SDiv || I.getOpcode() == Instruction::SRem;
+    if (n == 1 && !isSigned) {
+        toA(I.getOperand(0), 0);
+        emit(Op::MOV, Operand::reg(B), byteOf(I.getOperand(1), 0));
+        emit(Op::DIV).defs = bit(A) | bit(B) | bit(CY);
+        emit(Op::MOV, dst(&I, 0), Operand::reg(rem ? B : A));
+        return;
+    }
+    if (n == 2 || n == 4) {
+        std::string name = std::string("__mcc51_") + (isSigned ? "s" : "u") + (rem ? "rem" : "div") +
+                           std::to_string(n * 8);
+        Inst P(Op::PCOPY);
+        for (unsigned i = 0; i < n; ++i) {
+            P.dsts.push_back(Operand::reg(kArgRegs[i]));
+            P.srcs.push_back(byteOf(I.getOperand(0), i));
+            P.dsts.push_back(Operand::reg(kArgRegs[n + i]));
+            P.srcs.push_back(byteOf(I.getOperand(1), i));
+        }
+        P.src = srcInst_;
+        MF.blocks[cur_].insts.push_back(std::move(P));
+        Inst &call = emit(Op::LCALL, Operand::func(C.helper(name)));
+        call.uses = kAllR;
+        call.defs = kAllPhys;
+        Inst R(Op::PCOPY);
+        for (unsigned i = 0; i < n; ++i) {
+            R.dsts.push_back(dst(&I, i));
+            R.srcs.push_back(Operand::reg(kArgRegs[i]));
+        }
+        R.src = srcInst_;
+        MF.blocks[cur_].insts.push_back(std::move(R));
+        return;
+    }
+    fail("unsupported division");
+}
+
+void Selector::selectShift(BinaryOperator &I) {
+    unsigned n = sizeOf(&I);
+    Value *x = I.getOperand(0);
+    unsigned opc = I.getOpcode();
+    std::vector<Operand> d;
+    for (unsigned i = 0; i < n; ++i) d.push_back(dst(&I, i));
+
+    auto oneBit = [&](const std::vector<Operand> &v) {
+        if (opc == Instruction::Shl) {
+            for (unsigned i = 0; i < n; ++i) {
+                movA(v[i]);
+                if (i == 0) emit(Op::ADD, Operand::reg(A), Operand::reg(A));
+                else emit(Op::RLC, Operand::reg(A));
+                fromA(v[i]);
+            }
+        } else {
+            if (opc == Instruction::AShr) {
+                movA(v[n - 1]);
+                emit(Op::MOV, Operand::reg(CY), Operand::bitAddr(0xe7)); // ACC.7
+            } else {
+                emit(Op::CLR, Operand::reg(CY));
+            }
+            for (unsigned i = n; i-- > 0;) {
+                movA(v[i]);
+                emit(Op::RRC, Operand::reg(A));
+                fromA(v[i]);
+            }
+        }
+    };
+
+    if (auto *amt = dyn_cast<ConstantInt>(I.getOperand(1))) {
+        unsigned s = unsigned(amt->getZExtValue());
+        if (s >= n * 8) {
+            if (opc == Instruction::AShr) s = n * 8 - 1;
+            else {
+                for (unsigned i = 0; i < n; ++i) copy(d[i], Operand::imm(0));
+                return;
+            }
+        }
+        unsigned bytes = s / 8, bits = s % 8;
+        // Whole-byte moves first.
+        Operand sign;
+        if (opc == Instruction::AShr && bytes) {
+            int t = MF.newVReg();
+            toA(x, n - 1);
+            emit(Op::RLC, Operand::reg(A));
+            emit(Op::SUBB, Operand::reg(A), Operand::reg(A));
+            emit(Op::MOV, Operand::vreg(t), Operand::reg(A));
+            sign = Operand::vreg(t);
+        }
+        if (opc == Instruction::Shl) {
+            for (unsigned i = n; i-- > 0;) copy(d[i], i >= bytes ? byteOf(x, i - bytes) : Operand::imm(0));
+        } else {
+            for (unsigned i = 0; i < n; ++i)
+                copy(d[i], i + bytes < n ? byteOf(x, i + bytes) : (opc == Instruction::AShr ? sign : Operand::imm(0)));
+        }
+        if (bits == 0) return;
+        // Single-byte shifts by 4 or more: rotate and mask.
+        if (n == 1 && opc != Instruction::AShr && bits >= 3) {
+            movA(d[0]);
+            unsigned rot = bits;
+            if (rot >= 4) {
+                emit(Op::SWAP, Operand::reg(A));
+                rot -= 4;
+            }
+            for (unsigned k = 0; k < rot; ++k) emit(opc == Instruction::Shl ? Op::RL : Op::RR, Operand::reg(A));
+            int mask = opc == Instruction::Shl ? (0xff << bits) & 0xff : 0xff >> bits;
+            emit(Op::ANL, Operand::reg(A), Operand::imm(mask));
+            fromA(d[0]);
+            return;
+        }
+        for (unsigned k = 0; k < bits; ++k) oneBit(d);
+        return;
+    }
+    // Variable amount: copy, then loop count times.
+    for (unsigned i = 0; i < n; ++i) copy(d[i], byteOf(x, i));
+    int count = MF.newVReg();
+    toA(I.getOperand(1), 0);
+    emit(Op::MOV, Operand::vreg(count), Operand::reg(A));
+    int loop = newLabel(), done = newLabel();
+    branch(Op::JZ, {}, {}, done);
+    jump(loop);
+    startBlock(loop);
+    oneBit(d);
+    emit(Op::DJNZ, Operand::vreg(count), Operand::label(loop));
+    startBlock(done);
+}
+
+void Selector::selectCast(CastInst &I) {
+    unsigned n = sizeOf(&I);
+    Value *x = I.getOperand(0);
+    unsigned m = sizeOf(x);
+    switch (I.getOpcode()) {
+    case Instruction::Trunc:
+        if (I.getType()->isIntegerTy(1)) {
+            toA(x, 0);
+            emit(Op::ANL, Operand::reg(A), Operand::imm(1));
+            fromA(dst(&I, 0));
+            return;
+        }
+        for (unsigned i = 0; i < n; ++i) copy(dst(&I, i), byteOf(x, i));
+        return;
+    case Instruction::ZExt:
+        for (unsigned i = 0; i < n; ++i) copy(dst(&I, i), i < m ? byteOf(x, i) : Operand::imm(0));
+        return;
+    case Instruction::SExt: {
+        for (unsigned i = 0; i < m; ++i) copy(dst(&I, i), byteOf(x, i));
+        if (n == m) return;
+        if (x->getType()->isIntegerTy(1)) {
+            emit(Op::CLR, Operand::reg(CY));
+            emit(Op::CLR, Operand::reg(A));
+            emit(Op::SUBB, Operand::reg(A), byteOf(x, 0));
+            for (unsigned i = 0; i < n; ++i) fromA(dst(&I, i));
+            return;
+        }
+        toA(x, m - 1);
+        emit(Op::RLC, Operand::reg(A));
+        emit(Op::SUBB, Operand::reg(A), Operand::reg(A));
+        for (unsigned i = m; i < n; ++i) fromA(dst(&I, i));
+        return;
+    }
+    case Instruction::AddrSpaceCast: {
+        unsigned from = x->getType()->getPointerAddressSpace(), to = I.getType()->getPointerAddressSpace();
+        copy(dst(&I, 0), byteOf(x, 0));
+        int adjust = 0;
+        if (from == AS_XDATA && to == AS_GENERIC) adjust = 0xc0;
+        else if (from == AS_GENERIC && to == AS_XDATA) adjust = 0x40;
+        else if ((from == AS_CODE && to == AS_GENERIC) || (from == AS_GENERIC && to == AS_CODE)) adjust = 0;
+        else if (from != to) {
+            fail(std::string("unsupported address space conversion from ") + addrSpaceName(from) + " to " +
+                 addrSpaceName(to));
+            return;
+        }
+        if (adjust == 0) {
+            copy(dst(&I, 1), byteOf(x, 1));
+        } else if (isKnownNonZero(x, SimplifyQuery(DL, &I))) {
+            toA(x, 1);
+            emit(Op::ADD, Operand::reg(A), Operand::imm(adjust));
+            fromA(dst(&I, 1));
+        } else {
+            // A null pointer converts to a null pointer (C11 6.3.2.3p4), and
+            // LLVM assumes so too. Zero takes the branch with A = 0.
+            int done = newLabel();
+            toA(x, 0);
+            emit(Op::ORL, Operand::reg(A), byteOf(x, 1));
+            branch(Op::JZ, {}, {}, done);
+            toA(x, 1);
+            emit(Op::ADD, Operand::reg(A), Operand::imm(adjust));
+            startBlock(done);
+            fromA(dst(&I, 1));
+        }
+        return;
+    }
+    default: // ptrtoint, inttoptr, bitcast
+        for (unsigned i = 0; i < n; ++i) copy(dst(&I, i), i < m ? byteOf(x, i) : Operand::imm(0));
+        return;
+    }
+}
+
+bool Selector::foldableCompare(const Value *cond) const {
+    auto *Cmp = dyn_cast<ICmpInst>(cond);
+    if (!Cmp || !Cmp->hasOneUse()) return false;
+    auto *U = cast<Instruction>(*Cmp->user_begin());
+    if (U->getParent() != Cmp->getParent()) return false;
+    if (isa<CondBrInst>(U)) return true;
+    if (auto *Sel = dyn_cast<SelectInst>(U)) return Sel->getCondition() == Cmp;
+    return false;
+}
+
+void Selector::subtractCompare(Value *x, Value *y, bool isSigned) {
+    unsigned n = std::max(sizeOf(x), sizeOf(y));
+    emit(Op::CLR, Operand::reg(CY));
+    for (unsigned i = 0; i < n; ++i) {
+        bool top = isSigned && i == n - 1;
+        Operand yb = byteOf(y, i);
+        if (top) {
+            if (yb.kind == Operand::Imm) {
+                yb = Operand::imm(yb.value ^ 0x80);
+            } else {
+                movA(yb);
+                emit(Op::XRL, Operand::reg(A), Operand::imm(0x80));
+                emit(Op::MOV, Operand::reg(B), Operand::reg(A));
+                yb = Operand::reg(B);
+            }
+        }
+        toA(x, i);
+        if (top) emit(Op::XRL, Operand::reg(A), Operand::imm(0x80));
+        emit(Op::SUBB, Operand::reg(A), yb);
+    }
+}
+
+void Selector::compareBranch(CmpInst::Predicate pred, Value *x, Value *y, int T, int Fl, int next) {
+    unsigned n = std::max(sizeOf(x), sizeOf(y));
+    if (pred == CmpInst::ICMP_EQ || pred == CmpInst::ICMP_NE) {
+        int eq = pred == CmpInst::ICMP_EQ ? T : Fl, ne = pred == CmpInst::ICMP_EQ ? Fl : T;
+        bool zero = true;
+        for (unsigned i = 0; i < n; ++i) {
+            Operand yb = byteOf(y, i);
+            if (!(yb.kind == Operand::Imm && yb.value == 0)) zero = false;
+        }
+        if (zero) {
+            toA(x, 0);
+            for (unsigned i = 1; i < n; ++i) emit(Op::ORL, Operand::reg(A), byteOf(x, i));
+            if (next == eq) branch(Op::JNZ, {}, {}, ne);
+            else {
+                branch(Op::JZ, {}, {}, eq);
+                if (next != ne) jump(ne);
+            }
+            return;
+        }
+        for (unsigned i = 0; i < n; ++i) {
+            Operand xb = byteOf(x, i), yb = byteOf(y, i);
+            if (xb.kind == Operand::Imm && yb.kind != Operand::Imm) std::swap(xb, yb);
+            movA(xb);
+            if (yb.kind == Operand::Imm && yb.value == 0) branch(Op::JNZ, {}, {}, ne);
+            else branch(Op::CJNE, Operand::reg(A), yb, ne);
+        }
+        if (next != eq) jump(eq);
+        return;
+    }
+    bool isSigned = CmpInst::isSigned(pred);
+    // Normalise to x < y (carry set) or x >= y (carry clear).
+    bool swap = false, wantCarry = true;
+    switch (pred) {
+    case CmpInst::ICMP_ULT: case CmpInst::ICMP_SLT: break;
+    case CmpInst::ICMP_UGE: case CmpInst::ICMP_SGE: wantCarry = false; break;
+    case CmpInst::ICMP_UGT: case CmpInst::ICMP_SGT: swap = true; break;
+    case CmpInst::ICMP_ULE: case CmpInst::ICMP_SLE: swap = true; wantCarry = false; break;
+    default: break;
+    }
+    (void)n;
+    if (swap) std::swap(x, y);
+    subtractCompare(x, y, isSigned);
+    int onCarry = wantCarry ? T : Fl, onNoCarry = wantCarry ? Fl : T;
+    if (next == onNoCarry) branch(Op::JC, {}, {}, onCarry);
+    else {
+        branch(Op::JNC, {}, {}, onNoCarry);
+        if (next != onCarry) jump(onCarry);
+    }
+}
+
+void Selector::condBranch(Value *cond, int T, int Fl, int next) {
+    if (auto *Cmp = dyn_cast<ICmpInst>(cond); Cmp && foldableCompare(Cmp))
+        return compareBranch(Cmp->getPredicate(), Cmp->getOperand(0), Cmp->getOperand(1), T, Fl, next);
+    if (auto *CI = dyn_cast<ConstantInt>(cond)) {
+        int target = CI->isZero() ? Fl : T;
+        if (target != next) jump(target);
+        return;
+    }
+    toA(cond, 0);
+    if (next == Fl) branch(Op::JNZ, {}, {}, T);
+    else {
+        branch(Op::JZ, {}, {}, Fl);
+        if (next != T) jump(T);
+    }
+}
+
+void Selector::selectICmp(ICmpInst &I) {
+    // Materialize 0/1.
+    Value *x = I.getOperand(0), *y = I.getOperand(1);
+    CmpInst::Predicate pred = I.getPredicate();
+    unsigned n = std::max(sizeOf(x), sizeOf(y));
+    if (pred == CmpInst::ICMP_EQ || pred == CmpInst::ICMP_NE) {
+        // A := OR of byte differences; carry := A != 0.
+        int t = -1;
+        for (unsigned i = 0; i < n; ++i) {
+            toA(x, i);
+            Operand yb = byteOf(y, i);
+            if (!(yb.kind == Operand::Imm && yb.value == 0)) emit(Op::XRL, Operand::reg(A), yb);
+            if (i > 0) emit(Op::ORL, Operand::reg(A), Operand::vreg(t));
+            if (i + 1 < n) {
+                if (t < 0) t = MF.newVReg();
+                emit(Op::MOV, Operand::vreg(t), Operand::reg(A));
+            }
+        }
+        emit(Op::ADD, Operand::reg(A), Operand::imm(0xff));
+        if (pred == CmpInst::ICMP_EQ) emit(Op::CPL, Operand::reg(CY));
+    } else {
+        bool swap = false, invert = false;
+        switch (pred) {
+        case CmpInst::ICMP_UGE: case CmpInst::ICMP_SGE: invert = true; break;
+        case CmpInst::ICMP_UGT: case CmpInst::ICMP_SGT: swap = true; break;
+        case CmpInst::ICMP_ULE: case CmpInst::ICMP_SLE: swap = true; invert = true; break;
+        default: break;
+        }
+        if (swap) std::swap(x, y);
+        subtractCompare(x, y, CmpInst::isSigned(pred));
+        if (invert) emit(Op::CPL, Operand::reg(CY));
+    }
+    emit(Op::CLR, Operand::reg(A));
+    emit(Op::RLC, Operand::reg(A));
+    fromA(dst(&I, 0));
+}
+
+void Selector::selectSelect(SelectInst &I) {
+    unsigned n = sizeOf(&I);
+    Value *t = I.getTrueValue(), *f = I.getFalseValue();
+    std::vector<int> d = regs(&I);
+    // The destination is written on both paths; source vregs stay intact.
+    for (unsigned i = 0; i < n; ++i) copy(Operand::vreg(d[i]), byteOf(f, i));
+    int Lt = newLabel(), Ldone = newLabel();
+    condBranch(I.getCondition(), Lt, Ldone, Lt);
+    startBlock(Lt);
+    for (unsigned i = 0; i < n; ++i) copy(Operand::vreg(d[i]), byteOf(t, i));
+    startBlock(Ldone);
+}
+
+Addr Selector::address(Value *ptr, unsigned as) {
+    Addr a{};
+    PtrConst pc;
+    auto *K = dyn_cast<Constant>(ptr);
+    if (K && ptrConst(K, pc) && pc.sym >= 0 && pc.gv) {
+        const GlobalPlace &place = C.globals.at(pc.gv);
+        Operand symOp = Operand::immSym(pc.sym, int(pc.offset), 2);
+        switch (place.kind) {
+        case GlobalPlace::Sfr:
+        case GlobalPlace::Data:
+            a.mode = Addr::Direct;
+            a.base = Operand::symDir(pc.sym, int(pc.offset));
+            return a;
+        case GlobalPlace::Bit:
+            a.mode = Addr::Bit;
+            a.base = Operand{Operand::BitSym, 0, 0, pc.sym, int(pc.offset)};
+            return a;
+        case GlobalPlace::Xram: a.mode = Addr::XramConst; a.base = symOp; return a;
+        case GlobalPlace::Code: a.mode = Addr::CodeConst; a.base = symOp; return a;
+        case GlobalPlace::Idata: a.mode = Addr::IdataConst; a.base = Operand::immSym(pc.sym, int(pc.offset), 0); return a;
+        }
+    }
+    if (K && ptrConst(K, pc) && pc.sym < 0) {
+        // A constant address in a specific space.
+        int addr = int(pc.offset);
+        switch (as) {
+        case AS_XDATA: a.mode = Addr::XramConst; a.base = Operand::imm16(addr); return a;
+        case AS_CODE: a.mode = Addr::CodeConst; a.base = Operand::imm16(addr); return a;
+        case AS_DATA:
+        case AS_SFR: a.mode = Addr::Direct; a.base = Operand::dir(addr); return a;
+        case AS_IDATA: a.mode = Addr::IdataConst; a.base = Operand::imm(addr); return a;
+        case AS_GENERIC:
+            if (addr >= 1 && addr < kGenericCodeEnd) { a.mode = Addr::CodeConst; a.base = Operand::imm16(addr); return a; }
+            if (addr > kGenericXdataBase && addr < kGenericXdataEnd) {
+                a.mode = Addr::XramConst;
+                a.base = Operand::imm16(addr - kGenericXdataBase);
+                return a;
+            }
+            fail("constant generic pointer outside the CODE and XDATA windows");
+            return a;
+        default: break;
+        }
+    }
+    if (auto *AI = dyn_cast<AllocaInst>(ptr)) {
+        a.mode = Addr::XramConst;
+        a.base = Operand::immSym(xframeSym_, int(allocaOffset_.at(AI)), 2);
+        return a;
+    }
+    a.lo = byteOf(ptr, 0);
+    a.hi = byteOf(ptr, 1);
+    switch (as) {
+    case AS_XDATA: a.mode = Addr::XramPtr; return a;
+    case AS_CODE: a.mode = Addr::CodePtr; return a;
+    case AS_IDATA:
+    case AS_DATA: a.mode = Addr::IdataPtr; return a;
+    case AS_GENERIC: {
+        // Use the underlying objects' space when every one is known.
+        SmallVector<const Value *, 4> objs;
+        getUnderlyingObjects(ptr, objs);
+        int space = -1;
+        for (const Value *O : objs) {
+            int s = -2;
+            if (isa<AllocaInst>(O)) s = GlobalPlace::Xram;
+            else if (auto *GV = dyn_cast<GlobalVariable>(O)) {
+                auto it = C.globals.find(GV);
+                if (it != C.globals.end() && !it->second.absolute) s = it->second.kind;
+            }
+            if (s == -2 || (space != -1 && space != s)) { space = -2; break; }
+            space = s;
+        }
+        if (space == GlobalPlace::Xram) { a.mode = Addr::XramPtr; a.genericXram = true; return a; }
+        if (space == GlobalPlace::Code) { a.mode = Addr::CodePtr; return a; }
+        a.mode = Addr::GenericPtr;
+        return a;
+    }
+    default:
+        fail(std::string("cannot access ") + addrSpaceName(as) + " through a pointer");
+        return a;
+    }
+}
+
+void Selector::setDptr(Addr &a) {
+    if (a.mode == Addr::XramConst || a.mode == Addr::CodeConst) {
+        emit(Op::MOV, Operand::of(Operand::Dptr), a.base);
+        return;
+    }
+    emit(Op::MOV, Operand::reg(DPL), a.lo);
+    if (a.genericXram) {
+        movA(a.hi);
+        emit(Op::ADD, Operand::reg(A), Operand::imm(0x40));
+        emit(Op::MOV, Operand::reg(DPH), Operand::reg(A));
+    } else {
+        emit(Op::MOV, Operand::reg(DPH), a.hi);
+    }
+}
+
+void Selector::loadBytes(Addr &a, const std::vector<Operand> &out, bool) {
+    unsigned n = unsigned(out.size());
+    switch (a.mode) {
+    case Addr::Direct:
+        for (unsigned i = 0; i < n; ++i) {
+            Operand src = a.base;
+            src.offset += int(i);
+            if (src.kind == Operand::Dir) src.value += int(i);
+            emit(Op::MOV, Operand::reg(A), src);
+            fromA(out[i]);
+        }
+        return;
+    case Addr::Bit:
+        emit(Op::MOV, Operand::reg(CY), a.base);
+        emit(Op::CLR, Operand::reg(A));
+        emit(Op::RLC, Operand::reg(A));
+        fromA(out[0]);
+        return;
+    case Addr::XramConst:
+    case Addr::XramPtr:
+        setDptr(a);
+        for (unsigned i = 0; i < n; ++i) {
+            if (i) emit(Op::INC, Operand::of(Operand::Dptr));
+            emit(Op::MOVX, Operand::reg(A), Operand::of(Operand::IndDptr));
+            fromA(out[i]);
+        }
+        return;
+    case Addr::CodeConst:
+    case Addr::CodePtr:
+        setDptr(a);
+        for (unsigned i = 0; i < n; ++i) {
+            if (n > 1) emit(Op::MOV, Operand::reg(A), Operand::imm(int(i)));
+            else emit(Op::CLR, Operand::reg(A));
+            emit(Op::MOVC, Operand::reg(A), Operand::of(Operand::AtADptr));
+            fromA(out[i]);
+        }
+        return;
+    case Addr::IdataConst:
+    case Addr::IdataPtr: {
+        Inst &m = emit(Op::MOV, Operand::reg(R0), a.mode == Addr::IdataConst ? a.base : a.lo);
+        m.defs = bit(R0);
+        for (unsigned i = 0; i < n; ++i) {
+            if (i) emit(Op::INC, Operand::reg(R0));
+            emit(Op::MOV, Operand::reg(A), Operand::of(Operand::IndR0)).uses = bit(R0);
+            fromA(out[i]);
+        }
+        return;
+    }
+    case Addr::GenericPtr: {
+        int get = C.helper("__mcc51_gget");
+        setDptr(a);
+        for (unsigned i = 0; i < n; ++i) {
+            if (i) emit(Op::INC, Operand::of(Operand::Dptr));
+            Inst &call = emit(Op::LCALL, Operand::func(get));
+            call.uses = bit(DPL) | bit(DPH);
+            call.defs = bit(A) | bit(CY);
+            fromA(out[i]);
+        }
+        return;
+    }
+    }
+}
+
+void Selector::storeBytes(Addr &a, const std::vector<Operand> &in, bool) {
+    unsigned n = unsigned(in.size());
+    switch (a.mode) {
+    case Addr::Direct:
+        for (unsigned i = 0; i < n; ++i) {
+            Operand d = a.base;
+            d.offset += int(i);
+            if (d.kind == Operand::Dir) d.value += int(i);
+            if (in[i].kind == Operand::Imm || in[i].kind == Operand::ImmSym) {
+                emit(Op::MOV, d, in[i]);
+            } else {
+                movA(in[i]);
+                emit(Op::MOV, d, Operand::reg(A));
+            }
+        }
+        return;
+    case Addr::Bit:
+        if (in[0].kind == Operand::Imm) {
+            emit(in[0].value & 1 ? Op::SETB : Op::CLR, a.base);
+        } else {
+            movA(in[0]);
+            emit(Op::RRC, Operand::reg(A));
+            emit(Op::MOV, a.base, Operand::reg(CY));
+        }
+        return;
+    case Addr::XramConst:
+    case Addr::XramPtr: {
+        // Read sources that are not plain values before DPTR is set up.
+        setDptr(a);
+        for (unsigned i = 0; i < n; ++i) {
+            if (i) emit(Op::INC, Operand::of(Operand::Dptr));
+            if (in[i].kind == Operand::Imm && in[i].value == 0) emit(Op::CLR, Operand::reg(A));
+            else movA(in[i]);
+            emit(Op::MOVX, Operand::of(Operand::IndDptr), Operand::reg(A));
+        }
+        return;
+    }
+    case Addr::IdataConst:
+    case Addr::IdataPtr: {
+        Inst &m = emit(Op::MOV, Operand::reg(R0), a.mode == Addr::IdataConst ? a.base : a.lo);
+        m.defs = bit(R0);
+        for (unsigned i = 0; i < n; ++i) {
+            if (i) emit(Op::INC, Operand::reg(R0));
+            movA(in[i]);
+            emit(Op::MOV, Operand::of(Operand::IndR0), Operand::reg(A)).uses = bit(R0);
+        }
+        return;
+    }
+    case Addr::GenericPtr: {
+        int put = C.helper("__mcc51_gput");
+        setDptr(a);
+        for (unsigned i = 0; i < n; ++i) {
+            if (i) emit(Op::INC, Operand::of(Operand::Dptr));
+            movA(in[i]);
+            Inst &call = emit(Op::LCALL, Operand::func(put));
+            call.uses = bit(DPL) | bit(DPH) | bit(A);
+            call.defs = bit(A) | bit(B) | bit(CY);
+        }
+        return;
+    }
+    case Addr::CodeConst:
+    case Addr::CodePtr:
+        fail("store to __code memory");
+        return;
+    }
+}
+
+void Selector::selectLoad(LoadInst &I) {
+    Value *ptr = I.getPointerOperand();
+    Addr a = address(ptr, ptr->getType()->getPointerAddressSpace());
+    if (failed_) return;
+    std::vector<Operand> out;
+    for (unsigned i = 0; i < sizeOf(&I); ++i) out.push_back(dst(&I, i));
+    loadBytes(a, out, I.isVolatile());
+}
+
+void Selector::selectStore(StoreInst &I) {
+    Value *ptr = I.getPointerOperand();
+    Value *v = I.getValueOperand();
+    Addr a = address(ptr, ptr->getType()->getPointerAddressSpace());
+    if (failed_) return;
+    std::vector<Operand> in;
+    for (unsigned i = 0; i < sizeOf(v); ++i) in.push_back(byteOf(v, i));
+    storeBytes(a, in, I.isVolatile());
+}
+
+void Selector::selectGEP(GetElementPtrInst &I) {
+    // address = base + constant + sum(index * scale)
+    APInt constOff(16, 0);
+    SmallVector<std::pair<Value *, uint64_t>, 4> vars;
+    Type *ty = I.getSourceElementType();
+    auto idx = I.idx_begin();
+    // First index scales by the source element size.
+    for (unsigned k = 0; idx != I.idx_end(); ++idx, ++k) {
+        Value *v = *idx;
+        uint64_t scale;
+        if (k == 0) {
+            scale = DL.getTypeAllocSize(ty).getFixedValue();
+        } else if (auto *ST = dyn_cast<StructType>(ty)) {
+            unsigned field = unsigned(cast<ConstantInt>(v)->getZExtValue());
+            constOff += APInt(16, DL.getStructLayout(ST)->getElementOffset(field).getFixedValue());
+            ty = ST->getElementType(field);
+            continue;
+        } else {
+            ty = ty->isArrayTy() ? ty->getArrayElementType() : ty;
+            scale = DL.getTypeAllocSize(ty).getFixedValue();
+        }
+        if (auto *CI = dyn_cast<ConstantInt>(v)) constOff += APInt(16, uint64_t(CI->getSExtValue() * int64_t(scale)));
+        else vars.push_back({v, scale});
+    }
+    Value *base = I.getPointerOperand();
+    Operand d0 = dst(&I, 0), d1 = dst(&I, 1);
+    std::vector<Operand> tmp;
+    addConst16(tmp, byteOf(base, 0), byteOf(base, 1), constOff.getSExtValue(), d0, d1);
+    for (auto [v, scale] : vars) {
+        // t = v * scale as 16 bits, then d += t.
+        unsigned vn = sizeOf(v);
+        Operand v0 = byteOf(v, 0), v1 = vn > 1 ? byteOf(v, 1) : Operand::imm(0);
+        if (vn == 1 && !cast<IntegerType>(v->getType())->isIntegerTy(1)) {
+            // Narrow indices are sign-extended by GEP semantics.
+            int t = MF.newVReg();
+            movA(v0);
+            emit(Op::RLC, Operand::reg(A));
+            emit(Op::SUBB, Operand::reg(A), Operand::reg(A));
+            emit(Op::MOV, Operand::vreg(t), Operand::reg(A));
+            v1 = Operand::vreg(t);
+        }
+        Operand t0, t1;
+        if (scale == 1) {
+            t0 = v0;
+            t1 = v1;
+        } else if ((scale & (scale - 1)) == 0) {
+            int a = MF.newVReg(), b = MF.newVReg();
+            copy(Operand::vreg(a), v0);
+            copy(Operand::vreg(b), v1);
+            for (uint64_t s = scale; s > 1; s >>= 1) {
+                movA(Operand::vreg(a));
+                emit(Op::ADD, Operand::reg(A), Operand::reg(A));
+                fromA(Operand::vreg(a));
+                movA(Operand::vreg(b));
+                emit(Op::RLC, Operand::reg(A));
+                fromA(Operand::vreg(b));
+            }
+            t0 = Operand::vreg(a);
+            t1 = Operand::vreg(b);
+        } else {
+            // 16 x 8 multiply by the constant scale (scale < 256 assumed).
+            if (scale > 255) {
+                fail("GEP scale above 255");
+                return;
+            }
+            int a = MF.newVReg(), b = MF.newVReg();
+            movA(v0);
+            emit(Op::MOV, Operand::reg(B), Operand::imm(int(scale)));
+            emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
+            emit(Op::MOV, Operand::vreg(a), Operand::reg(A));
+            emit(Op::MOV, Operand::vreg(b), Operand::reg(B));
+            movA(v1);
+            emit(Op::MOV, Operand::reg(B), Operand::imm(int(scale)));
+            emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
+            emit(Op::ADD, Operand::reg(A), Operand::vreg(b));
+            emit(Op::MOV, Operand::vreg(b), Operand::reg(A));
+            t0 = Operand::vreg(a);
+            t1 = Operand::vreg(b);
+        }
+        movA(d0);
+        emit(Op::ADD, Operand::reg(A), t0);
+        fromA(d0);
+        movA(d1);
+        emit(Op::ADDC, Operand::reg(A), t1);
+        fromA(d1);
+    }
+}
+
+void Selector::selectMemIntrinsic(MemIntrinsic &I) {
+    // Inline loops: the runtime functions are not guaranteed to be linked.
+    Value *dstPtr = I.getDest();
+    auto *len = dyn_cast<ConstantInt>(I.getLength());
+    if (!len) {
+        fail("memory intrinsic with a variable length");
+        return;
+    }
+    uint64_t n = len->getZExtValue();
+    unsigned das = dstPtr->getType()->getPointerAddressSpace();
+    if (auto *MS = dyn_cast<MemSetInst>(&I)) {
+        for (uint64_t i = 0; i < n; ++i) {
+            Value *p = dstPtr;
+            (void)p;
+        }
+        // Byte-by-byte through an address computed once per byte (small n).
+        if (n > 64) {
+            fail("large memset intrinsic");
+            return;
+        }
+        Addr a = address(dstPtr, das);
+        std::vector<Operand> vals(n, byteOf(MS->getValue(), 0));
+        storeBytes(a, vals, I.isVolatile());
+        return;
+    }
+    auto *MT = cast<MemTransferInst>(&I);
+    Value *srcPtr = MT->getSource();
+    if (n > 64) {
+        fail("large memcpy intrinsic");
+        return;
+    }
+    Addr s = address(srcPtr, srcPtr->getType()->getPointerAddressSpace());
+    Addr d = address(dstPtr, das);
+    std::vector<Operand> tmp;
+    for (uint64_t i = 0; i < n; ++i) tmp.push_back(Operand::vreg(MF.newVReg()));
+    loadBytes(s, tmp, I.isVolatile());
+    storeBytes(d, tmp, I.isVolatile());
+}
+
+void Selector::selectCall(CallInst &I) {
+    if (auto *IA = dyn_cast<InlineAsm>(I.getCalledOperand())) {
+        std::string text = IA->getAsmString().str();
+        std::string out;
+        for (size_t i = 0; i < text.size(); ++i) {
+            if (text[i] == '$' && i + 1 < text.size() && text[i + 1] == '$') ++i;
+            out += text[i];
+        }
+        Inst &a = emit(Op::ASM);
+        a.text = out;
+        a.defs = kAllPhys;
+        a.uses = kAllPhys;
+        return;
+    }
+    if (MF.naked) {
+        fail("naked functions may only contain inline assembly");
+        return;
+    }
+    if (auto *MI = dyn_cast<MemIntrinsic>(&I)) return selectMemIntrinsic(*MI);
+    Function *callee = I.getCalledFunction();
+    if (callee && callee->isIntrinsic()) {
+        fail("unsupported intrinsic " + callee->getName().str());
+        return;
+    }
+    if (callee && callee->getName() == kCriticalEnter) {
+        emit(Op::MOV, Operand::reg(CY), Operand::bitAddr(0xaf)); // EA
+        emit(Op::CLR, Operand::bitAddr(0xaf));
+        emit(Op::CLR, Operand::reg(A));
+        emit(Op::RLC, Operand::reg(A));
+        fromA(dst(&I, 0));
+        return;
+    }
+    if (callee && callee->getName() == kCriticalRestore) {
+        toA(I.getArgOperand(0), 0);
+        emit(Op::RRC, Operand::reg(A));
+        emit(Op::MOV, Operand::bitAddr(0xaf), Operand::reg(CY));
+        return;
+    }
+    bool naked = callee && callee->hasFnAttribute(Attribute::Naked);
+    Inst P(Op::PCOPY);
+    P.src = srcInst_;
+    unsigned k = 0;
+    PhysMask argRegs = 0;
+    for (Value *arg : I.args()) {
+        unsigned n = sizeOf(arg);
+        for (unsigned b = 0; b < n; ++b, ++k) {
+            if (naked && k >= 4) {
+                fail("too many argument bytes for a naked function");
+                return;
+            }
+            if (k >= 8) {
+                if (!callee) {
+                    fail("indirect call with more than 8 bytes of arguments");
+                    return;
+                }
+                Operand slot = Operand::symDir(C.intern("__oa" + C.asmName(*callee)), int(k - 8));
+                Operand v = byteOf(arg, b);
+                if (v.kind == Operand::ImmSym || v.kind == Operand::Imm || v.isVReg()) {
+                    emit(Op::MOV, slot, v);
+                } else {
+                    movA(v);
+                    emit(Op::MOV, slot, Operand::reg(A));
+                }
+                continue;
+            }
+            Phys r = naked ? kNakedArgRegs[k] : kArgRegs[k];
+            P.dsts.push_back(Operand::reg(r));
+            P.srcs.push_back(byteOf(arg, b));
+            argRegs |= bit(r);
+        }
+    }
+    Operand target;
+    if (callee) {
+        target = Operand::func(C.funcSym(callee));
+    }
+    if (!callee) {
+        // Indirect: DPTR holds the target; __mcc51_icall jumps to it.
+        Value *fp = I.getCalledOperand();
+        P.dsts.push_back(Operand::reg(DPL));
+        P.srcs.push_back(byteOf(fp, 0));
+        P.dsts.push_back(Operand::reg(DPH));
+        P.srcs.push_back(byteOf(fp, 1));
+        argRegs |= bit(DPL) | bit(DPH);
+        target = Operand::func(C.helper("__mcc51_icall"));
+    }
+    if (!P.dsts.empty()) MF.blocks[cur_].insts.push_back(std::move(P));
+    Inst &call = emit(Op::LCALL, target);
+    call.uses = argRegs;
+    call.defs = kAllPhys;
+    unsigned rn = I.getType()->isVoidTy() ? 0 : sizeOf(&I);
+    if (rn && !I.use_empty()) {
+        if (naked) {
+            fail("naked functions cannot return values");
+            return;
+        }
+        Inst R(Op::PCOPY);
+        R.src = srcInst_;
+        for (unsigned b = 0; b < rn && b < 8; ++b) {
+            R.dsts.push_back(dst(&I, b));
+            R.srcs.push_back(Operand::reg(kArgRegs[b]));
+        }
+        MF.blocks[cur_].insts.push_back(std::move(R));
+    }
+}
+
+void Selector::phiCopies(const BasicBlock *from, const BasicBlock *to) {
+    Inst P(Op::PCOPY);
+    P.src = srcInst_;
+    for (const PHINode &phi : to->phis()) {
+        if (phi.use_empty()) continue;
+        Value *in = phi.getIncomingValueForBlock(from);
+        unsigned n = sizeOf(&phi);
+        for (unsigned i = 0; i < n; ++i) {
+            Operand s = byteOf(in, i), d = dst(&phi, i);
+            if (s == d) continue;
+            P.dsts.push_back(d);
+            P.srcs.push_back(s);
+        }
+    }
+    if (!P.dsts.empty()) MF.blocks[cur_].insts.push_back(std::move(P));
+}
+
+void Selector::selectTerminator(Instruction &I) {
+    BasicBlock *BB = I.getParent();
+    // The label of the next IR block is laid out next unless internal
+    // blocks intervene; edge blocks are appended right after this block.
+    BasicBlock *nextBB = BB->getNextNode();
+    int next = nextBB ? labelOf_[nextBB] : -1;
+
+    auto target = [&](BasicBlock *succ) -> int {
+        // A successor with phis gets an edge block for the copies when this
+        // block has several successors.
+        return labelOf_[succ];
+    };
+
+    if (auto *Ret = dyn_cast<ReturnInst>(&I)) {
+        if (MF.naked) return;
+        Inst P(Op::PCOPY);
+        P.src = srcInst_;
+        PhysMask used = 0;
+        if (Value *v = Ret->getReturnValue()) {
+            unsigned n = sizeOf(v);
+            for (unsigned i = 0; i < n && i < 8; ++i) {
+                P.dsts.push_back(Operand::reg(kArgRegs[i]));
+                P.srcs.push_back(byteOf(v, i));
+                used |= bit(kArgRegs[i]);
+            }
+        }
+        if (!P.dsts.empty()) MF.blocks[cur_].insts.push_back(std::move(P));
+        emit(MF.interrupt ? Op::RETI : Op::RET).uses = used;
+        return;
+    }
+    if (isa<UnreachableInst>(&I)) {
+        if (MF.naked) return;
+        // Keep a defined state: spin rather than run into the next function.
+        int self = newLabel();
+        startBlock(self);
+        jump(self);
+        return;
+    }
+    if (auto *Br = dyn_cast<UncondBrInst>(&I)) {
+        BasicBlock *succ = Br->getSuccessor();
+        phiCopies(BB, succ);
+        if (labelOf_[succ] != next) jump(labelOf_[succ]);
+        return;
+    }
+    if (auto *Br = dyn_cast<CondBrInst>(&I)) {
+        BasicBlock *T = Br->getSuccessor(0), *Fl = Br->getSuccessor(1);
+        bool tPhi = !T->phis().empty(), fPhi = !Fl->phis().empty();
+        int Lt = tPhi ? newLabel() : target(T);
+        int Lf = fPhi ? newLabel() : target(Fl);
+        int fallthrough = fPhi ? Lf : (tPhi ? Lt : next);
+        condBranch(Br->getCondition(), Lt, Lf, fallthrough);
+        // Edge blocks follow in the order the fallthrough expects.
+        auto edge = [&](int label, BasicBlock *succ) {
+            startBlock(label);
+            phiCopies(BB, succ);
+            jump(labelOf_[succ]);
+        };
+        if (fPhi) edge(Lf, Fl);
+        if (tPhi) edge(Lt, T);
+        if (!fPhi && !tPhi && fallthrough != next && next >= 0) {
+            // condBranch ended with an explicit jump; nothing to do.
+        }
+        return;
+    }
+    if (auto *Sw = dyn_cast<SwitchInst>(&I)) {
+        Value *cond = Sw->getCondition();
+        unsigned n = sizeOf(cond);
+        std::vector<std::pair<int, BasicBlock *>> edges;
+        auto labelFor = [&](BasicBlock *succ) {
+            if (succ->phis().empty()) return labelOf_[succ];
+            int l = newLabel();
+            edges.push_back({l, succ});
+            return l;
+        };
+        // Compare chain on the condition bytes.
+        for (auto &cs : Sw->cases()) {
+            int L = labelFor(cs.getCaseSuccessor());
+            uint64_t v = cs.getCaseValue()->getZExtValue();
+            int skip = newLabel();
+            for (unsigned i = 0; i < n; ++i) {
+                toA(cond, i);
+                int b = int((v >> (8 * i)) & 0xff);
+                branch(Op::CJNE, Operand::reg(A), Operand::imm(b), skip);
+            }
+            jump(L);
+            startBlock(skip);
+        }
+        jump(labelFor(Sw->getDefaultDest()));
+        for (auto &[l, succ] : edges) {
+            startBlock(l);
+            phiCopies(BB, succ);
+            jump(labelOf_[succ]);
+        }
+        return;
+    }
+    fail(std::string("unsupported terminator: ") + I.getOpcodeName());
+}
+
+} // namespace
+
+bool selectFunction(Context &C, Function &F, mir::Function &MF) {
+    Selector S(C, F, MF);
+    return S.run();
+}
+
+} // namespace mcc51

@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Build C sources with mcc51 or SDCC and run the image in uCsim s51.
+
+Prints what the program writes to the simulator interface (see sim.h) and
+fails unless the program stops itself. Both compilers are checked against
+the same explicit expectations in each test.
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+SIM_COMMANDS = """set error non-classified off
+set error unknown_code off
+set error memory off
+set error stack off
+set opt selfjump_stop 0
+set hw simif xram 0x7654
+step 400000000 vclk
+quit
+"""
+
+
+def run(cmd, **kw):
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if r.returncode != 0:
+        sys.stderr.write(" ".join(cmd) + "\n" + r.stdout + r.stderr)
+        sys.exit(1)
+    return r
+
+
+def build_mcc51(args, work):
+    bcs = []
+    for i, src in enumerate(args.sources):
+        bc = os.path.join(work, f"u{i}_{os.path.basename(src)[:-2]}.bc")
+        run([args.mcc51, "-c", *args.include, src, "-o", bc])
+        bcs.append(bc)
+    hex_ = os.path.join(work, "prog.hex")
+    run([args.mcc51, "link", "--xram-size", "0x1000", *args.link, *bcs, "-o", hex_])
+    return hex_
+
+
+def build_sdcc(args, work):
+    flags = ["-mmcs51", "--model-large", "--stack-auto", "--std-c2x"]
+    rels = []
+    for i, src in enumerate(args.sources):
+        rel = os.path.join(work, f"u{i}_{os.path.basename(src)[:-2]}.rel")
+        run([args.sdcc, *flags, "-c", *args.include, src, "-o", rel])
+        rels.append(rel)
+    ihx = os.path.join(work, "prog.ihx")
+    run([args.sdcc, *flags, "--xram-loc", "0x0001", "--xram-size", "0x0fff", "--code-size", "0xc000",
+         *rels, "-o", ihx])
+    return ihx
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--cc", choices=["mcc51", "sdcc"], default="mcc51")
+    p.add_argument("--mcc51", required=True)
+    p.add_argument("--sdcc", default="sdcc")
+    p.add_argument("--s51", required=True)
+    p.add_argument("-I", dest="include", action="append", default=[], type=lambda d: "-I" + d)
+    p.add_argument("--link", action="append", default=[], help="extra mcc51 link option")
+    p.add_argument("--keep", help="keep build products in this directory")
+    p.add_argument("sources", nargs="+")
+    args = p.parse_args()
+
+    with tempfile.TemporaryDirectory(prefix="mcc51-exec-") as tmp:
+        work = args.keep or tmp
+        os.makedirs(work, exist_ok=True)
+        image = (build_mcc51 if args.cc == "mcc51" else build_sdcc)(args, work)
+        r = subprocess.run([args.s51, "-t32", "-S", "in=/dev/null,out=/dev/null", image],
+                           input=SIM_COMMANDS, capture_output=True, text=True, timeout=120)
+    log = r.stdout
+    m = re.search(r"words read from [^\n]*\n", log)
+    stop = log.rfind("\nStop at 0x")
+    if not m or stop < 0:
+        sys.stderr.write(log + r.stderr)
+        print("RUN: simulator did not stop")
+        sys.exit(1)
+    out = log[m.end():stop]
+    sys.stdout.write(out)
+    reason = log[stop + 1:].splitlines()[0]
+    if "Program stopped itself" not in reason:
+        print(f"\nRUN: {reason}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

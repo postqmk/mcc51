@@ -2,11 +2,13 @@
 #include "Link.h"
 #include "Config.h"
 #include "Program.h"
+#include "CodeGen/Backend.h"
 
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -39,6 +41,9 @@ int linkMain(int argc, char **argv) {
     ProgramOptions opts;
     opts.runtimeDir = MCC51_RUNTIME_DIR;
     std::string output, emitIR, stopAfter;
+    std::string sdas = MCC51_SDAS, sdld = MCC51_SDLD;
+    if (const char *e = getenv("MCC51_SDAS")) sdas = e;
+    if (const char *e = getenv("MCC51_SDLD")) sdld = e;
     unsigned long codeSize = 0xc000, xramSize = 0x1000;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -57,6 +62,10 @@ int linkMain(int argc, char **argv) {
             if (!value(opts.pipeline)) return usage();
         } else if (a == "--runtime-dir") {
             if (!value(opts.runtimeDir)) return usage();
+        } else if (a == "--sdas") {
+            if (!value(sdas)) return usage();
+        } else if (a == "--sdld") {
+            if (!value(sdld)) return usage();
         } else if (a == "--emit-ir") {
             if (!value(emitIR)) return usage();
         } else if (a == "--stop-after") {
@@ -83,14 +92,19 @@ int linkMain(int argc, char **argv) {
     }
     if (!program.verify(false)) return 1;
     if (!program.optimize(opts.pipeline)) return 1;
+    if (!program.lowerLibcalls(opts.pipeline)) return 1;
     bool ok = program.verify(true);
     if (!emitIR.empty() && !writeIR(program.module(), emitIR)) return 1;
     if (!ok) return 1;
     if (stopAfter == "ir") return 0;
-    errs() << "mcc51 link: code generation not implemented yet\n";
-    (void)codeSize;
-    (void)xramSize;
-    return 1;
+    BackendOptions bopts;
+    bopts.output = output;
+    bopts.codeSize = unsigned(codeSize);
+    bopts.xramSize = unsigned(xramSize);
+    bopts.sdas = sdas;
+    bopts.sdld = sdld;
+    bopts.verbose = opts.verbose;
+    return generateProgram(program.module(), bopts) ? 0 : 1;
 }
 
 } // namespace mcc51

@@ -42,6 +42,9 @@ public:
     // Lower SDCC hooks and recognised runtime calls before optimization.
     void prepare();
     bool optimize(const std::string &pipeline);
+    // Replace division and wide multiplication by runtime calls, link the
+    // runtime modules they need and optimize again.
+    bool lowerLibcalls(const std::string &pipeline);
     // Check IR validity. With final, also check that the module uses only
     // constructs the backend supports and that every reference resolves.
     bool verify(bool final);
@@ -51,12 +54,16 @@ public:
 private:
     std::unique_ptr<llvm::Module> parse(const std::string &path);
     bool normalizeUnit(llvm::Module &M, const std::string &unit, unsigned index);
+    bool linkRuntime();
     void error(const std::string &loc, const std::string &msg);
 
     llvm::LLVMContext &ctx_;
     std::unique_ptr<llvm::Module> module_;
     unsigned errors_ = 0;
     std::set<std::string> reported_;
+    std::string runtimeDir_, runtimeUnitDir_;
+    std::set<std::string> linkedRuntime_;
+    unsigned nextUnit_ = 0;
     // Absolute objects by name: address space and address, for consistency.
     struct Abs {
         unsigned as;

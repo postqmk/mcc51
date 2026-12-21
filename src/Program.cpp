@@ -285,14 +285,21 @@ bool Program::load(const ProgramOptions &opts) {
     }
     if (errors_) return false;
 
-    // Runtime modules: pull in those that define a needed symbol, and what
-    // they need in turn. Link each once so their statics are not duplicated.
-    // Their definitions are weak so a program can supply its own.
-    std::string runtimeDir = opts.runtimeDir;
+    runtimeDir_ = opts.runtimeDir;
+    runtimeUnitDir_ = commonDirectory(opts.inputs) + "/mcc51rt/";
+    nextUnit_ = index;
+    linkRuntime();
+    return errors_ == 0;
+}
+
+// Pull in the runtime modules that define a needed symbol, and what they
+// need in turn. Link each once so their statics are not duplicated. Their
+// definitions are weak so a program can supply its own.
+bool Program::linkRuntime() {
     std::map<std::string, std::unique_ptr<Module>> runtime;
     std::error_code ec;
-    for (sys::fs::directory_iterator it(runtimeDir, ec), end; it != end && !ec; it.increment(ec))
-        if (StringRef(it->path()).ends_with(".bc"))
+    for (sys::fs::directory_iterator it(runtimeDir_, ec), end; it != end && !ec; it.increment(ec))
+        if (StringRef(it->path()).ends_with(".bc") && !linkedRuntime_.count(it->path()))
             if (auto mod = parse(it->path())) runtime[it->path()] = std::move(mod);
     auto undefinedIn = [](Module &M, StringSet<> &out) {
         for (Function &F : M)
@@ -316,16 +323,64 @@ bool Program::load(const ProgramOptions &opts) {
             changed = true;
         }
     }
-    std::string unitDir = commonDirectory(opts.inputs) + "/mcc51rt/";
+    Linker linker(*module_);
     for (const std::string &path : chosen) {
         auto mod = std::move(runtime[path]);
         for (GlobalValue &GV : mod->global_values())
             if (!GV.isDeclaration() && GV.hasExternalLinkage()) GV.setLinkage(GlobalValue::WeakAnyLinkage);
-        std::string unit = unitDir + sys::path::stem(path).str();
-        if (!normalizeUnit(*mod, unit, index++)) continue;
+        std::string unit = runtimeUnitDir_ + sys::path::stem(path).str();
+        linkedRuntime_.insert(path);
+        if (!normalizeUnit(*mod, unit, nextUnit_++)) continue;
         if (linker.linkInModule(std::move(mod))) error(path, "link failed");
     }
-    return errors_ == 0;
+    return !chosen.empty();
+}
+
+// Replace operations the backend leaves to the runtime with calls:
+// division and remainder (except unsigned 8-bit, which DIV AB does) and
+// multiplication wider than 16 bits.
+bool Program::lowerLibcalls(const std::string &pipeline) {
+    Module &M = *module_;
+    bool lowered = false;
+    for (Function &F : M)
+        for (Instruction &I : make_early_inc_range(instructions(F))) {
+            auto *BO = dyn_cast<BinaryOperator>(&I);
+            if (!BO || !BO->getType()->isIntegerTy()) continue;
+            unsigned w = BO->getType()->getIntegerBitWidth();
+            const char *op = nullptr;
+            bool isSigned = false;
+            switch (BO->getOpcode()) {
+            case Instruction::UDiv: op = "udiv"; break;
+            case Instruction::URem: op = "urem"; break;
+            case Instruction::SDiv: op = "sdiv"; isSigned = true; break;
+            case Instruction::SRem: op = "srem"; isSigned = true; break;
+            case Instruction::Mul: op = w > 16 ? "mul" : nullptr; break;
+            default: break;
+            }
+            if (!op || (w <= 8 && !isSigned && BO->getOpcode() != Instruction::Mul)) continue;
+            unsigned n = w <= 8 ? 8 : w <= 16 ? 16 : w <= 32 ? 32 : 0;
+            if (!n) {
+                error(where(*BO), std::to_string(w) + "-bit " + op + " is not supported");
+                continue;
+            }
+            IRBuilder<> B(BO);
+            Type *T = B.getIntNTy(n);
+            auto ext = [&](Value *v) { return isSigned ? B.CreateSExt(v, T) : B.CreateZExt(v, T); };
+            FunctionCallee fn = M.getOrInsertFunction(std::string("__mcc51_") + op + std::to_string(n),
+                                                      FunctionType::get(T, {T, T}, false));
+            CallInst *call = B.CreateCall(fn, {ext(BO->getOperand(0)), ext(BO->getOperand(1))});
+            call->setDebugLoc(BO->getDebugLoc());
+            BO->replaceAllUsesWith(B.CreateTrunc(call, BO->getType()));
+            BO->eraseFromParent();
+            lowered = true;
+        }
+    if (!lowered) return errors_ == 0;
+    if (!linkRuntime()) {
+        error("mcc51", "runtime helpers for division or 32-bit multiplication are missing");
+        return false;
+    }
+    internalize();
+    return optimize(pipeline) && errors_ == 0;
 }
 
 std::string commonDirectory(const std::vector<std::string> &paths) {

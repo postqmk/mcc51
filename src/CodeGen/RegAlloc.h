@@ -1,0 +1,12 @@
+// Register allocation and parallel-copy lowering for mcc51 machine IR.
+#pragma once
+
+#include "CodeGen/MIR.h"
+
+namespace mcc51 {
+// Rebuild successor/predecessor lists and loop depths from the instructions.
+void computeCFG(mir::Function &MF);
+void allocateRegisters(mir::Function &MF);
+// Replace PCOPY with MOV sequences using the allocated locations.
+void lowerParallelCopies(mir::Function &MF);
+} // namespace mcc51

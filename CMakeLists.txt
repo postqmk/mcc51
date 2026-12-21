@@ -22,6 +22,13 @@ endif()
 execute_process(COMMAND ${MCC51_CLANG} -print-resource-dir
                 OUTPUT_VARIABLE MCC51_CLANG_RESOURCE_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
 
+# SDCC's assembler and linker; s51 runs the execution tests.
+set(MCC51_SDCC_HINTS ${CMAKE_SOURCE_DIR}/../sdcc-local/bin ${CMAKE_SOURCE_DIR}/../lab/private/tools/sdcc/bin)
+find_program(MCC51_SDAS sdas8051 HINTS ${MCC51_SDCC_HINTS} REQUIRED)
+find_program(MCC51_SDLD sdld HINTS ${MCC51_SDCC_HINTS} REQUIRED)
+find_program(MCC51_S51 s51 HINTS ${MCC51_SDCC_HINTS})
+find_program(MCC51_SDCC sdcc HINTS ${MCC51_SDCC_HINTS})
+
 separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-rtti)
 
@@ -32,6 +39,12 @@ add_executable(mcc51
   src/Frontend.cpp
   src/Link.cpp
   src/Program.cpp
+  src/CodeGen/Backend.cpp
+  src/CodeGen/Context.cpp
+  src/CodeGen/Emit.cpp
+  src/CodeGen/ISel.cpp
+  src/CodeGen/Prepare.cpp
+  src/CodeGen/RegAlloc.cpp
 )
 target_include_directories(mcc51 PRIVATE src ${CMAKE_BINARY_DIR}/generated ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(mcc51 PRIVATE ${LLVM_DEFINITIONS_LIST})

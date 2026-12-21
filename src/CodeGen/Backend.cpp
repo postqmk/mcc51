@@ -1,0 +1,893 @@
+// MCS-51 code generation driver: placement, selection, allocation, static
+// frame overlay, assembly output and the sdas8051/sdld invocation.
+#include "CodeGen/Backend.h"
+#include "CodeGen/Context.h"
+#include "CodeGen/Emit.h"
+#include "CodeGen/ISel.h"
+#include "CodeGen/Prepare.h"
+#include "CodeGen/RegAlloc.h"
+#include "Program.h"
+#include "Target.h"
+#include "Util.h"
+
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Operator.h>
+#include <llvm/Support/FileSystem.h>
+#include <llvm/Support/Format.h>
+#include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/Path.h>
+#include <llvm/Support/Program.h>
+#include <llvm/Support/raw_ostream.h>
+
+#include <algorithm>
+#include <cctype>
+#include <map>
+#include <set>
+
+using namespace llvm;
+using mcc51::mir::Inst;
+using mcc51::mir::Op;
+using mcc51::mir::Operand;
+
+namespace mcc51 {
+
+namespace {
+
+std::string hex(unsigned v, int digits = 4) {
+    std::string s;
+    raw_string_ostream(s) << format_hex(v, digits + 2);
+    return s;
+}
+
+// Identifier-like tokens of assembly text, for equates and asm calls.
+std::set<std::string> tokens(const std::string &text) {
+    std::set<std::string> out;
+    size_t i = 0, n = text.size();
+    auto start = [](char c) { return std::isalpha((unsigned char)c) || c == '_' || c == '$' || c == '.'; };
+    auto part = [&](char c) { return start(c) || std::isdigit((unsigned char)c); };
+    while (i < n) {
+        char c = text[i];
+        if (c == ';') {
+            while (i < n && text[i] != '\n') ++i;
+            continue;
+        }
+        if (std::isdigit((unsigned char)c)) {
+            while (i < n && part(text[i])) ++i;
+            continue;
+        }
+        if (start(c)) {
+            size_t j = i;
+            while (j < n && part(text[j])) ++j;
+            out.insert(text.substr(i, j - i));
+            i = j;
+            continue;
+        }
+        ++i;
+    }
+    return out;
+}
+
+// Rough stack use of inline assembly: pushes, or a call's return address.
+unsigned asmStack(const std::string &text) {
+    unsigned pushes = 0, calls = 0;
+    SmallVector<StringRef, 32> lines;
+    StringRef(text).split(lines, '\n');
+    for (StringRef line : lines) {
+        std::string t = line.trim().lower();
+        if (StringRef(t).starts_with("push")) ++pushes;
+        if (StringRef(t).starts_with("lcall") || StringRef(t).starts_with("acall")) calls = 2;
+    }
+    return pushes + calls;
+}
+
+constexpr unsigned kDirectEnd = 0x80; // slots and __data must be directly addressable
+constexpr unsigned kIramEnd = 0x100;
+
+struct FuncInfo {
+    llvm::Function *F = nullptr;
+    mir::Function MF;
+    std::vector<int> callees;
+    std::vector<int> callers;
+    int root = -1;
+    unsigned ownStack = 0;
+    unsigned depth = 0;
+    bool usesRegs = false;
+    unsigned frameOffset = 0, xframeOffset = 0;
+};
+
+class Backend {
+public:
+    Backend(Module &M, const BackendOptions &opts) : M(M), opts(opts), C(M) {}
+    bool run();
+
+private:
+    Module &M;
+    const BackendOptions &opts;
+    Context C;
+    std::vector<FuncInfo> funcs;
+    std::map<const llvm::Function *, int> index;
+    std::vector<int> roots; // main first, then interrupt handlers
+    int mainIdx = -1;
+    std::set<int> banks{0};
+    std::vector<bool> reserved = std::vector<bool>(kIramEnd, false);
+    std::vector<GlobalVariable *> dataVars, idataVars;
+    std::map<std::string, unsigned> equates;
+    std::vector<std::pair<unsigned, std::string>> iramInit; // address, byte expression
+    unsigned frameBase = 0, frameEnd = 0, stackStart = 0, stackNeed = 0, xovlSize = 0;
+    std::vector<std::string> asmFiles;
+    std::string programAsm;
+
+    bool placeGlobals();
+    bool selectAll();
+    bool buildCallGraph();
+    void computeRegUse();
+    void insertFrameCode();
+    bool layoutFrames();
+    bool emitUnits();
+    bool emitProgramModule();
+    bool assembleAndLink();
+
+    bool serialize(const Constant *K, std::vector<std::string> &out);
+    bool pointerExpr(const Constant *K, std::string &expr, unsigned toSpace);
+    std::vector<int> topoOrder();
+};
+
+bool Backend::pointerExpr(const Constant *K, std::string &expr, unsigned toSpace) {
+    int64_t offset = 0;
+    const Constant *cur = K;
+    while (auto *CE = dyn_cast<ConstantExpr>(cur)) {
+        unsigned opc = CE->getOpcode();
+        if (opc == Instruction::GetElementPtr) {
+            APInt off(16, 0);
+            if (!cast<GEPOperator>(CE)->accumulateConstantOffset(C.DL, off)) return false;
+            offset += off.getSExtValue();
+            cur = CE->getOperand(0);
+        } else if (opc == Instruction::AddrSpaceCast || opc == Instruction::BitCast || opc == Instruction::PtrToInt) {
+            cur = CE->getOperand(0);
+        } else if (opc == Instruction::IntToPtr) {
+            auto *CI = dyn_cast<ConstantInt>(CE->getOperand(0));
+            if (!CI) return false;
+            expr = hex(unsigned((CI->getZExtValue() + offset) & 0xffff));
+            return true;
+        } else {
+            return false;
+        }
+    }
+    if (isa<ConstantPointerNull>(cur)) {
+        expr = hex(unsigned(offset & 0xffff));
+        return true;
+    }
+    std::string sym;
+    int64_t adjust = 0;
+    if (auto *F = dyn_cast<llvm::Function>(cur)) {
+        sym = C.asmName(*F);
+    } else if (auto *GV = dyn_cast<GlobalVariable>(cur)) {
+        auto it = C.globals.find(GV);
+        if (it == C.globals.end()) return false;
+        sym = C.sym(it->second.sym);
+        if (toSpace == AS_GENERIC) {
+            if (it->second.kind == GlobalPlace::Xram) adjust = kGenericXdataBase;
+            else if (it->second.kind != GlobalPlace::Code)
+                C.error(where(*GV), "address of an IRAM object in a generic pointer initializer");
+        }
+    } else {
+        return false;
+    }
+    int64_t total = offset + adjust;
+    expr = total ? "(" + sym + " + " + hex(unsigned(total & 0xffff)) + ")" : sym;
+    return true;
+}
+
+bool Backend::serialize(const Constant *K, std::vector<std::string> &out) {
+    Type *T = K->getType();
+    unsigned size = unsigned(C.DL.getTypeAllocSize(T).getFixedValue());
+    if (isa<ConstantAggregateZero>(K) || isa<UndefValue>(K)) {
+        out.insert(out.end(), size, "0x00");
+        return true;
+    }
+    if (auto *CI = dyn_cast<ConstantInt>(K)) {
+        const APInt &v = CI->getValue();
+        for (unsigned i = 0; i < size; ++i)
+            out.push_back(i * 8 < v.getBitWidth()
+                              ? hex(unsigned(v.extractBitsAsZExtValue(std::min(8u, v.getBitWidth() - i * 8), i * 8)), 2)
+                              : "0x00");
+        return true;
+    }
+    if (T->isPointerTy()) {
+        std::string e;
+        if (!pointerExpr(K, e, T->getPointerAddressSpace())) return false;
+        out.push_back(e);
+        out.push_back("(" + e + " >> 8)");
+        return true;
+    }
+    if (auto *CE = dyn_cast<ConstantExpr>(K)) {
+        if (CE->getOpcode() == Instruction::PtrToInt && size <= 2) {
+            std::string e;
+            Constant *P = CE->getOperand(0);
+            if (!pointerExpr(P, e, P->getType()->getPointerAddressSpace())) return false;
+            out.push_back(e);
+            if (size == 2) out.push_back("(" + e + " >> 8)");
+            return true;
+        }
+        return false;
+    }
+    if (auto *CDS = dyn_cast<ConstantDataSequential>(K)) {
+        for (unsigned i = 0; i < CDS->getNumElements(); ++i)
+            if (!serialize(CDS->getElementAsConstant(i), out)) return false;
+        return true;
+    }
+    if (auto *ST = dyn_cast<StructType>(T)) {
+        const StructLayout *SL = C.DL.getStructLayout(ST);
+        size_t start = out.size();
+        for (unsigned i = 0; i < ST->getNumElements(); ++i) {
+            size_t want = start + SL->getElementOffset(i).getFixedValue();
+            while (out.size() < want) out.push_back("0x00");
+            if (!serialize(K->getAggregateElement(i), out)) return false;
+        }
+        while (out.size() < start + size) out.push_back("0x00");
+        return true;
+    }
+    if (auto *AT = dyn_cast<ArrayType>(T)) {
+        for (unsigned i = 0; i < AT->getNumElements(); ++i)
+            if (!serialize(K->getAggregateElement(i), out)) return false;
+        return true;
+    }
+    return false;
+}
+
+bool Backend::placeGlobals() {
+    bool ok = true;
+    for (GlobalVariable &GV : M.globals()) {
+        if (GV.getName().starts_with("llvm.")) continue;
+        GlobalPlace p;
+        p.size = unsigned(C.DL.getTypeAllocSize(GV.getValueType()).getFixedValue());
+        p.sym = C.intern(C.asmName(GV));
+        p.unit = GV.isDeclaration() ? "" : unitOf(GV);
+        unsigned as = GV.getAddressSpace();
+        switch (as) {
+        case AS_SFR: p.kind = GlobalPlace::Sfr; break;
+        case AS_BIT: p.kind = GlobalPlace::Bit; break;
+        case AS_DATA: p.kind = GlobalPlace::Data; break;
+        case AS_IDATA: p.kind = GlobalPlace::Idata; break;
+        case AS_XDATA: p.kind = GlobalPlace::Xram; break;
+        case AS_CODE: p.kind = GlobalPlace::Code; break;
+        case AS_GENERIC: p.kind = GV.isConstant() ? GlobalPlace::Code : GlobalPlace::Xram; break;
+        default:
+            C.error(where(GV), std::string("cannot place an object in ") + addrSpaceName(as));
+            ok = false;
+            continue;
+        }
+        if (MDNode *at = GV.getMetadata(kMDAt)) {
+            p.absolute = true;
+            p.addr = unsigned(mdconst::extract<ConstantInt>(at->getOperand(0))->getZExtValue());
+            equates[C.sym(p.sym)] = p.addr;
+            if (MDNode *cn = GV.getMetadata(kMDCName))
+                equates["_" + cast<MDString>(cn->getOperand(0))->getString().str()] = p.addr;
+            if (p.kind == GlobalPlace::Data || p.kind == GlobalPlace::Idata)
+                for (unsigned i = 0; i < p.size && p.addr + i < kIramEnd; ++i) reserved[p.addr + i] = true;
+            if (p.kind == GlobalPlace::Bit && p.addr < 0x80) reserved[0x20 + p.addr / 8] = true;
+        } else if (GV.isDeclaration()) {
+            C.error(where(GV), "undefined object '" + GV.getName().str() + "'");
+            ok = false;
+            continue;
+        } else {
+            p.initialized = !GV.getInitializer()->isNullValue();
+            if (p.kind == GlobalPlace::Sfr || p.kind == GlobalPlace::Bit) {
+                C.error(where(GV), "__sfr and __bit objects need an __at address");
+                ok = false;
+            }
+            if (p.kind == GlobalPlace::Data) dataVars.push_back(&GV);
+            if (p.kind == GlobalPlace::Idata) idataVars.push_back(&GV);
+        }
+        C.globals[&GV] = p;
+    }
+    // Absolute __data and __idata objects named only in assembly.
+    if (NamedMDNode *units = M.getNamedMetadata(kMDUnits))
+        for (MDNode *u : units->operands())
+            for (const MDOperand &e : cast<MDNode>(u->getOperand(1))->operands()) {
+                auto *rec = cast<MDNode>(e.get());
+                std::string cname = "_" + cast<MDString>(rec->getOperand(0))->getString().str();
+                if (rec->getNumOperands() > 2)
+                    if (auto *CI = mdconst::dyn_extract<ConstantInt>(rec->getOperand(2)))
+                        equates.emplace(cname, unsigned(CI->getZExtValue()));
+            }
+    return ok;
+}
+
+bool Backend::selectAll() {
+    bool ok = true;
+    for (llvm::Function &F : M) {
+        if (F.isDeclaration()) continue;
+        FuncInfo fi;
+        fi.F = &F;
+        if (!selectFunction(C, F, fi.MF)) ok = false;
+        index[&F] = int(funcs.size());
+        funcs.push_back(std::move(fi));
+    }
+    if (!ok) return false;
+    for (FuncInfo &fi : funcs) {
+        mir::Function &MF = fi.MF;
+        if (MF.bank) banks.insert(MF.bank);
+        if (MF.bank && !MF.interrupt && !MF.naked) {
+            C.error(where(*fi.F), "__using on a function that is neither an interrupt handler nor naked");
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+bool Backend::buildCallGraph() {
+    bool ok = true;
+    std::map<std::string, int> byName;
+    for (size_t i = 0; i < funcs.size(); ++i) byName[funcs[i].MF.name] = int(i);
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        FuncInfo &fi = funcs[i];
+        std::set<int> cs;
+        for (llvm::Function *G : calleesOf(M, *fi.F))
+            if (auto it = index.find(G); it != index.end()) cs.insert(it->second);
+        // Calls and jumps from inline assembly.
+        for (auto &B : fi.MF.blocks)
+            for (auto &I : B.insts)
+                if (I.op == Op::ASM) {
+                    for (const std::string &t : tokens(I.text))
+                        if (auto it = byName.find(t); it != byName.end() && it->second != int(i)) cs.insert(it->second);
+                    fi.ownStack = std::max(fi.ownStack, asmStack(I.text));
+                }
+        fi.callees.assign(cs.begin(), cs.end());
+        for (int c : fi.callees) funcs[c].callers.push_back(int(i));
+    }
+    if (llvm::Function *main = M.getFunction("main"); main && index.count(main)) {
+        mainIdx = index[main];
+        roots.push_back(mainIdx);
+    }
+    for (size_t i = 0; i < funcs.size(); ++i)
+        if (funcs[i].MF.interrupt) roots.push_back(int(i));
+    for (int r : roots) {
+        std::vector<int> work{r};
+        while (!work.empty()) {
+            int f = work.back();
+            work.pop_back();
+            if (funcs[f].root == r) continue;
+            if (funcs[f].root >= 0) {
+                C.error(where(*funcs[f].F), "'" + funcs[f].F->getName().str() + "' is reachable from both '" +
+                                                funcs[funcs[f].root].F->getName().str() + "' and '" +
+                                                funcs[r].F->getName().str() + "'");
+                ok = false;
+                continue;
+            }
+            funcs[f].root = r;
+            for (int c : funcs[f].callees) work.push_back(c);
+        }
+    }
+    // Functions no root reaches (referenced only through data or assembly
+    // in other functions' data) run on top of main's frames.
+    for (size_t i = 0; i < funcs.size(); ++i)
+        if (funcs[i].root < 0) {
+            if (mainIdx < 0) {
+                C.error(where(*funcs[i].F), "no main function");
+                return false;
+            }
+            funcs[mainIdx].callees.push_back(int(i));
+            funcs[i].callers.push_back(mainIdx);
+            std::vector<int> work{int(i)};
+            while (!work.empty()) {
+                int f = work.back();
+                work.pop_back();
+                if (funcs[f].root >= 0) continue;
+                funcs[f].root = mainIdx;
+                for (int c : funcs[f].callees) work.push_back(c);
+            }
+        }
+    // Code in a context runs in the context's register bank.
+    for (FuncInfo &fi : funcs)
+        if (!fi.MF.naked && fi.root >= 0) fi.MF.bank = funcs[fi.root].MF.bank;
+    return ok;
+}
+
+std::vector<int> Backend::topoOrder() {
+    // Callers before callees (the graph is acyclic).
+    std::vector<int> order, state(funcs.size(), 0);
+    std::function<void(int)> visit = [&](int f) {
+        if (state[f]) return;
+        state[f] = 1;
+        for (int c : funcs[f].callees) visit(c);
+        order.push_back(f);
+    };
+    for (size_t i = 0; i < funcs.size(); ++i) visit(int(i));
+    std::reverse(order.begin(), order.end());
+    return order;
+}
+
+void Backend::computeRegUse() {
+    using namespace mcc51::mir;
+    for (FuncInfo &fi : funcs) {
+        const mir::Function &MF = fi.MF;
+        auto isRn = [&](const Operand &o) {
+            if (o.kind == Operand::Reg) return o.value <= R7;
+            if (o.kind == Operand::VReg) return MF.locs[o.value].kind == Loc::Reg;
+            return o.kind == Operand::IndR0 || o.kind == Operand::IndR1;
+        };
+        for (auto &B : MF.blocks)
+            for (auto &I : B.insts)
+                if (I.op == Op::ASM || isRn(I.a) || isRn(I.b) || isRn(I.c) || (I.op == Op::LCALL && (I.defs & kAllR)))
+                    fi.usesRegs = true;
+    }
+    // Propagate from callees.
+    std::vector<int> order = topoOrder();
+    for (auto it = order.rbegin(); it != order.rend(); ++it)
+        for (int c : funcs[*it].callees) funcs[*it].usesRegs |= funcs[c].usesRegs;
+}
+
+void Backend::insertFrameCode() {
+    for (FuncInfo &fi : funcs) {
+        mir::Function &MF = fi.MF;
+        if (MF.naked) continue;
+        std::string pro, epi;
+        if (MF.interrupt) {
+            pro = "\tpush\tacc\n\tpush\tb\n\tpush\tdpl\n\tpush\tdph\n\tpush\tpsw\n";
+            fi.ownStack += 5;
+            if (MF.bank) {
+                pro += "\tmov\tpsw,#" + hex(unsigned(MF.bank * 8), 2) + "\n";
+            } else if (fi.usesRegs) {
+                for (int r = 0; r < 8; ++r) pro += "\tpush\t" + hex(unsigned(r), 2) + "\n";
+                for (int r = 7; r >= 0; --r) epi += "\tpop\t" + hex(unsigned(r), 2) + "\n";
+                fi.ownStack += 8;
+            }
+            epi += "\tpop\tpsw\n\tpop\tdph\n\tpop\tdpl\n\tpop\tb\n\tpop\tacc\n";
+        } else if (MF.critical) {
+            pro = "\tmov\tc,0xaf\n\tclr\t0xaf\n\tpush\tpsw\n";
+            epi = "\tpop\tpsw\n\tmov\t0xaf,c\n";
+            fi.ownStack += 1;
+        }
+        if (pro.empty()) continue;
+        auto &entry = MF.blocks.front().insts;
+        Inst P(Op::TEXT);
+        P.text = pro;
+        entry.insert(entry.begin() + 1, P); // after the entry label
+        for (auto &B : MF.blocks)
+            for (size_t k = 0; k < B.insts.size(); ++k)
+                if (B.insts[k].op == Op::RET || B.insts[k].op == Op::RETI) {
+                    Inst E(Op::TEXT);
+                    E.text = epi;
+                    B.insts.insert(B.insts.begin() + k, E);
+                    ++k;
+                }
+    }
+}
+
+bool Backend::layoutFrames() {
+    bool ok = true;
+    for (int b : banks)
+        for (int r = 0; r < 8; ++r) reserved[b * 8 + r] = true;
+
+    // __data objects, first fit in the directly addressable range.
+    auto allocate = [&](unsigned size, unsigned from, unsigned end) -> int {
+        for (unsigned a = from; a + size <= end; ++a) {
+            bool fits = true;
+            for (unsigned k = 0; k < size && fits; ++k) fits = !reserved[a + k];
+            if (fits) {
+                for (unsigned k = 0; k < size; ++k) reserved[a + k] = true;
+                return int(a);
+            }
+        }
+        return -1;
+    };
+    auto placeIram = [&](GlobalVariable *GV, unsigned end) {
+        GlobalPlace &p = C.globals.at(GV);
+        int a = allocate(std::max(1u, p.size), 0, end);
+        if (a < 0) {
+            C.error(where(*GV), "no room in internal RAM for '" + GV->getName().str() + "'");
+            ok = false;
+            return;
+        }
+        p.addr = unsigned(a);
+        equates[C.sym(p.sym)] = p.addr;
+        if (p.initialized) {
+            std::vector<std::string> bytes;
+            if (!serialize(GV->getInitializer(), bytes)) {
+                C.error(where(*GV), "unsupported initializer");
+                ok = false;
+                return;
+            }
+            for (size_t k = 0; k < bytes.size(); ++k) iramInit.push_back({p.addr + unsigned(k), bytes[k]});
+        }
+    };
+    for (GlobalVariable *GV : dataVars) placeIram(GV, kDirectEnd);
+
+    // Static frames: overlay along the call graph, contexts disjoint.
+    frameBase = 0;
+    for (unsigned a = 0; a < kDirectEnd; ++a)
+        if (reserved[a]) frameBase = a + 1;
+    std::vector<int> order = topoOrder();
+    std::map<int, unsigned> ctxSize, ctxXSize;
+    for (int f : order) {
+        FuncInfo &fi = funcs[f];
+        unsigned off = 0, xoff = 0;
+        for (int c : fi.callers) {
+            off = std::max(off, funcs[c].frameOffset + funcs[c].MF.numSlots + funcs[c].MF.overflowArgs);
+            xoff = std::max(xoff, funcs[c].xframeOffset + funcs[c].MF.xframeSize);
+        }
+        fi.frameOffset = off;
+        fi.xframeOffset = xoff;
+        ctxSize[fi.root] = std::max(ctxSize[fi.root], off + fi.MF.numSlots + fi.MF.overflowArgs);
+        ctxXSize[fi.root] = std::max(ctxXSize[fi.root], xoff + fi.MF.xframeSize);
+    }
+    std::map<int, unsigned> ctxBase, ctxXBase;
+    unsigned next = frameBase, xnext = 0;
+    for (int r : roots) {
+        ctxBase[r] = next;
+        ctxXBase[r] = xnext;
+        next += ctxSize[r];
+        xnext += ctxXSize[r];
+    }
+    frameEnd = next;
+    xovlSize = xnext;
+    if (frameEnd > kDirectEnd) {
+        C.error("mcc51", "static frames need " + std::to_string(frameEnd - frameBase) + " bytes from " +
+                             hex(frameBase, 2) + ", past the direct RAM limit 0x80");
+        ok = false;
+    }
+    for (FuncInfo &fi : funcs) {
+        fi.MF.slotBase = ctxBase[fi.root] + fi.frameOffset;
+        fi.MF.xframeBase = ctxXBase[fi.root] + fi.xframeOffset;
+        if (fi.MF.overflowArgs) equates["__oa" + fi.MF.name] = fi.MF.slotBase + fi.MF.numSlots;
+    }
+    for (unsigned a = frameBase; a < std::min(frameEnd, kIramEnd); ++a) reserved[a] = true;
+
+    // __idata objects anywhere in internal RAM, then the stack.
+    for (GlobalVariable *GV : idataVars) placeIram(GV, kIramEnd);
+    stackStart = 0;
+    for (unsigned a = 0; a < kIramEnd; ++a)
+        if (reserved[a]) stackStart = a + 1;
+
+    // Worst-case stack: the main line plus every handler nested once.
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+        FuncInfo &fi = funcs[*it];
+        unsigned callDepth = 0;
+        for (auto &B : fi.MF.blocks)
+            for (auto &I : B.insts)
+                if (I.op == Op::LCALL) callDepth = std::max(callDepth, 2u);
+        for (int c : fi.callees) callDepth = std::max(callDepth, 2 + funcs[c].depth);
+        fi.depth = fi.ownStack + callDepth;
+    }
+    stackNeed = 2; // call to main
+    for (int r : roots) stackNeed += funcs[r].depth + (funcs[r].MF.interrupt ? 2 : 0);
+    if (stackStart + stackNeed > kIramEnd) {
+        C.error("mcc51", "stack needs up to " + std::to_string(stackNeed) + " bytes from " + hex(stackStart, 2) +
+                             ", past the end of internal RAM");
+        ok = false;
+    }
+    return ok;
+}
+
+bool Backend::emitUnits() {
+    bool ok = true;
+    std::map<std::string, std::vector<int>> unitFuncs;
+    std::map<std::string, std::vector<GlobalVariable *>> unitVars;
+    std::vector<std::string> unitOrder;
+    auto note = [&](const std::string &u) {
+        if (!unitFuncs.count(u) && !unitVars.count(u)) unitOrder.push_back(u);
+    };
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        std::string u = unitOf(*funcs[i].F);
+        note(u);
+        unitFuncs[u].push_back(int(i));
+    }
+    for (GlobalVariable &GV : M.globals()) {
+        auto it = C.globals.find(&GV);
+        if (it == C.globals.end() || it->second.absolute) continue;
+        GlobalPlace::Kind k = it->second.kind;
+        if (k != GlobalPlace::Xram && k != GlobalPlace::Code) continue;
+        note(it->second.unit);
+        unitVars[it->second.unit].push_back(&GV);
+    }
+
+    for (const std::string &unit : unitOrder) {
+        std::string text, data;
+        raw_string_ostream os(text), ds(data);
+        std::set<int> syms;
+        std::vector<std::string> globls;
+        os << "\t.area CSEG (CODE)\n";
+        for (int f : unitFuncs[unit]) {
+            mir::Function &MF = funcs[f].MF;
+            globls.push_back(MF.name);
+            os << MF.name << ":\n" << emitFunctionBody(C, MF, syms);
+        }
+        std::string cnst, xseg, xiseg, xinit;
+        raw_string_ostream cs(cnst), xs(xseg), xis(xiseg), xin(xinit);
+        for (GlobalVariable *GV : unitVars[unit]) {
+            GlobalPlace &p = C.globals.at(GV);
+            const std::string &name = C.sym(p.sym);
+            globls.push_back(name);
+            std::vector<std::string> bytes;
+            bool needBytes = p.kind == GlobalPlace::Code || p.initialized;
+            if (needBytes && !serialize(GV->getInitializer(), bytes)) {
+                C.error(where(*GV), "unsupported initializer for '" + GV->getName().str() + "'");
+                ok = false;
+                continue;
+            }
+            auto dump = [&](raw_ostream &o) {
+                for (size_t k = 0; k < bytes.size(); k += 8) {
+                    o << "\t.byte ";
+                    for (size_t j = k; j < std::min(bytes.size(), k + 8); ++j) o << (j > k ? ", " : "") << bytes[j];
+                    o << "\n";
+                }
+            };
+            if (p.kind == GlobalPlace::Code) {
+                cs << name << ":\n";
+                dump(cs);
+                if (bytes.empty()) cs << "\t.ds 0\n";
+            } else if (p.initialized) {
+                xis << name << ":\n\t.ds " << p.size << "\n";
+                xin << "__xinit_" << name << ":\n";
+                dump(xin);
+            } else {
+                xs << name << ":\n\t.ds " << std::max(1u, p.size) << "\n";
+            }
+        }
+        if (!cnst.empty()) ds << "\t.area CONST (CODE)\n" << cnst;
+        if (!xseg.empty()) ds << "\t.area XSEG (XDATA)\n" << xseg;
+        if (!xiseg.empty()) ds << "\t.area XISEG (XDATA)\n" << xiseg << "\t.area XINIT (CODE)\n" << xinit;
+
+        std::string header;
+        raw_string_ostream hs(header);
+        hs << "; Generated by mcc51 from " << unit << "\n";
+        hs << "\t.module " << sys::path::stem(unit) << "\n";
+        for (const std::string &g : globls) hs << "\t.globl " << g << "\n";
+        std::set<std::string> used = tokens(text + data);
+        for (const auto &[name, addr] : equates)
+            if (used.count(name)) hs << name << "\t= " << hex(addr) << "\n";
+
+        std::string path = unit + ".asm";
+        sys::fs::create_directories(sys::path::parent_path(path));
+        if (!writeFile(path, header + text + data)) return false;
+        asmFiles.push_back(path);
+    }
+    return ok;
+}
+
+bool Backend::emitProgramModule() {
+    std::string text;
+    raw_string_ostream os(text);
+    os << "; mcc51 program module: vectors, startup, overlays and helpers\n";
+    os << "\t.module mcc51_program\n";
+    os << "\t.globl __mcc51_start\n\t.globl __mcc51_xovl\n";
+    for (const char *area : {"HOME (CODE)", "CSEG (CODE)", "CONST (CODE)", "XINIT (CODE)", "XSEG (XDATA)",
+                             "XISEG (XDATA)", "XOVL (XDATA)"})
+        os << "\t.area " << area << "\n";
+
+    // Vectors at 0x0003 + 8n.
+    std::map<int, std::string> vectors;
+    for (FuncInfo &fi : funcs)
+        if (fi.MF.interrupt) {
+            if (vectors.count(fi.MF.vector)) {
+                C.error(where(*fi.F), "interrupt " + std::to_string(fi.MF.vector) + " has two handlers");
+                return false;
+            }
+            vectors[fi.MF.vector] = fi.MF.name;
+        }
+    os << "\t.area HOME (CODE)\n__mcc51_reset:\n\tljmp\t__mcc51_start\n";
+    int maxVector = vectors.empty() ? -1 : vectors.rbegin()->first;
+    for (int v = 0; v <= maxVector; ++v) {
+        bool last = v == maxVector;
+        if (auto it = vectors.find(v); it != vectors.end())
+            os << "\tljmp\t" << it->second << "\n" << (last ? "" : "\t.ds 5\n");
+        else
+            os << "\treti\n" << (last ? "" : "\t.ds 7\n");
+    }
+
+    os << "__mcc51_start:\n";
+    os << "\tmov\tsp,#" << hex(stackStart - 1, 2) << "\n";
+    // Clear internal RAM above R0, then XSEG; copy XINIT to XISEG.
+    os << "\tmov\tr0,#0xff\n\tclr\ta\n00001$:\n\tmov\t@r0,a\n\tdjnz\tr0,00001$\n";
+    os << R"(	mov	dptr,#s_XSEG
+	mov	r7,#l_XSEG
+	mov	r6,#(l_XSEG >> 8)
+	mov	a,r7
+	orl	a,r6
+	jz	00003$
+	mov	a,r7
+	jz	00002$
+	inc	r6
+00002$:
+	clr	a
+00004$:
+	movx	@dptr,a
+	inc	dptr
+	djnz	r7,00004$
+	djnz	r6,00004$
+00003$:
+	mov	r7,#l_XINIT
+	mov	r6,#(l_XINIT >> 8)
+	mov	a,r7
+	orl	a,r6
+	jz	00006$
+	mov	a,r7
+	jz	00005$
+	inc	r6
+00005$:
+	mov	r2,#s_XINIT
+	mov	r3,#(s_XINIT >> 8)
+	mov	r4,#s_XISEG
+	mov	r5,#(s_XISEG >> 8)
+00007$:
+	mov	dpl,r2
+	mov	dph,r3
+	clr	a
+	movc	a,@a+dptr
+	inc	dptr
+	mov	r2,dpl
+	mov	r3,dph
+	mov	dpl,r4
+	mov	dph,r5
+	movx	@dptr,a
+	inc	dptr
+	mov	r4,dpl
+	mov	r5,dph
+	djnz	r7,00007$
+	djnz	r6,00007$
+00006$:
+)";
+    for (auto &[addr, expr] : iramInit) os << "\tmov\t" << hex(addr, 2) << ",#" << expr << "\n";
+    if (mainIdx >= 0) os << "\tlcall\t" << funcs[mainIdx].MF.name << "\n";
+    os << "00008$:\n\tsjmp\t00008$\n";
+
+    // Helpers.
+    os << "\t.area CSEG (CODE)\n";
+    for (const std::string &h : C.helpers) {
+        os << "\t.globl " << h << "\n" << h << ":\n";
+        if (h == "__mcc51_gget") {
+            // A := *(generic DPTR). Clobbers A, C. DPTR unchanged.
+            os << R"(	mov	a,dph
+	add	a,#0x40
+	jc	00011$
+	clr	a
+	movc	a,@a+dptr
+	ret
+00011$:
+	mov	dph,a
+	movx	a,@dptr
+	xch	a,dph
+	add	a,#0xc0
+	xch	a,dph
+	ret
+)";
+        } else if (h == "__mcc51_gput") {
+            // *(generic DPTR) := A, ignored for CODE. Clobbers A, C.
+            os << R"(	xch	a,dph
+	add	a,#0x40
+	jnc	00012$
+	xch	a,dph
+	movx	@dptr,a
+	mov	a,dph
+	add	a,#0xc0
+	mov	dph,a
+	ret
+00012$:
+	add	a,#0xc0
+	xch	a,dph
+	ret
+)";
+        } else if (h == "__mcc51_icall") {
+            os << "\tclr\ta\n\tjmp\t@a+dptr\n";
+        } else {
+            C.error("mcc51", "runtime helper " + h + " is not implemented yet");
+            return false;
+        }
+    }
+
+    os << "\t.area XOVL (XDATA)\n__mcc51_xovl:\n\t.ds " << xovlSize << "\n";
+    for (FuncInfo &fi : funcs)
+        if (fi.MF.xframeSize) {
+            std::string sym = "__xf" + fi.MF.name;
+            os << "\t.globl " << sym << "\n" << sym << "\t= __mcc51_xovl + " << hex(fi.MF.xframeBase) << "\n";
+        }
+
+    std::string base = opts.output;
+    if (StringRef(base).ends_with(".hex")) base.resize(base.size() - 4);
+    programAsm = base + "_crt0.asm";
+    if (!writeFile(programAsm, text)) return false;
+    return true;
+}
+
+int runTool(const std::string &tool, const std::vector<std::string> &args, bool verbose,
+            const std::string &capture = "") {
+    auto path = sys::findProgramByName(tool);
+    if (!path) {
+        errs() << "mcc51: cannot find " << tool << "\n";
+        return -1;
+    }
+    std::vector<StringRef> argv{*path};
+    for (auto &a : args) argv.push_back(a);
+    if (verbose) {
+        for (auto &a : argv) errs() << a << " ";
+        errs() << "\n";
+    }
+    std::optional<StringRef> redirects[3];
+    if (!capture.empty()) redirects[1] = redirects[2] = StringRef(capture);
+    std::string msg;
+    int rc = sys::ExecuteAndWait(*path, argv, std::nullopt,
+                                 capture.empty() ? ArrayRef<std::optional<StringRef>>{}
+                                                 : ArrayRef<std::optional<StringRef>>(redirects),
+                                 0, 0, &msg);
+    if (rc < 0) errs() << "mcc51: " << tool << ": " << msg << "\n";
+    return rc;
+}
+
+bool Backend::assembleAndLink() {
+    std::vector<std::string> rels;
+    std::vector<std::string> all{programAsm};
+    all.insert(all.end(), asmFiles.begin(), asmFiles.end());
+    for (const std::string &a : all) {
+        std::string rel = a.substr(0, a.size() - 4) + ".rel";
+        if (runTool(opts.sdas, {"-plosgffw", rel, a}, opts.verbose) != 0) {
+            errs() << "mcc51: assembling " << a << " failed\n";
+            return false;
+        }
+        rels.push_back(rel);
+    }
+    std::string base = opts.output;
+    if (StringRef(base).ends_with(".hex")) base.resize(base.size() - 4);
+    std::string lk = base + ".lk";
+    std::string script;
+    raw_string_ostream ls(script);
+    ls << "-muwx\n-i " << base << ".hex\n-M\n";
+    ls << "-X " << hex(opts.xramSize) << "\n-C " << hex(opts.codeSize) << "\n";
+    ls << "-b HOME = 0x0000\n-b XSEG = 0x0001\n";
+    for (auto &r : rels) ls << r << "\n";
+    ls << "-e\n";
+    if (!writeFile(lk, script)) return false;
+    std::string log = base + ".ldlog";
+    int rc = runTool(opts.sdld, {"-nf", lk}, opts.verbose, log);
+    auto buf = MemoryBuffer::getFile(log);
+    bool warned = false;
+    if (buf) {
+        StringRef out = (*buf)->getBuffer();
+        if (!out.trim().empty()) errs() << out;
+        warned = out.contains("Undefined") || out.contains("ERROR") || out.contains("overlap") ||
+                 out.contains("Insufficient");
+    }
+    if (rc != 0 || warned) {
+        errs() << "mcc51: linking " << opts.output << " failed\n";
+        return false;
+    }
+    // sdld always writes Intel HEX as .ihx.
+    if (base + ".ihx" != opts.output) {
+        if (auto ec = sys::fs::rename(base + ".ihx", opts.output)) {
+            errs() << "mcc51: cannot rename " << base << ".ihx: " << ec.message() << "\n";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Backend::run() {
+    if (!prepareForCodeGen(M)) return false;
+    if (!placeGlobals()) return false;
+    if (!selectAll()) return false;
+    for (FuncInfo &fi : funcs) {
+        allocateRegisters(fi.MF);
+        lowerParallelCopies(fi.MF);
+    }
+    if (!buildCallGraph()) return false;
+    computeRegUse();
+    insertFrameCode();
+    if (!layoutFrames()) return false;
+    if (!emitUnits() || C.errors) return false;
+    if (!emitProgramModule()) return false;
+    if (opts.verbose)
+        errs() << "mcc51: frames " << hex(frameBase, 2) << "-" << hex(frameEnd, 2) << ", stack from "
+               << hex(stackStart, 2) << " needs " << stackNeed << ", xovl " << xovlSize << "\n";
+    return assembleAndLink();
+}
+
+} // namespace
+
+bool generateProgram(Module &M, const BackendOptions &opts) {
+    Backend B(M, opts);
+    return B.run();
+}
+
+} // namespace mcc51

@@ -1,0 +1,409 @@
+// Assembly emission for mcc51 machine IR (sdas8051 syntax), with operand
+// legalization and branch relaxation.
+#include "CodeGen/Emit.h"
+
+#include <llvm/Support/Format.h>
+#include <llvm/Support/raw_ostream.h>
+
+#include <algorithm>
+#include <map>
+
+using namespace mcc51::mir;
+
+namespace mcc51 {
+
+namespace {
+
+// Resolved operand kinds for encoding.
+enum class RK { None, A, B, C, Rn, Dir, Imm, Imm16, IndRi, Dptr, IndDptr, AtADptr, Bit, Label, Code };
+
+struct ROp {
+    RK kind = RK::None;
+    std::string text;      // assembler spelling in this kind
+    std::string direct;    // direct-address spelling when kind == Rn (or B)
+    int reg = -1;          // Rn number
+    int label = -1;
+};
+
+const char *opName(Op op) {
+    switch (op) {
+    case Op::MOV: return "mov"; case Op::MOVX: return "movx"; case Op::MOVC: return "movc";
+    case Op::ADD: return "add"; case Op::ADDC: return "addc"; case Op::SUBB: return "subb";
+    case Op::ANL: return "anl"; case Op::ORL: return "orl"; case Op::XRL: return "xrl";
+    case Op::INC: return "inc"; case Op::DEC: return "dec"; case Op::CLR: return "clr";
+    case Op::CPL: return "cpl"; case Op::SETB: return "setb"; case Op::RL: return "rl";
+    case Op::RLC: return "rlc"; case Op::RR: return "rr"; case Op::RRC: return "rrc";
+    case Op::SWAP: return "swap"; case Op::XCH: return "xch"; case Op::MUL: return "mul";
+    case Op::DIV: return "div"; case Op::DA: return "da"; case Op::PUSH: return "push";
+    case Op::POP: return "pop"; case Op::JZ: return "jz"; case Op::JNZ: return "jnz";
+    case Op::JC: return "jc"; case Op::JNC: return "jnc"; case Op::JB: return "jb";
+    case Op::JNB: return "jnb"; case Op::CJNE: return "cjne"; case Op::DJNZ: return "djnz";
+    case Op::SJMP: return "sjmp"; case Op::LJMP: return "ljmp"; case Op::JMP: return "jmp";
+    case Op::LCALL: return "lcall"; case Op::RET: return "ret"; case Op::RETI: return "reti";
+    case Op::NOP: return "nop";
+    default: return "?";
+    }
+}
+
+std::string hex2(int v) {
+    std::string s;
+    llvm::raw_string_ostream(s) << llvm::format("0x%02x", v & 0xff);
+    return s;
+}
+std::string hex4(int v) {
+    std::string s;
+    llvm::raw_string_ostream(s) << llvm::format("0x%04x", v & 0xffff);
+    return s;
+}
+
+class FunctionEmitter {
+public:
+    FunctionEmitter(Context &C, const mir::Function &MF, std::set<int> &syms) : C(C), MF(MF), syms_(syms) {}
+    std::string run();
+
+private:
+    Context &C;
+    const mir::Function &MF;
+    std::set<int> &syms_;
+
+    struct Line {
+        std::string text;     // without the branch target
+        int size = 0;
+        int target = -1;      // label for relaxable branches
+        Op op = Op::NOP;
+        std::string condText; // for long conditional forms: the instruction up to the target
+        bool isLabel = false;
+        bool verbatim = false; // text printed as is (inline assembly, frame code)
+        int label = -1;
+        bool longForm = false;
+        int shortSize = 0;
+    };
+    std::vector<Line> lines_;
+
+    std::string symExpr(int sym, int offset) {
+        syms_.insert(sym);
+        const std::string &s = C.sym(sym);
+        if (offset == 0) return s;
+        return "(" + s + " + " + hex4(offset) + ")";
+    }
+    std::string direct(int addr) { return hex2(addr); }
+    int rnAddr(int n) const { return MF.bank * 8 + n; }
+
+    ROp resolve(const Operand &o) {
+        ROp r;
+        switch (o.kind) {
+        case Operand::VReg: {
+            const Loc &l = MF.locs.at(o.value);
+            if (l.kind == Loc::Reg) {
+                r.kind = RK::Rn;
+                r.reg = l.index;
+                r.text = std::string("r") + char('0' + l.index);
+                r.direct = direct(rnAddr(l.index));
+            } else {
+                r.kind = RK::Dir;
+                r.text = direct(int(MF.slotBase + l.index));
+            }
+            return r;
+        }
+        case Operand::Reg:
+            switch (Phys(o.value)) {
+            case A: r.kind = RK::A; r.text = "a"; r.direct = "acc"; return r;
+            case B: r.kind = RK::B; r.text = "b"; r.direct = "b"; return r;
+            case DPL: r.kind = RK::Dir; r.text = "dpl"; return r;
+            case DPH: r.kind = RK::Dir; r.text = "dph"; return r;
+            case CY: r.kind = RK::C; r.text = "c"; return r;
+            default:
+                r.kind = RK::Rn;
+                r.reg = o.value;
+                r.text = std::string("r") + char('0' + o.value);
+                r.direct = direct(rnAddr(o.value));
+                return r;
+            }
+        case Operand::Imm:
+            if (o.part == 2) { r.kind = RK::Imm16; r.text = "#" + hex4(o.value); }
+            else { r.kind = RK::Imm; r.text = "#" + hex2(o.value); }
+            return r;
+        case Operand::ImmSym: {
+            std::string e = symExpr(o.sym, o.offset);
+            r.kind = o.part == 2 ? RK::Imm16 : RK::Imm;
+            if (o.part == 1) r.text = "#(" + e + " >> 8)";
+            else r.text = "#" + e;
+            return r;
+        }
+        case Operand::Dir: r.kind = RK::Dir; r.text = direct(o.value); return r;
+        case Operand::Sym: r.kind = RK::Dir; r.text = symExpr(o.sym, o.offset); return r;
+        case Operand::Bit: r.kind = RK::Bit; r.text = hex2(o.value); return r;
+        case Operand::BitSym: r.kind = RK::Bit; r.text = symExpr(o.sym, o.offset); return r;
+        case Operand::Label: r.kind = RK::Label; r.label = o.value; return r;
+        case Operand::Func: r.kind = RK::Code; r.text = C.sym(o.sym); return r;
+        case Operand::IndR0: r.kind = RK::IndRi; r.text = "@r0"; return r;
+        case Operand::IndR1: r.kind = RK::IndRi; r.text = "@r1"; return r;
+        case Operand::IndDptr: r.kind = RK::IndDptr; r.text = "@dptr"; return r;
+        case Operand::AtADptr: r.kind = RK::AtADptr; r.text = "@a+dptr"; return r;
+        case Operand::Dptr: r.kind = RK::Dptr; r.text = "dptr"; return r;
+        case Operand::None: return r;
+        }
+        return r;
+    }
+
+    // Spell an operand in a position that only accepts a direct address.
+    static std::string asDirect(const ROp &r) {
+        if (r.kind == RK::Rn || r.kind == RK::A || r.kind == RK::B) return r.direct;
+        return r.text;
+    }
+
+    void add(const std::string &text, int size) {
+        Line l;
+        l.text = text;
+        l.size = size;
+        lines_.push_back(l);
+    }
+    void addBranch(Op op, const std::string &prefix, int label, int shortSize) {
+        Line l;
+        l.op = op;
+        l.condText = prefix;
+        l.target = label;
+        l.size = l.shortSize = shortSize;
+        lines_.push_back(l);
+    }
+    void emitInst(const Inst &I);
+    void emitMove(const ROp &d, const ROp &s);
+};
+
+void FunctionEmitter::emitMove(const ROp &d, const ROp &s) {
+    std::string op = "mov\t";
+    auto sz = [](const ROp &r) {
+        switch (r.kind) {
+        case RK::Dir: case RK::Imm: case RK::Bit: return 1;
+        case RK::Imm16: return 2;
+        default: return 0;
+        }
+    };
+    if (d.kind == RK::Rn && s.kind == RK::Rn && d.reg == s.reg) return;
+    if (d.kind == RK::Dir && s.kind == RK::Dir && d.text == s.text) return;
+    if (d.kind == RK::A && s.kind == RK::A) return;
+    if (d.kind == RK::Rn && s.kind == RK::Rn) {
+        add(op + d.text + "," + s.direct, 2);
+        return;
+    }
+    if (d.kind == RK::Dptr) {
+        add(op + "dptr," + s.text, 3);
+        return;
+    }
+    if (d.kind == RK::C || s.kind == RK::C) {
+        add(op + d.text + "," + s.text, 2);
+        return;
+    }
+    // B as a plain direct register.
+    ROp dd = d, ss = s;
+    if (dd.kind == RK::B) dd.kind = RK::Dir;
+    if (ss.kind == RK::B) ss.kind = RK::Dir;
+    int size = 1 + sz(dd) + sz(ss);
+    if (dd.kind == RK::Dir && ss.kind == RK::Rn) size = 2;
+    if (dd.kind == RK::Rn && ss.kind == RK::Dir) size = 2;
+    add(op + dd.text + "," + ss.text, size);
+}
+
+void FunctionEmitter::emitInst(const Inst &I) {
+    ROp a = resolve(I.a), b = resolve(I.b), c = resolve(I.c);
+    std::string m = std::string(opName(I.op)) + "\t";
+    switch (I.op) {
+    case Op::LABEL:
+        {
+            Line l;
+            l.isLabel = true;
+            l.label = I.a.value;
+            lines_.push_back(l);
+        }
+        return;
+    case Op::ASM:
+    case Op::TEXT: {
+        // Size for relaxation: unknown assembly counts as large, frame code
+        // as at most three bytes a line.
+        Line l;
+        l.text = I.text;
+        l.verbatim = true;
+        l.size = 3 * int(std::count(I.text.begin(), I.text.end(), '\n') + 1);
+        if (I.op == Op::ASM) l.size = std::max(l.size, 256);
+        lines_.push_back(l);
+        return;
+    }
+    case Op::MOV:
+        return emitMove(a, b);
+    case Op::MOVX:
+        add(m + a.text + "," + b.text, 1);
+        return;
+    case Op::MOVC:
+        add(m + "a,@a+dptr", 1);
+        return;
+    case Op::ADD: case Op::ADDC: case Op::SUBB: case Op::ANL: case Op::ORL: case Op::XRL: {
+        if (a.kind == RK::A) {
+            if (b.kind == RK::Rn || b.kind == RK::IndRi) add(m + "a," + b.text, 1);
+            else if (b.kind == RK::A) add(m + "a,acc", 2);
+            else add(m + "a," + (b.kind == RK::B ? std::string("b") : b.text), 2);
+        } else if (a.kind == RK::C) {
+            add(m + "c," + b.text, 2);
+        } else {
+            // dir op= A or #imm
+            std::string dst = asDirect(a);
+            if (b.kind == RK::A) add(m + dst + ",a", 2);
+            else add(m + dst + "," + b.text, 3);
+        }
+        return;
+    }
+    case Op::INC: case Op::DEC:
+        if (a.kind == RK::A || a.kind == RK::Rn || a.kind == RK::IndRi || a.kind == RK::Dptr) add(m + a.text, 1);
+        else add(m + asDirect(a), 2);
+        return;
+    case Op::CLR: case Op::CPL: case Op::SETB:
+        if (a.kind == RK::A || a.kind == RK::C) add(m + a.text, 1);
+        else add(m + a.text, 2);
+        return;
+    case Op::RL: case Op::RLC: case Op::RR: case Op::RRC: case Op::SWAP: case Op::DA:
+        add(m + "a", 1);
+        return;
+    case Op::MUL: case Op::DIV:
+        add(m + "ab", 1);
+        return;
+    case Op::XCH:
+        if (b.kind == RK::Rn || b.kind == RK::IndRi) add(m + "a," + b.text, 1);
+        else add(m + "a," + asDirect(b), 2);
+        return;
+    case Op::PUSH: case Op::POP:
+        add(m + asDirect(a), 2);
+        return;
+    case Op::JZ: case Op::JNZ: case Op::JC: case Op::JNC:
+        addBranch(I.op, opName(I.op), a.label, 2);
+        return;
+    case Op::JB: case Op::JNB:
+        addBranch(I.op, std::string(opName(I.op)) + "\t" + a.text + ",", b.label, 3);
+        return;
+    case Op::CJNE: {
+        std::string x = a.kind == RK::Rn || a.kind == RK::A || a.kind == RK::IndRi ? a.text : asDirect(a);
+        std::string y = b.kind == RK::Imm ? b.text : asDirect(b);
+        if (a.kind != RK::A && b.kind != RK::Imm) {
+            // cjne needs A or an immediate; selection only produces these.
+            x = "a";
+        }
+        addBranch(I.op, "cjne\t" + x + "," + y + ",", c.label, 3);
+        return;
+    }
+    case Op::DJNZ:
+        if (a.kind == RK::Rn) addBranch(I.op, "djnz\t" + a.text + ",", b.label, 2);
+        else addBranch(I.op, "djnz\t" + asDirect(a) + ",", b.label, 3);
+        return;
+    case Op::SJMP: case Op::LJMP:
+        if (a.kind == RK::Label) addBranch(Op::SJMP, "sjmp", a.label, 2);
+        else add("ljmp\t" + a.text, 3);
+        return;
+    case Op::JMP:
+        add("jmp\t@a+dptr", 1);
+        return;
+    case Op::LCALL:
+        add("lcall\t" + a.text, 3);
+        return;
+    case Op::RET: add("ret", 1); return;
+    case Op::RETI: add("reti", 1); return;
+    case Op::NOP: add("nop", 1); return;
+    case Op::PCOPY:
+        add("; unlowered parallel copy", 0);
+        return;
+    }
+}
+
+std::string FunctionEmitter::run() {
+    for (const Block &B : MF.blocks)
+        for (const Inst &I : B.insts) emitInst(I);
+
+    // Drop jumps to the immediately following label.
+    for (size_t i = 0; i < lines_.size(); ++i) {
+        Line &l = lines_[i];
+        if (l.op != Op::SJMP || l.target < 0) continue;
+        for (size_t j = i + 1; j < lines_.size(); ++j) {
+            if (lines_[j].isLabel) {
+                if (lines_[j].label == l.target) {
+                    l.size = 0;
+                    l.target = -2; // deleted
+                    break;
+                }
+                continue;
+            }
+            if (lines_[j].target == -2) continue; // an already deleted jump
+            break;
+        }
+    }
+
+    // Relaxation: grow branches until every displacement fits.
+    for (bool changed = true; changed;) {
+        changed = false;
+        std::map<int, long> at;
+        long pc = 0;
+        std::vector<long> end(lines_.size());
+        for (size_t i = 0; i < lines_.size(); ++i) {
+            if (lines_[i].isLabel) at[lines_[i].label] = pc;
+            pc += lines_[i].size;
+            end[i] = pc;
+        }
+        for (size_t i = 0; i < lines_.size(); ++i) {
+            Line &l = lines_[i];
+            if (l.target < 0 || l.longForm) continue;
+            long disp = at.at(l.target) - end[i];
+            if (disp < -128 || disp > 127) {
+                l.longForm = true;
+                if (l.op == Op::SJMP) l.size = 3;
+                else if (l.op == Op::JZ || l.op == Op::JNZ || l.op == Op::JC || l.op == Op::JNC) l.size = 5;
+                else l.size = l.shortSize + 5; // cjne/djnz/jb/jnb + sjmp + ljmp
+                changed = true;
+            }
+        }
+    }
+
+    std::string out;
+    llvm::raw_string_ostream os(out);
+    // Ordinary symbols, so labels in inline assembly cannot end their scope.
+    auto lab = [&](int l) { return MF.name + "$" + std::to_string(l); };
+    for (const Line &l : lines_) {
+        if (l.isLabel) {
+            os << lab(l.label) << ":\n";
+            continue;
+        }
+        if (l.target == -2) continue;
+        if (l.target >= 0) {
+            if (!l.longForm) {
+                if (l.op == Op::SJMP) os << "\tsjmp\t" << lab(l.target) << "\n";
+                else if (l.op == Op::JZ || l.op == Op::JNZ || l.op == Op::JC || l.op == Op::JNC)
+                    os << "\t" << l.condText << "\t" << lab(l.target) << "\n";
+                else
+                    os << "\t" << l.condText << lab(l.target) << "\n";
+                continue;
+            }
+            if (l.op == Op::SJMP) {
+                os << "\tljmp\t" << lab(l.target) << "\n";
+            } else if (l.op == Op::JZ || l.op == Op::JNZ || l.op == Op::JC || l.op == Op::JNC) {
+                const char *inv = l.op == Op::JZ ? "jnz" : l.op == Op::JNZ ? "jz" : l.op == Op::JC ? "jnc" : "jc";
+                os << "\t" << inv << "\t.+5\n\tljmp\t" << lab(l.target) << "\n";
+            } else {
+                // branch to the ljmp when taken, otherwise skip it.
+                os << "\t" << l.condText << ".+" << l.shortSize + 2 << "\n\tsjmp\t.+5\n\tljmp\t" << lab(l.target)
+                   << "\n";
+            }
+            continue;
+        }
+        if (l.verbatim) {
+            os << l.text;
+            if (!l.text.empty() && l.text.back() != '\n') os << "\n";
+            continue;
+        }
+        os << "\t" << l.text << "\n";
+    }
+    return out;
+}
+
+} // namespace
+
+std::string emitFunctionBody(Context &C, const mir::Function &MF, std::set<int> &symsUsed) {
+    FunctionEmitter E(C, MF, symsUsed);
+    return E.run();
+}
+
+} // namespace mcc51

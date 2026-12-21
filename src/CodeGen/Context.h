@@ -1,0 +1,62 @@
+// State shared by the MCS-51 code generator phases.
+#pragma once
+
+#include "CodeGen/MIR.h"
+#include "Target.h"
+
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/StringMap.h>
+#include <llvm/IR/Module.h>
+
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace mcc51 {
+
+// Where a global variable lives.
+struct GlobalPlace {
+    enum Kind : uint8_t { Code, Xram, Data, Idata, Sfr, Bit } kind = Xram;
+    bool absolute = false;
+    bool generic = false;     // addressed through generic (AS0) pointers
+    bool initialized = false; // has a nonzero initializer
+    uint32_t addr = 0;        // absolute address, or IRAM address once allocated
+    unsigned size = 0;
+    int sym = -1;
+    std::string unit;
+};
+
+class Context {
+public:
+    explicit Context(llvm::Module &M);
+
+    llvm::Module &M;
+    const llvm::DataLayout &DL;
+
+    int intern(llvm::StringRef s);
+    const std::string &sym(int i) const { return syms_[i]; }
+    // Assembler spelling of a global value: _name, with invalid characters replaced.
+    std::string asmName(const llvm::GlobalValue &GV) const;
+
+    std::map<const llvm::GlobalVariable *, GlobalPlace> globals;
+    int funcSym(const llvm::Function *F) { return intern(asmName(*F)); }
+
+    // Runtime helpers used by generated code (emitted into the program module).
+    std::set<std::string> helpers;
+    int helper(const std::string &name) {
+        helpers.insert(name);
+        return intern(name);
+    }
+
+    unsigned byteSize(llvm::Type *T) const;
+
+    unsigned errors = 0;
+    void error(const std::string &loc, const std::string &msg);
+
+private:
+    std::vector<std::string> syms_;
+    llvm::StringMap<int> index_;
+};
+
+} // namespace mcc51
