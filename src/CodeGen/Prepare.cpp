@@ -145,6 +145,125 @@ SetVector<Function *> reachable(Module &M, Function *root) {
     return seen;
 }
 
+// Bits and SFRs only have direct addresses. The optimizer can still merge
+// accesses to several of them into one through a phi or select of their
+// addresses. Number the candidates, mirror the phis and selects on those
+// numbers and switch to one direct access per candidate.
+class DirectAccesses {
+public:
+    bool run(Function &F) {
+        std::vector<Instruction *> work;
+        for (Instruction &I : instructions(F)) {
+            Value *P = getLoadStorePointerOperand(&I);
+            if (!P || isa<Constant>(P)) continue;
+            unsigned as = P->getType()->getPointerAddressSpace();
+            if ((as == AS_BIT || as == AS_SFR) && collect(P)) work.push_back(&I);
+        }
+        for (Instruction *I : work) split(I);
+        // The old addresses, unless something else still uses them. Phis
+        // can use each other in a cycle.
+        SmallPtrSet<Instruction *, 16> dead(dead_.begin(), dead_.end());
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (Instruction *I : make_early_inc_range(dead))
+                if (any_of(I->users(), [&](User *U) { return !dead.contains(dyn_cast<Instruction>(U)); })) {
+                    dead.erase(I);
+                    changed = true;
+                }
+        }
+        for (Instruction *I : dead) I->replaceAllUsesWith(PoisonValue::get(I->getType()));
+        for (Instruction *I : dead) I->eraseFromParent();
+        return !work.empty();
+    }
+
+private:
+    std::map<Constant *, unsigned> number_;
+    std::vector<Constant *> leaves_;
+    DenseMap<Value *, Value *> index_;
+    std::vector<Instruction *> dead_;
+
+    // Whether every address V can take is a constant. Numbers them.
+    bool collect(Value *V) {
+        SmallPtrSet<Value *, 16> seen;
+        std::vector<Value *> stack{V};
+        while (!stack.empty()) {
+            Value *X = stack.back();
+            stack.pop_back();
+            if (!seen.insert(X).second) continue;
+            if (auto *K = dyn_cast<Constant>(X)) {
+                if (number_.emplace(K, leaves_.size()).second) leaves_.push_back(K);
+            } else if (auto *S = dyn_cast<SelectInst>(X)) {
+                stack.push_back(S->getTrueValue());
+                stack.push_back(S->getFalseValue());
+            } else if (auto *P = dyn_cast<PHINode>(X)) {
+                for (Value *In : P->incoming_values()) stack.push_back(In);
+            } else {
+                return false;
+            }
+        }
+        return leaves_.size() <= 256;
+    }
+
+    // The number of the address V holds, as an i16.
+    Value *index(Value *V) {
+        Type *T = Type::getInt16Ty(V->getContext());
+        if (auto *K = dyn_cast<Constant>(V)) return ConstantInt::get(T, number_.at(K));
+        if (Value *N = index_.lookup(V)) return N;
+        if (auto *S = dyn_cast<SelectInst>(V)) {
+            Value *t = index(S->getTrueValue()), *f = index(S->getFalseValue());
+            auto *N = SelectInst::Create(S->getCondition(), t, f, "", S->getIterator());
+            dead_.push_back(S);
+            return index_[V] = N;
+        }
+        auto *P = cast<PHINode>(V);
+        PHINode *N = PHINode::Create(T, P->getNumIncomingValues(), "", P->getIterator());
+        index_[V] = N;
+        for (unsigned k = 0; k < P->getNumIncomingValues(); ++k)
+            N->addIncoming(index(P->getIncomingValue(k)), P->getIncomingBlock(k));
+        dead_.push_back(P);
+        return N;
+    }
+
+    void split(Instruction *I) {
+        Value *P = getLoadStorePointerOperand(I);
+        Value *idx = index(P);
+        if (auto *PI = dyn_cast<Instruction>(P)) dead_.push_back(PI);
+        // Candidates in a fixed order, each once.
+        std::vector<Constant *> cands;
+        SmallPtrSet<Value *, 16> seen;
+        std::vector<Value *> stack{P};
+        while (!stack.empty()) {
+            Value *X = stack.back();
+            stack.pop_back();
+            if (!seen.insert(X).second) continue;
+            if (auto *K = dyn_cast<Constant>(X)) cands.push_back(K);
+            else if (auto *S = dyn_cast<SelectInst>(X)) stack.insert(stack.end(), {S->getFalseValue(), S->getTrueValue()});
+            else for (Value *In : cast<PHINode>(X)->incoming_values()) stack.push_back(In);
+        }
+        std::sort(cands.begin(), cands.end(), [&](Constant *a, Constant *b) { return number_[a] < number_[b]; });
+        BasicBlock *head = I->getParent();
+        BasicBlock *tail = head->splitBasicBlock(I->getIterator());
+        head->getTerminator()->eraseFromParent();
+        LLVMContext &Ctx = I->getContext();
+        PHINode *result = nullptr;
+        if (isa<LoadInst>(I)) result = PHINode::Create(I->getType(), cands.size(), "", tail->begin());
+        SwitchInst *S = nullptr;
+        for (Constant *K : cands) {
+            BasicBlock *BB = BasicBlock::Create(Ctx, "", head->getParent(), tail);
+            Instruction *A = I->clone();
+            A->setOperand(isa<LoadInst>(I) ? 0 : 1, K);
+            A->insertInto(BB, BB->end());
+            UncondBrInst::Create(tail, BB);
+            if (result) result->addIncoming(A, BB);
+            // Any other number cannot occur: the first candidate is the default.
+            if (!S) S = SwitchInst::Create(idx, BB, cands.size(), head);
+            else S->addCase(cast<ConstantInt>(ConstantInt::get(idx->getType(), number_[K])), BB);
+        }
+        if (result) I->replaceAllUsesWith(result);
+        I->eraseFromParent();
+    }
+};
+
 } // namespace
 
 bool prepareForCodeGen(Module &M) {
@@ -152,6 +271,7 @@ bool prepareForCodeGen(Module &M) {
     for (Function &F : M)
         if (!F.isDeclaration()) {
             expandIntrinsics(F);
+            DirectAccesses().run(F);
             expandConstantExprs(F);
             ok &= widenIntegers(F);
         }
