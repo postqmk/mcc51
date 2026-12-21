@@ -79,6 +79,7 @@ private:
         int shortSize = 0;
     };
     std::vector<Line> lines_;
+    int jumpTables_ = 0;
 
     std::string symExpr(int sym, int offset) {
         syms_.insert(sym);
@@ -216,6 +217,28 @@ void FunctionEmitter::emitInst(const Inst &I) {
             lines_.push_back(l);
         }
         return;
+    case Op::JTAB: {
+        // Index in A, below 86 for ljmp entries and below 128 for addresses.
+        auto lab = [&](int l) { return MF.name + "$" + std::to_string(l); };
+        std::string t = MF.name + "$jt" + std::to_string(jumpTables_++);
+        Line l;
+        l.verbatim = true;
+        size_t n = I.srcs.size();
+        if (I.a.value == 3) {
+            l.text = "\tmov\tb,#0x03\n\tmul\tab\n\tmov\tdptr,#" + t + "\n\tjmp\t@a+dptr\n" + t + ":\n";
+            for (const Operand &o : I.srcs) l.text += "\tljmp\t" + lab(o.value) + "\n";
+            l.size = int(8 + 3 * n);
+        } else {
+            // Entries hold the low byte, then the high byte.
+            l.text = "\tmov\tdptr,#" + t + "\n\trl\ta\n\tmov\tb,a\n\tinc\ta\n\tmovc\ta,@a+dptr\n"
+                     "\txch\ta,b\n\tmovc\ta,@a+dptr\n\tmov\tdpl,a\n\tmov\tdph,b\n\tclr\ta\n\tjmp\t@a+dptr\n" +
+                     t + ":\n";
+            for (const Operand &o : I.srcs) l.text += "\t.byte\t" + lab(o.value) + ", (" + lab(o.value) + " >> 8)\n";
+            l.size = int(18 + 2 * n);
+        }
+        lines_.push_back(l);
+        return;
+    }
     case Op::ASM:
     case Op::TEXT: {
         // Size for relaxation: unknown assembly counts as large, frame code

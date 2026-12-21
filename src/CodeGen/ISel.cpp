@@ -12,6 +12,7 @@
 #include <llvm/IR/Operator.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include <climits>
 #include <cstdlib>
 
 using namespace llvm;
@@ -1659,13 +1660,23 @@ void Selector::selectTerminator(Instruction &I) {
             edges.push_back({l, succ});
             return l;
         };
+        // One label per successor, so that phi copies are made once per edge.
+        DenseMap<BasicBlock *, int> succLabel;
+        auto labelOnce = [&](BasicBlock *succ) {
+            auto [it, fresh] = succLabel.try_emplace(succ, 0);
+            if (fresh) it->second = labelFor(succ);
+            return it->second;
+        };
+        BasicBlock *defBB = Sw->getDefaultDest();
+        bool defUnreachable = isa<UnreachableInst>(defBB->getFirstNonPHIOrDbg());
         // Cases grouped by their upper bytes, in order of first appearance.
-        // Each group compares the upper bytes once, then walks the low byte
-        // with a running difference: add a,#(previous - value); jz case.
+        // Each group compares the upper bytes once, then either walks the
+        // low byte with a running difference (add a,#(previous - value);
+        // jz case) or, when that is larger, jumps through a table.
         std::vector<std::pair<uint64_t, std::vector<std::pair<int, int>>>> groups;
         for (auto &cs : Sw->cases()) {
             uint64_t v = cs.getCaseValue()->getZExtValue();
-            int L = labelFor(cs.getCaseSuccessor());
+            int L = labelOnce(cs.getCaseSuccessor());
             auto it = std::find_if(groups.begin(), groups.end(), [&](const auto &g) { return g.first == v >> 8; });
             if (it == groups.end()) it = groups.insert(groups.end(), {v >> 8, {}});
             it->second.push_back({int(v & 0xff), L});
@@ -1677,15 +1688,41 @@ void Selector::selectTerminator(Instruction &I) {
                 branch(Op::CJNE, Operand::reg(A), Operand::imm(int((upper >> (8 * (i - 1))) & 0xff)), next);
             }
             toA(cond, 0);
-            int prev = 0;
-            for (auto [lo, L] : cases) {
-                if (lo != prev) emit(Op::ADD, Operand::reg(A), Operand::imm((prev - lo) & 0xff));
-                prev = lo;
-                branch(Op::JZ, {}, {}, L);
+            int lo = 255, hi = 0;
+            for (auto [v, L] : cases) lo = std::min(lo, v), hi = std::max(hi, v);
+            int range = hi - lo + 1, count = int(cases.size());
+            // Estimated bytes: a chain case is an add and a jz, often relaxed
+            // to jnz .+5; ljmp. A table needs a range check unless the
+            // default is unreachable.
+            int check = defUnreachable ? 0 : 7;
+            int chain = 6 * count;
+            int tab3 = range <= 85 ? 8 + 3 * range + check : INT_MAX;
+            int tab2 = range <= 128 ? 18 + 2 * range + check : INT_MAX;
+            if (std::min(tab3, tab2) < chain && count >= 4) {
+                int def = labelOnce(defBB);
+                if (lo) emit(Op::ADD, Operand::reg(A), Operand::imm(-lo & 0xff));
+                if (!defUnreachable) {
+                    int in = newLabel();
+                    branch(Op::CJNE, Operand::reg(A), Operand::imm(range), in);
+                    startBlock(in);
+                    branch(Op::JNC, {}, {}, def);
+                }
+                Inst &J = emit(Op::JTAB, Operand::imm(tab3 <= tab2 ? 3 : 2));
+                J.srcs.assign(size_t(range), Operand::label(def));
+                for (auto [v, L] : cases) J.srcs[size_t(v - lo)] = Operand::label(L);
+                J.uses = bit(A);
+                J.defs = bit(A) | bit(B) | bit(DPL) | bit(DPH) | bit(CY);
+            } else {
+                int prev = 0;
+                for (auto [v, L] : cases) {
+                    if (v != prev) emit(Op::ADD, Operand::reg(A), Operand::imm((prev - v) & 0xff));
+                    prev = v;
+                    branch(Op::JZ, {}, {}, L);
+                }
             }
             startBlock(next);
         }
-        jump(labelFor(Sw->getDefaultDest()));
+        jump(labelOnce(defBB));
         for (auto &[l, succ] : edges) {
             startBlock(l);
             phiCopies(BB, succ);

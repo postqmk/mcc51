@@ -32,7 +32,8 @@ bool isBranch(Op op) {
 }
 
 bool endsBlock(const Inst &I) {
-    return I.op == Op::SJMP || I.op == Op::LJMP || I.op == Op::RET || I.op == Op::RETI || I.op == Op::JMP;
+    return I.op == Op::SJMP || I.op == Op::LJMP || I.op == Op::RET || I.op == Op::RETI || I.op == Op::JMP ||
+           I.op == Op::JTAB;
 }
 
 const Operand *branchTarget(const Inst &I) {
@@ -107,6 +108,8 @@ void computeCFG(mir::Function &MF) {
         bool falls = true;
         for (const Inst &I : B.insts) {
             if (const Operand *t = branchTarget(I)) B.succs.push_back(index.at(t->value));
+            if (I.op == Op::JTAB)
+                for (const Operand &t : I.srcs) B.succs.push_back(index.at(t.value));
             if (endsBlock(I)) falls = false;
         }
         if (falls && i + 1 < MF.blocks.size()) B.succs.push_back(int(i + 1));

@@ -90,6 +90,7 @@ enum class Op : uint8_t {
     LABEL, // block label
     ASM,   // inline assembly text, opaque
     TEXT,  // literal assembly emitted verbatim (prologue/epilogue glue)
+    JTAB,  // jump through a table on the index in A: a = entry size (2 or 3), srcs = target labels
 };
 
 struct Inst {
