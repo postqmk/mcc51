@@ -82,6 +82,12 @@ object the pointer refers to.
 - A call whose callee's return is also the caller's return becomes a
   jump (`tests/exec/tailcall.c`). A return address on the stack therefore
   does not always name the function that made the call.
+- Calls and jumps use `acall` and `ajmp` where the linked layout keeps the
+  target in the 2 KiB page of the next instruction, so a return address is
+  2 or 3 bytes past its call (`tests/exec/paged.c`). Tools that find a
+  call in a listing must read its size.
+- Dense switches jump through a table in CODE that follows the dispatch
+  code (`tests/exec/jumptable.c`).
 - Static functions may take narrowed pointers: a generic pointer
   parameter or result whose every value comes from one space is passed in
   that space's representation (`tests/exec/narrow.c`).
@@ -92,6 +98,15 @@ object the pointer refers to.
 - A function reachable from main and from a handler is cloned per context
   (`name.isrN`). A clone without frame storage, in a bank-0 handler, is
   replaced by the original (`tests/link/isr-share.c`).
+
+## Compiler-owned SFRs
+
+Generated code keeps values in ACC, B and DPTR across instructions,
+selects register banks through PSW and owns the stack. C code may not
+access SP (reading is allowed), DPL, DPH, PSW, ACC or B through `__sfr`,
+nor the bits of PSW, ACC or B through `__sbit`. The verifier reports each
+such access (`tests/link/compiler-sfr.c`). Inline assembly may use them
+under its own contract.
 
 ## Interrupts and critical sections
 
