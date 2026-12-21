@@ -44,6 +44,7 @@ struct Addr {
     enum Mode { Direct, Bit, XramConst, CodeConst, IdataConst, XramPtr, CodePtr, IdataPtr, GenericPtr } mode;
     Operand base; // Direct/Bit: symbol or number; *Const: ImmSym or Imm (16-bit)
     Operand lo, hi; // *Ptr: pointer bytes (physical for Xram/Code/Idata, generic otherwise)
+    bool symIndex = false; // Xram/CodePtr: address is base (symbol) + lo:hi, formed in DPTR
     bool genericXram = false; // XramPtr from a generic pointer: high byte needs +0x40
 };
 
@@ -161,6 +162,15 @@ private:
     // Carry := x <u y (borrow of x - y), comparing n bytes, optionally signed.
     void subtractCompare(Value *x, Value *y, bool isSigned);
     bool foldableCompare(const Value *cond) const;
+    // A GEP of a placed object plus one byte-scaled 16-bit index, used only
+    // as the address of loads and stores: they form the address in DPTR.
+    struct FoldedGEP {
+        PtrConst base;
+        const Value *index = nullptr; // i16, or the i8 source of a zext
+        bool zext = false;
+    };
+    bool foldedGEP(const Value *V, FoldedGEP *out = nullptr);
+    bool zextOnlyForFoldedGEPs(const Instruction &I);
 
     Addr address(Value *ptr, unsigned as);
     void loadBytes(Addr &a, const std::vector<Operand> &out, bool isVolatile);
@@ -382,6 +392,8 @@ void Selector::select(Instruction &I) {
     }
     // Values only used by a fused compare-branch need no register.
     if (auto *Cmp = dyn_cast<ICmpInst>(&I); Cmp && foldableCompare(Cmp)) return;
+    // Address arithmetic folded into its loads and stores.
+    if (foldedGEP(&I) || zextOnlyForFoldedGEPs(I)) return;
     if (I.use_empty() && !I.mayHaveSideEffects()) return;
     switch (I.getOpcode()) {
     case Instruction::Add:
@@ -803,6 +815,67 @@ void Selector::selectCast(CastInst &I) {
     }
 }
 
+bool Selector::foldedGEP(const Value *V, FoldedGEP *out) {
+    auto *G = dyn_cast<GetElementPtrInst>(V);
+    if (!G) return false;
+    auto *K = dyn_cast<Constant>(G->getPointerOperand());
+    PtrConst pc;
+    if (!K || !ptrConst(K, pc) || pc.sym < 0 || !pc.gv) return false;
+    const GlobalPlace &place = C.globals.at(pc.gv);
+    if (place.kind != GlobalPlace::Xram && place.kind != GlobalPlace::Code) return false;
+    // base + constant + index, with exactly one variable index of scale 1
+    APInt off(16, 0);
+    const Value *index = nullptr;
+    Type *ty = G->getSourceElementType();
+    unsigned k = 0;
+    for (auto it = G->idx_begin(); it != G->idx_end(); ++it, ++k) {
+        uint64_t scale;
+        if (k == 0) {
+            scale = DL.getTypeAllocSize(ty).getFixedValue();
+        } else if (auto *ST = dyn_cast<StructType>(ty)) {
+            unsigned field = unsigned(cast<ConstantInt>(*it)->getZExtValue());
+            off += APInt(16, DL.getStructLayout(ST)->getElementOffset(field).getFixedValue());
+            ty = ST->getElementType(field);
+            continue;
+        } else {
+            ty = ty->isArrayTy() ? ty->getArrayElementType() : ty;
+            scale = DL.getTypeAllocSize(ty).getFixedValue();
+        }
+        if (auto *CI = dyn_cast<ConstantInt>(*it)) {
+            off += APInt(16, uint64_t(CI->getSExtValue() * int64_t(scale)));
+            continue;
+        }
+        if (index || scale != 1 || !(*it)->getType()->isIntegerTy(16)) return false;
+        index = *it;
+    }
+    if (!index) return false;
+    for (const User *U : G->users()) {
+        if (auto *L = dyn_cast<LoadInst>(U); L && L->getPointerOperand() == G) continue;
+        if (auto *S = dyn_cast<StoreInst>(U); S && S->getPointerOperand() == G && S->getValueOperand() != G) continue;
+        return false;
+    }
+    if (out) {
+        out->base = pc;
+        out->base.offset += off.getSExtValue();
+        out->zext = false;
+        out->index = index;
+        if (auto *Z = dyn_cast<ZExtInst>(index); Z && Z->getSrcTy()->isIntegerTy(8)) {
+            out->index = Z->getOperand(0);
+            out->zext = true;
+        }
+    }
+    return true;
+}
+
+// A zero extension that only feeds folded GEPs, which read its source.
+bool Selector::zextOnlyForFoldedGEPs(const Instruction &I) {
+    auto *Z = dyn_cast<ZExtInst>(&I);
+    if (!Z || !Z->getSrcTy()->isIntegerTy(8) || !Z->getDestTy()->isIntegerTy(16) || Z->use_empty()) return false;
+    for (const User *U : Z->users())
+        if (!foldedGEP(U)) return false;
+    return true;
+}
+
 bool Selector::foldableCompare(const Value *cond) const {
     auto *Cmp = dyn_cast<ICmpInst>(cond);
     if (!Cmp || !Cmp->hasOneUse()) return false;
@@ -994,6 +1067,15 @@ Addr Selector::address(Value *ptr, unsigned as) {
         default: break;
         }
     }
+    if (FoldedGEP fg; foldedGEP(ptr, &fg)) {
+        const GlobalPlace &place = C.globals.at(fg.base.gv);
+        a.mode = place.kind == GlobalPlace::Code ? Addr::CodePtr : Addr::XramPtr;
+        a.symIndex = true;
+        a.base = Operand::immSym(fg.base.sym, int(fg.base.offset), 0);
+        a.lo = byteOf(fg.index, 0);
+        a.hi = fg.zext ? Operand::imm(0) : byteOf(fg.index, 1);
+        return a;
+    }
     if (auto *AI = dyn_cast<AllocaInst>(ptr)) {
         a.mode = Addr::XramConst;
         a.base = Operand::immSym(xframeSym_, int(allocaOffset_.at(AI)), 2);
@@ -1035,6 +1117,18 @@ Addr Selector::address(Value *ptr, unsigned as) {
 void Selector::setDptr(Addr &a) {
     if (a.mode == Addr::XramConst || a.mode == Addr::CodeConst) {
         emit(Op::MOV, Operand::of(Operand::Dptr), a.base);
+        return;
+    }
+    if (a.symIndex) {
+        Operand lo = a.base, hi = a.base;
+        hi.part = 1; // high byte of the symbol
+        movA(a.lo);
+        emit(Op::ADD, Operand::reg(A), lo);
+        emit(Op::MOV, Operand::reg(DPL), Operand::reg(A));
+        if (a.hi.kind == Operand::Imm && a.hi.value == 0) emit(Op::CLR, Operand::reg(A));
+        else movA(a.hi);
+        emit(Op::ADDC, Operand::reg(A), hi);
+        emit(Op::MOV, Operand::reg(DPH), Operand::reg(A));
         return;
     }
     emit(Op::MOV, Operand::reg(DPL), a.lo);
