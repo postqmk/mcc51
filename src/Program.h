@@ -25,8 +25,11 @@ struct ProgramOptions {
 
 extern const char *const kDefaultPipeline;
 // Inliner threshold (LLVM's -inline-threshold). Code size dominates on
-// this target; see docs/LOG.md for the measurements behind the default.
-constexpr int kDefaultInlineThreshold = 0;
+// this target, where a call costs little next to a duplicated body. A
+// negative threshold inlines only what the last-call-to-static bonus
+// covers, so a function is inlined only when that removes it. Sizes are
+// flat from -50 to -1000; see docs/LOG.md.
+constexpr int kDefaultInlineThreshold = -100;
 
 // Source position of an instruction or global, "file:line" or "<unknown>".
 std::string where(const llvm::Instruction &I);
