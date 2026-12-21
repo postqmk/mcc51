@@ -371,6 +371,7 @@ bool Selector::run() {
         if (&BB == &F.getEntryBlock() && !MF.naked) {
             // Incoming arguments: parallel copy from the argument registers.
             Inst I(Op::PCOPY);
+            std::vector<std::pair<Operand, Operand>> overflow;
             unsigned k = 0;
             for (Argument &Arg : F.args()) {
                 unsigned n = sizeOf(&Arg);
@@ -379,7 +380,7 @@ bool Selector::run() {
                         // Overflow bytes arrive in a block after this frame.
                         MF.overflowArgs = std::max(MF.overflowArgs, k - 7);
                         if (!Arg.use_empty())
-                            emit(Op::MOV, dst(&Arg, b), Operand::symDir(C.intern("__oa" + MF.name), int(k - 8)));
+                            overflow.push_back({dst(&Arg, b), Operand::symDir(C.intern("__oa" + MF.name), int(k - 8))});
                         continue;
                     }
                     if (Arg.use_empty()) continue;
@@ -388,6 +389,8 @@ bool Selector::run() {
                 }
             }
             if (!I.dsts.empty()) MF.blocks[cur_].insts.push_back(std::move(I));
+            // Only now are the argument registers free to receive these.
+            for (auto &[d, s] : overflow) emit(Op::MOV, d, s);
         }
         for (Instruction &I : BB) {
             srcInst_ = &I;
