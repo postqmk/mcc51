@@ -1,7 +1,7 @@
 """Random C programs with a reference interpreter.
 
 A program is a small syntax tree. render() writes it as C and run()
-interprets it with the target's rules: 8, 16 and 32-bit integers, 16-bit
+interprets it with the target's rules: 8, 16, 32 and 64-bit integers, 16-bit
 int, two's complement conversions. The interpreter shares nothing with the
 compilers under test. Generated programs have no undefined or unspecified
 behaviour:
@@ -16,8 +16,10 @@ interpreter for the new expected output.
 """
 import random
 
-U8, S8, U16, S16, U32, S32 = (8, 0), (8, 1), (16, 0), (16, 1), (32, 0), (32, 1)
-TYPES, WEIGHTS = [U8, S8, U16, S16, U32, S32], [8, 2, 5, 2, 3, 1]
+U8, S8, U16, S16, U32, S32, U64, S64 = (8, 0), (8, 1), (16, 0), (16, 1), (32, 0), (32, 1), (64, 0), (64, 1)
+TYPES, WEIGHTS = [U8, S8, U16, S16, U32, S32, U64, S64], [8, 2, 5, 2, 3, 1, 1, 1]
+# Overflow checks on 64 bits would need wider multiplications than mcc51 has.
+CHECKED = [U8, S8, U16, S16, U32, S32]
 
 
 def cname(t):
@@ -96,8 +98,10 @@ COMPARE = {"<": lambda a, b: a < b, "<=": lambda a, b: a <= b, ">": lambda a, b:
 
 # ---- Rendering
 
+SUFFIX = {8: "", 16: "", 32: "L", 64: "LL"}
+
 def literal(t, v):
-    return f"({cname(t)})0x{v & ((1 << t[0]) - 1):x}{'UL' if t[0] == 32 else 'U'}"
+    return f"({cname(t)})0x{v & ((1 << t[0]) - 1):x}{SUFFIX[t[0]]}U"
 
 
 def expr(e):
@@ -120,7 +124,7 @@ def expr(e):
             return f"(({c})(({u}){k[0]} << ({k[1]} & {e.t[0] - 1})))"
         return f"(({c}){k[0]} >> ({k[1]} & {e.t[0] - 1}))"
     if e.kind == "divide":
-        mask = f" & 0x{(1 << (e.t[0] - 1)) - 1:x}{'L' if e.t[0] == 32 else ''}" if e.t[1] else ""
+        mask = f" & 0x{(1 << (e.t[0] - 1)) - 1:x}{SUFFIX[e.t[0]]}" if e.t[1] else ""
         return f"(({c}){k[0]} {e.op} ((({c}){k[1]}{mask}) | 1))"
     if e.kind == "compare":
         ct = cname(e.ct)
@@ -183,6 +187,8 @@ def stmts(body, pad):
             line = f"return {k[0]};"
         elif s.kind == "report":
             line = f"report((uint32_t){k[0]});"
+            if s.kids[0].t[0] == 64:
+                line = f"report((uint32_t)({k[0]} >> 32));\n{pad}" + line
         else:
             raise ValueError(s.kind)
         out.append(f"{pad}{line}\n")
@@ -422,7 +428,10 @@ class Machine:
             elif s.kind == "return":
                 raise Leave("return", self.ev(k[0], env))
             elif s.kind == "report":
-                self.out.append(f"{self.ev(k[0], env) & 0xffffffff:08x}")
+                v = self.ev(k[0], env)
+                if s.kids[0].t[0] == 64:
+                    self.out.append(f"{v >> 32 & 0xffffffff:08x}")
+                self.out.append(f"{v & 0xffffffff:08x}")
 
 
 def run(p):
@@ -451,7 +460,8 @@ class Generator:
     def value(self, t):
         r = self.r
         return wrap(t, r.choice([0, 1, 2, 5, 0x7f, 0x80, 0xff, 0x100, 0x7fff, 0x8000, 0xffff, 0x10000, 0x7fffffff,
-                                 0x80000000, 0xffffffff, r.getrandbits(8), r.getrandbits(16), r.getrandbits(32)]))
+                                 0x80000000, 0xffffffff, 1 << 32, 1 << 63, (1 << 64) - 1, r.getrandbits(8),
+                                 r.getrandbits(16), r.getrandbits(32), r.getrandbits(64)]))
 
     def const(self, t):
         return Node("const", t, value=self.value(t))
@@ -587,8 +597,8 @@ class Generator:
         if kind == "overflow":
             flag, to = self.place(scope, write=True), self.place(scope, write=True)
             # Half of them mix types: Clang then computes in 9, 17 or 33 bits.
-            t = r.choice(TYPES)
-            a, b = (r.choice(TYPES), r.choice(TYPES)) if r.random() < 0.5 else (t, t)
+            t = r.choice(CHECKED)
+            a, b = (r.choice(CHECKED), r.choice(CHECKED)) if r.random() < 0.5 else (t, t)
             return flag and to and Node(kind, t, [flag, to, self.expr(scope, 2), self.expr(scope, 2)],
                                         op=r.choice(["add", "sub", "mul"]), a=a, b=b)
         if kind == "copy":
