@@ -1191,6 +1191,10 @@ bool Backend::layout() {
     if (!selectAll()) return false;
     for (FuncInfo &fi : funcs) {
         allocateRegisters(fi.MF);
+        if (std::string bad = verifyAllocation(fi.MF); !bad.empty()) {
+            C.error("mcc51", "internal error: register allocation of '" + fi.F->getName().str() + "' " + bad);
+            return false;
+        }
         lowerParallelCopies(fi.MF);
         if (opts.peephole) {
             removeRedundantAccMoves(fi.MF);

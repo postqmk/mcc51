@@ -4,7 +4,9 @@
 // are legal in the positions selection uses, so allocation is coloring with
 // an unbounded supply of slot colors and no spill code. A vreg live across
 // an instruction that writes a physical register cannot take that register;
-// calls write all of R0-R7, so values live across calls land in slots.
+// calls write all of R0-R7, so values live across calls land in slots. A
+// physical register is itself live from its write to its last read, and
+// nothing defined in between can take it, not even a value never read.
 #include "CodeGen/RegAlloc.h"
 
 #include <llvm/ADT/DenseMap.h>
@@ -12,6 +14,7 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <map>
 
@@ -61,6 +64,24 @@ void forEachVReg(const Inst &I, bool wantDefs, const std::function<void(int)> &f
     }
 }
 
+// Physical registers R0-R7 that I reads. Inline assembly gets no values in
+// registers from the compiler, so its blanket use mask does not count.
+PhysMask physUses(const Inst &I) {
+    if (I.op == Op::ASM || I.op == Op::TEXT) return 0;
+    PhysMask m = I.uses;
+    auto add = [&](const Operand &o, bool use) {
+        if (o.kind == Operand::Reg && use) m |= bit(Phys(o.value));
+        if (o.kind == Operand::IndR0) m |= bit(R0);
+        if (o.kind == Operand::IndR1) m |= bit(R1);
+    };
+    for (const Operand &o : I.srcs) add(o, true);
+    Roles r = roles(I);
+    add(I.a, r.aUse);
+    add(I.b, r.bUse);
+    add(I.c, true);
+    return m & kAllR;
+}
+
 PhysMask physDefs(const Inst &I) {
     PhysMask m = I.defs;
     if (I.op == Op::PCOPY) {
@@ -72,6 +93,54 @@ PhysMask physDefs(const Inst &I) {
     if (r.aDef && I.a.kind == Operand::Reg) m |= bit(Phys(I.a.value));
     if (r.bDef && I.b.kind == Operand::Reg) m |= bit(Phys(I.b.value));
     return m;
+}
+
+// MCC51_FAULT=regalloc makes the allocator ignore physical registers in use,
+// to check that verifyAllocation notices.
+bool faultRegalloc() {
+    static const bool on = [] {
+        const char *f = std::getenv("MCC51_FAULT");
+        return f && std::string(f) == "regalloc";
+    }();
+    return on;
+}
+
+// Values are the virtual registers 0..nv-1, then R0-R7. Returns the values
+// live out of each block.
+std::vector<llvm::BitVector> liveOutValues(const mir::Function &MF) {
+    unsigned nv = unsigned(MF.numVRegs), n = nv + 8;
+    size_t nb = MF.blocks.size();
+    std::vector<llvm::BitVector> use(nb, llvm::BitVector(n)), def(nb, llvm::BitVector(n));
+    for (size_t b = 0; b < nb; ++b)
+        for (const Inst &I : MF.blocks[b].insts) {
+            auto read = [&](unsigned v) {
+                if (!def[b][v]) use[b].set(v);
+            };
+            forEachVReg(I, false, [&](int v) { read(unsigned(v)); });
+            PhysMask pu = physUses(I), pd = physDefs(I);
+            for (unsigned p = 0; p < 8; ++p)
+                if (pu & bit(Phys(p))) read(nv + p);
+            forEachVReg(I, true, [&](int v) { def[b].set(unsigned(v)); });
+            for (unsigned p = 0; p < 8; ++p)
+                if (pd & bit(Phys(p))) def[b].set(nv + p);
+        }
+    std::vector<llvm::BitVector> liveIn(nb, llvm::BitVector(n)), liveOut(nb, llvm::BitVector(n));
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t b = nb; b-- > 0;) {
+            llvm::BitVector out(n);
+            for (int s : MF.blocks[b].succs) out |= liveIn[s];
+            llvm::BitVector in = out;
+            in.reset(def[b]);
+            in |= use[b];
+            if (in != liveIn[b] || out != liveOut[b]) {
+                liveIn[b] = std::move(in);
+                liveOut[b] = std::move(out);
+                changed = true;
+            }
+        }
+    }
+    return liveOut;
 }
 
 } // namespace
@@ -164,31 +233,7 @@ void allocateRegisters(mir::Function &MF) {
     MF.locs.assign(nv, Loc{});
     if (nv == 0) return;
 
-    // Liveness.
-    std::vector<llvm::BitVector> use(nb, llvm::BitVector(nv)), def(nb, llvm::BitVector(nv));
-    for (size_t b = 0; b < nb; ++b)
-        for (const Inst &I : MF.blocks[b].insts) {
-            forEachVReg(I, false, [&](int v) {
-                if (!def[b][v]) use[b].set(v);
-            });
-            forEachVReg(I, true, [&](int v) { def[b].set(v); });
-        }
-    std::vector<llvm::BitVector> liveIn(nb, llvm::BitVector(nv)), liveOut(nb, llvm::BitVector(nv));
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (size_t b = nb; b-- > 0;) {
-            llvm::BitVector out(nv);
-            for (int s : MF.blocks[b].succs) out |= liveIn[s];
-            llvm::BitVector in = out;
-            in.reset(def[b]);
-            in |= use[b];
-            if (in != liveIn[b] || out != liveOut[b]) {
-                liveIn[b] = std::move(in);
-                liveOut[b] = std::move(out);
-                changed = true;
-            }
-        }
-    }
+    std::vector<llvm::BitVector> liveOut = liveOutValues(MF);
 
     // Interference, forbidden registers, weights and copy hints.
     std::vector<llvm::BitVector> adj(nv, llvm::BitVector(nv));
@@ -204,23 +249,33 @@ void allocateRegisters(mir::Function &MF) {
         auto &insts = MF.blocks[b].insts;
         for (size_t k = insts.size(); k-- > 0;) {
             const Inst &I = insts[k];
-            PhysMask pd = physDefs(I);
+            PhysMask pd = physDefs(I), pu = physUses(I);
             std::vector<int> defs;
             forEachVReg(I, true, [&](int v) { defs.push_back(v); });
             // Defined vregs interfere with everything live after, and with
             // each other (parallel copies write all destinations at once).
             for (int d : defs) {
                 ++occ[d];
-                for (int l : live.set_bits())
-                    if (l != d) adj[d].set(l), adj[l].set(d);
+                for (int l : live.set_bits()) {
+                    if (l >= nv) {
+                        if (!faultRegalloc()) forbid[d] |= bit(Phys(l - nv));
+                    } else if (l != d) {
+                        adj[d].set(l), adj[l].set(d);
+                    }
+                }
                 forbid[d] |= pd;
                 weight[d] += w;
             }
             for (size_t i = 0; i < defs.size(); ++i)
                 for (size_t j = i + 1; j < defs.size(); ++j)
                     if (defs[i] != defs[j]) adj[defs[i]].set(defs[j]), adj[defs[j]].set(defs[i]);
-            for (int l : live.set_bits()) forbid[l] |= pd;
+            for (int l : live.set_bits())
+                if (l < nv) forbid[l] |= pd;
             for (int d : defs) live.reset(d);
+            for (unsigned p = 0; p < 8; ++p) {
+                if (pd & bit(Phys(p))) live.reset(unsigned(nv) + p);
+                if (pu & bit(Phys(p))) live.set(unsigned(nv) + p);
+            }
             if (I.op == Op::PCOPY) {
                 for (size_t i = 0; i < I.dsts.size(); ++i) {
                     const Operand &d = I.dsts[i], &s = I.srcs[i];
@@ -309,6 +364,43 @@ void allocateRegisters(mir::Function &MF) {
         MF.locs[v] = MF.locs[best];
     }
     MF.numSlots = slots;
+}
+
+std::string verifyAllocation(const mir::Function &MF) {
+    unsigned nv = unsigned(MF.numVRegs);
+    // R0-R7 are places 0-7, frame slot s is 8 + s.
+    auto place = [&](unsigned v) -> unsigned {
+        if (v >= nv) return v - nv;
+        const Loc &l = MF.locs[v];
+        return l.kind == Loc::Slot ? 8u + l.index : l.index;
+    };
+    std::vector<llvm::BitVector> liveOut = liveOutValues(MF);
+    for (size_t b = 0; b < MF.blocks.size(); ++b) {
+        llvm::BitVector live = liveOut[b];
+        auto &insts = MF.blocks[b].insts;
+        for (size_t k = insts.size(); k-- > 0;) {
+            const Inst &I = insts[k];
+            std::vector<unsigned> defs, uses;
+            forEachVReg(I, true, [&](int v) { defs.push_back(unsigned(v)); });
+            forEachVReg(I, false, [&](int v) { uses.push_back(unsigned(v)); });
+            PhysMask pd = physDefs(I), pu = physUses(I);
+            for (unsigned p = 0; p < 8; ++p) {
+                if (pd & bit(Phys(p))) defs.push_back(nv + p);
+                if (pu & bit(Phys(p))) uses.push_back(nv + p);
+            }
+            // Writing one value must leave every other live value alone.
+            for (unsigned d : defs)
+                for (unsigned l : live.set_bits())
+                    if (l != d && place(l) == place(d)) {
+                        unsigned at = place(d);
+                        return "puts two live values in " +
+                               (at < 8 ? "r" + std::to_string(at) : "frame byte " + std::to_string(at - 8));
+                    }
+            for (unsigned d : defs) live.reset(d);
+            for (unsigned u : uses) live.set(u);
+        }
+    }
+    return {};
 }
 
 namespace {
