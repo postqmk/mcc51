@@ -20,6 +20,7 @@
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Path.h>
+#include <llvm/Support/SHA256.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/IPO/Internalize.h>
@@ -253,7 +254,9 @@ bool Program::normalizeUnit(Module &M, const std::string &unit, unsigned index) 
     return errors_ == before;
 }
 
-std::unique_ptr<Module> Program::parse(const std::string &path) {
+// Every module must come from mcc51 -c: the dialect adapter and frontend
+// checks are part of the language contract, so foreign bitcode is refused.
+std::unique_ptr<Module> Program::parse(const std::string &path, UnitRecord *record) {
     auto buf = MemoryBuffer::getFile(path);
     if (!buf) {
         error(path, "cannot read: " + buf.getError().message());
@@ -264,6 +267,25 @@ std::unique_ptr<Module> Program::parse(const std::string &path) {
         error(path, "invalid bitcode: " + toString(mod.takeError()));
         return nullptr;
     }
+    NamedMDNode *fe = (*mod)->getNamedMetadata(kMDFrontend);
+    MDNode *stamp = fe && fe->getNumOperands() == 1 ? fe->getOperand(0) : nullptr;
+    if (!stamp || stamp->getNumOperands() != 2 || !isa<MDString>(stamp->getOperand(0)) ||
+        !isa<MDString>(stamp->getOperand(1))) {
+        error(path, "not compiled by mcc51 -c");
+        return nullptr;
+    }
+    if (record) {
+        record->bitcode = path;
+        record->frontend = cast<MDString>(stamp->getOperand(0))->getString().str();
+        record->source = cast<MDString>(stamp->getOperand(1))->getString().str();
+        if (NamedMDNode *ident = (*mod)->getNamedMetadata("llvm.ident"))
+            if (ident->getNumOperands() && ident->getOperand(0)->getNumOperands())
+                if (auto *s = dyn_cast<MDString>(ident->getOperand(0)->getOperand(0)))
+                    record->producer = s->getString().str();
+        record->sha256 = toHex(SHA256::hash(arrayRefFromStringRef((*buf)->getBuffer())), true);
+    }
+    // One stamp per unit; the linked program records units separately.
+    (*mod)->eraseNamedMetadata(fe);
     return std::move(*mod);
 }
 
@@ -272,8 +294,10 @@ bool Program::load(const ProgramOptions &opts) {
     Linker linker(*module_);
     unsigned index = 0;
     for (const std::string &path : opts.inputs) {
-        auto mod = parse(path);
+        UnitRecord record;
+        auto mod = parse(path, &record);
         if (!mod) continue;
+        units_.push_back(record);
         std::string unit = path;
         if (StringRef(unit).ends_with(".bc")) unit.resize(unit.size() - 3);
         if (!normalizeUnit(*mod, unit, index++)) continue;
@@ -318,10 +342,11 @@ bool Program::load(const ProgramOptions &opts) {
 // definitions are weak so a program can supply its own.
 bool Program::linkRuntime() {
     std::map<std::string, std::unique_ptr<Module>> runtime;
+    std::map<std::string, UnitRecord> records;
     std::error_code ec;
     for (sys::fs::directory_iterator it(runtimeDir_, ec), end; it != end && !ec; it.increment(ec))
         if (StringRef(it->path()).ends_with(".bc") && !linkedRuntime_.count(it->path()))
-            if (auto mod = parse(it->path())) runtime[it->path()] = std::move(mod);
+            if (auto mod = parse(it->path(), &records[it->path()])) runtime[it->path()] = std::move(mod);
     auto undefinedIn = [](Module &M, StringSet<> &out) {
         for (Function &F : M)
             if (F.isDeclaration() && !F.isIntrinsic() && !F.use_empty()) out.insert(F.getName());
@@ -351,6 +376,8 @@ bool Program::linkRuntime() {
             if (!GV.isDeclaration() && GV.hasExternalLinkage()) GV.setLinkage(GlobalValue::WeakAnyLinkage);
         std::string unit = runtimeUnitDir_ + sys::path::stem(path).str();
         linkedRuntime_.insert(path);
+        records[path].runtime = true;
+        units_.push_back(records[path]);
         if (!normalizeUnit(*mod, unit, nextUnit_++)) continue;
         if (linker.linkInModule(std::move(mod))) error(path, "link failed");
     }

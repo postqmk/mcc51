@@ -7,6 +7,10 @@
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/FileSystem.h>
+#include <llvm/Support/JSON.h>
+#include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/SHA256.h>
+#include <llvm/Support/FormatVariadic.h>
 #include <llvm/Support/raw_ostream.h>
 
 #include <cstdlib>
@@ -34,6 +38,51 @@ bool writeIR(Module &M, const std::string &path) {
         return false;
     }
     M.print(os, nullptr);
+    return true;
+}
+
+std::string fileSha256(const std::string &path) {
+    auto buf = MemoryBuffer::getFile(path);
+    return buf ? toHex(SHA256::hash(arrayRefFromStringRef((*buf)->getBuffer())), true) : "";
+}
+
+// <output base>.mcc51.json: the proof that mcc51 generated every unit. It
+// lists each bitcode module with the frontend that stamped it and every
+// module sdld received, all of them assembly written by this backend.
+bool writeStamp(const std::string &output, const Program &program, const BackendResult &result) {
+    std::string base = output;
+    if (StringRef(base).ends_with(".hex")) base.resize(base.size() - 4);
+    json::Array units, modules;
+    for (const UnitRecord &u : program.units())
+        units.push_back(json::Object{{"bitcode", u.bitcode},
+                                     {"source", u.source},
+                                     {"frontend", u.frontend},
+                                     {"producer", u.producer},
+                                     {"runtime", u.runtime},
+                                     {"sha256", u.sha256}});
+    for (const LinkedModule &m : result.linked) {
+        // The first line names the generator; the backend writes it.
+        std::string first;
+        if (auto buf = MemoryBuffer::getFile(m.asmFile)) first = (*buf)->getBuffer().split('\n').first.str();
+        modules.push_back(json::Object{{"asm", m.asmFile}, {"rel", m.relFile}, {"header", first}});
+    }
+    json::Object stamp{{"compiler", "mcc51 " MCC51_VERSION " (LLVM " MCC51_LLVM_VERSION ", " MCC51_CLANG ")"},
+                       {"output", output},
+                       {"sha256", fileSha256(output)},
+                       {"units", std::move(units)},
+                       {"linked", std::move(modules)},
+                       {"iram", json::Object{{"frames", json::Array{result.frameBase, result.frameEnd}},
+                                             {"stack_start", result.stackStart},
+                                             {"stack_need", result.stackNeed},
+                                             {"peak", result.stackStart + result.stackNeed}}},
+                       {"xovl", result.xovlSize}};
+    std::error_code ec;
+    raw_fd_ostream os(base + ".mcc51.json", ec, sys::fs::OF_Text);
+    if (ec) {
+        errs() << "mcc51: cannot write " << base << ".mcc51.json: " << ec.message() << "\n";
+        return false;
+    }
+    os << formatv("{0:2}", json::Value(std::move(stamp))) << "\n";
     return true;
 }
 
@@ -117,7 +166,9 @@ int linkMain(int argc, char **argv) {
     bopts.sdas = sdas;
     bopts.sdld = sdld;
     bopts.verbose = opts.verbose;
-    return generateProgram(program.module(), bopts) ? 0 : 1;
+    BackendResult result;
+    if (!generateProgram(program.module(), bopts, &result)) return 1;
+    return writeStamp(output, program, result) ? 0 : 1;
 }
 
 } // namespace mcc51

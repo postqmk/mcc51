@@ -1,7 +1,14 @@
 // mcc51 frontend. See Frontend.h.
 #include "Frontend.h"
 #include "Config.h"
+#include "Target.h"
 #include "Util.h"
+
+#include <llvm/Bitcode/BitcodeReader.h>
+#include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Metadata.h>
+#include <llvm/IR/Module.h>
 
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -220,6 +227,34 @@ int runClang(const std::vector<std::string> &args, bool verbose) {
 
 } // namespace
 
+// Mark the unit as compiled through this frontend, so that link can refuse
+// bitcode that did not pass through the dialect adapter and its checks.
+static bool stampBitcode(const std::string &path, const std::string &source) {
+    auto buf = llvm::MemoryBuffer::getFile(path);
+    if (!buf) {
+        llvm::errs() << "mcc51: cannot read " << path << "\n";
+        return false;
+    }
+    llvm::LLVMContext ctx;
+    auto mod = llvm::parseBitcodeFile((*buf)->getMemBufferRef(), ctx);
+    if (!mod) {
+        llvm::errs() << "mcc51: " << path << ": " << llvm::toString(mod.takeError()) << "\n";
+        return false;
+    }
+    llvm::NamedMDNode *md = (*mod)->getOrInsertNamedMetadata(kMDFrontend);
+    md->clearOperands();
+    md->addOperand(llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "mcc51 " MCC51_VERSION),
+                                           llvm::MDString::get(ctx, source)}));
+    std::error_code ec;
+    llvm::raw_fd_ostream os(path, ec, llvm::sys::fs::OF_None);
+    if (ec) {
+        llvm::errs() << "mcc51: cannot write " << path << ": " << ec.message() << "\n";
+        return false;
+    }
+    llvm::WriteBitcodeToFile(**mod, os);
+    return true;
+}
+
 int compile(const CompileOptions &opts) {
     TempFile pre("mcc51-pre", "i"), adapted("mcc51-adapted", "i");
     if (!pre.ok() || !adapted.ok()) return 1;
@@ -282,7 +317,8 @@ int compile(const CompileOptions &opts) {
     args.push_back("-o");
     args.push_back(opts.output);
     args.push_back(adapted.path());
-    return runClang(args, opts.verbose);
+    if (int rc = runClang(args, opts.verbose)) return rc;
+    return stampBitcode(opts.output, opts.input) ? 0 : 1;
 }
 
 } // namespace mcc51

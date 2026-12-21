@@ -51,6 +51,7 @@ constexpr const char *kMDUnit = "mcc51.unit";       // !{!"quantum/keyboard"}
 constexpr const char *kMDAt = "mcc51.at";           // !{i32 addr}
 constexpr const char *kMDCName = "mcc51.cname";     // !{!"name"} original C name
 constexpr const char *kMDUnits = "mcc51.units";     // named: per-unit records
+constexpr const char *kMDFrontend = "mcc51.frontend"; // named: !{!"mcc51 0.1", !"source.c"} from mcc51 -c
 constexpr const char *kAttrInterrupt = "mcc51-interrupt";
 constexpr const char *kAttrUsing = "mcc51-using";
 constexpr const char *kAttrCritical = "mcc51-critical";

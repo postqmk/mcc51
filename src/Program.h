@@ -43,6 +43,16 @@ std::string unitOf(const llvm::GlobalObject &GO);
 constexpr unsigned kSparseFactorBits = 3;
 bool isSparseFactor(const llvm::Value *V);
 
+// One bitcode module linked into the program, for the build stamp.
+struct UnitRecord {
+    std::string bitcode;  // path given to link, or the runtime module
+    std::string source;   // C file named by mcc51 -c
+    std::string frontend; // "mcc51 <version>" that compiled it
+    std::string producer; // llvm.ident: the Clang that generated the IR
+    std::string sha256;   // of the bitcode file
+    bool runtime = false;
+};
+
 class Program {
 public:
     explicit Program(llvm::LLVMContext &ctx) : ctx_(ctx) {}
@@ -60,10 +70,11 @@ public:
     // constructs the backend supports and that every reference resolves.
     bool verify(bool final);
     llvm::Module &module() { return *module_; }
+    const std::vector<UnitRecord> &units() const { return units_; }
     unsigned errors() const { return errors_; }
 
 private:
-    std::unique_ptr<llvm::Module> parse(const std::string &path);
+    std::unique_ptr<llvm::Module> parse(const std::string &path, UnitRecord *record = nullptr);
     bool normalizeUnit(llvm::Module &M, const std::string &unit, unsigned index);
     bool linkRuntime();
     bool lowerOps();
@@ -77,6 +88,7 @@ private:
     std::set<std::string> linkedRuntime_;
     std::vector<std::string> keepFunctions_;
     unsigned nextUnit_ = 0;
+    std::vector<UnitRecord> units_;
     // Absolute objects by name: address space and address, for consistency.
     struct Abs {
         unsigned as;
