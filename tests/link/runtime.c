@@ -5,6 +5,14 @@
 // RUN: %mcc51 -c %s -DOWN_MEMSET -o %t.own.bc
 // RUN: %mcc51 link --stop-after link --emit-ir %t.own.ll %t.own.bc
 // RUN: FileCheck --check-prefix=OWN %s < %t.own.ll
+// RUN: mkdir -p %t.empty
+// RUN: %mcc51 -c %s -DMULTIPLY -o %t.mul.bc
+// RUN: not %mcc51 link --runtime-dir %t.empty %t.mul.bc -o %t.hex 2>&1 | FileCheck --check-prefix=MISSING %s
+// MISSING: error: runtime helper '__mcc51_mul32' is missing from {{.*}}.empty
+#ifdef MULTIPLY
+volatile unsigned long a, b;
+int main(void) { a = a * b; return 0; }
+#else
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,6 +29,7 @@ int main(void) {
     sink = rand();
     return 0;
 }
+#endif
 // CHECK: @next = internal {{.*}}global i32 1
 // CHECK-NOT: @next.
 // CHECK: !{!"{{.*}}mcc51rt/stdlib"}

@@ -459,10 +459,13 @@ bool Program::lowerOps() {
 
 bool Program::lowerLibcalls(const std::string &pipeline) {
     if (!lowerOps()) return errors_ == 0;
-    if (!linkRuntime()) {
-        error("mcc51", "runtime helpers for division or 32-bit multiplication are missing");
-        return false;
-    }
+    // Not every lowered operation needs a helper that is not linked yet.
+    linkRuntime();
+    for (Function &F : *module_)
+        if (F.isDeclaration() && !F.use_empty() && F.getName().starts_with("__mcc51_") &&
+            F.getName() != kCriticalEnter && F.getName() != kCriticalRestore)
+            error("mcc51", "runtime helper '" + F.getName().str() + "' is missing from " + runtimeDir_);
+    if (errors_) return false;
     // Keep the helpers external while optimizing so their arguments are not
     // propagated into them: a constant operand would let instcombine form
     // the very operation the helper implements.
