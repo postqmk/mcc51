@@ -24,6 +24,7 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/IPO/Internalize.h>
+#include <llvm/Transforms/Scalar/InferAddressSpaces.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 
 #include <cctype>
@@ -36,9 +37,9 @@ namespace mcc51 {
 const char *const kDefaultPipeline =
     "globaldce,"
     "function(sroa<modify-cfg>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),"
-    "ipsccp,globalopt,deadargelim,"
+    "ipsccp,globalopt,deadargelim,mcc51-specialize-globals,"
     "cgscc(inline,function-attrs,function(sroa<modify-cfg>,early-cse<memssa>,"
-    "instcombine<no-verify-fixpoint>,simplifycfg,reassociate,"
+    "instcombine<no-verify-fixpoint>,mcc51-infer-address-spaces,simplifycfg,reassociate,"
     "loop-mssa(licm<allowspeculation>),gvn,sccp,dse,adce,simplifycfg,"
     "instcombine<no-verify-fixpoint>)),"
     "globalopt,globaldce,constmerge";
@@ -496,12 +497,57 @@ void Program::internalize(bool keepHelpers) {
 
 void Program::prepare() {}
 
+namespace {
+
+// Give every defined generic (AS0) object the space the backend places it
+// in: CODE when constant, XDATA otherwise. Uses see an addrspacecast to
+// the generic space, so pointer values are unchanged. Inference then
+// carries the specific space to the loads and stores that can use it.
+struct SpecializeGlobalsPass : PassInfoMixin<SpecializeGlobalsPass> {
+    PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+        std::vector<GlobalVariable *> work;
+        for (GlobalVariable &GV : M.globals())
+            if (GV.getAddressSpace() == AS_GENERIC && !GV.isDeclaration() && !GV.getName().starts_with("llvm.") &&
+                !GV.hasSection() && !GV.getMetadata(kMDAt))
+                work.push_back(&GV);
+        for (GlobalVariable *GV : work) {
+            unsigned as = GV->isConstant() ? AS_CODE : AS_XDATA;
+            auto *NG = new GlobalVariable(M, GV->getValueType(), GV->isConstant(), GV->getLinkage(),
+                                          GV->getInitializer(), "", GV, GV->getThreadLocalMode(), as);
+            NG->copyAttributesFrom(GV);
+            NG->copyMetadata(GV, 0);
+            GV->replaceAllUsesWith(ConstantExpr::getAddrSpaceCast(NG, GV->getType()));
+            NG->takeName(GV);
+            GV->eraseFromParent();
+        }
+        return work.empty() ? PreservedAnalyses::all() : PreservedAnalyses::none();
+    }
+};
+
+void registerTargetPasses(PassBuilder &PB) {
+    PB.registerPipelineParsingCallback(
+        [](StringRef name, ModulePassManager &MPM, ArrayRef<PassBuilder::PipelineElement>) {
+            if (name != "mcc51-specialize-globals") return false;
+            MPM.addPass(SpecializeGlobalsPass());
+            return true;
+        });
+    PB.registerPipelineParsingCallback(
+        [](StringRef name, FunctionPassManager &FPM, ArrayRef<PassBuilder::PipelineElement>) {
+            if (name != "mcc51-infer-address-spaces") return false;
+            FPM.addPass(InferAddressSpacesPass(AS_GENERIC));
+            return true;
+        });
+}
+
+} // namespace
+
 bool Program::optimize(const std::string &pipeline) {
     LoopAnalysisManager LAM;
     FunctionAnalysisManager FAM;
     CGSCCAnalysisManager CGAM;
     ModuleAnalysisManager MAM;
     PassBuilder PB;
+    registerTargetPasses(PB);
     PB.registerModuleAnalyses(MAM);
     PB.registerCGSCCAnalyses(CGAM);
     PB.registerFunctionAnalyses(FAM);
