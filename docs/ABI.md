@@ -92,19 +92,47 @@ object the pointer refers to.
 - Calls and jumps use `acall` and `ajmp` where the linked layout keeps the
   target in the 2 KiB page of the next instruction, so a return address is
   2 or 3 bytes past its call (`tests/exec/paged.c`). Tools that find a
-  call in a listing must read its size.
+  call in a listing must read its size. A site on the last two bytes of a
+  page stays long: sdld checks the page of the instruction itself there
+  and misses the error (`tests/exec/page-edge.test`). Inline assembly has
+  to avoid that case itself.
 - Dense switches jump through a table in CODE that follows the dispatch
   code (`tests/exec/jumptable.c`).
 - Static functions may take narrowed pointers: a generic pointer
   parameter or result whose every value comes from one space is passed in
   that space's representation (`tests/exec/narrow.c`).
-- There are no reentrant functions, so recursion is rejected. Locals live
-  in static frames. Byte values live in R0–R7 or in IRAM slots, and
-  allocas live in XRAM. Frames overlay along the call graph. Main and each
-  interrupt handler are separate contexts and never overlay each other.
+- There are no reentrant functions, so recursion is rejected, with the
+  cycle in the message (`tests/link/recursion.c`). The check runs on the
+  graph that frame overlay and the stack bound use. In that graph a call
+  through a pointer reaches every function of the same type whose address
+  is taken. A program can be rejected for a cycle it never runs. Giving the
+  two functions different types resolves it.
+- Locals live in static frames. Byte values live in R0–R7 or in IRAM slots,
+  and allocas live in XRAM. Frames overlay along the call graph. Main and
+  each interrupt handler are separate contexts and never overlay each
+  other. After allocation the compiler recomputes liveness and stops with
+  an internal error if an instruction overwrites another live value
+  (`tests/exec/regalloc-fault.test`).
 - A function reachable from main and from a handler is cloned per context
   (`name.isrN`). A clone without frame storage, in a bank-0 handler, is
   replaced by the original (`tests/link/isr-share.c`).
+
+## Volatile accesses
+
+A volatile object or SFR assigned to itself is read and written, also when
+that is one `mov dir,dir` (`tests/exec/volatile.c`). C does not say whether
+`P1++` reads the port pins or the latch. mcc51 emits `inc P1`, which reads
+the latch, like every read-modify-write instruction of the chip. `P1 = P1`
+is a `mov` and reads the pins.
+
+## Integer operations
+
+The backend expands the LLVM intrinsics for minima, maxima, absolute
+value, saturation, overflow checks, three-way comparison, rotates, bit
+counts, bit and byte reversal (`tests/exec/intrinsics.c`,
+`tests/exec/onebit.c`). Checked multiplication works up to 32 bits.
+64-bit multiplication and division and floating point are not supported
+and are reported.
 
 ## Compiler-owned SFRs
 
@@ -136,7 +164,8 @@ The program module `<output>_crt0.asm` does the following:
 2. Sets SP above the worst-case stack base and clears IRAM.
 3. Zeroes XSEG.
 4. Copies XINIT to XISEG.
-5. Stores the initial values of `__data` and `__idata` objects.
+5. Stores the initial values of `__data` and `__idata` objects, through
+   R0 from 0x80 up (`tests/exec/idata-init.c`).
 6. Calls `main`.
 
 There is no paged MOVX. mcc51 never calls SDCC's
