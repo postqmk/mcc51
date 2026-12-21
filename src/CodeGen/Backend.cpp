@@ -599,6 +599,9 @@ void Backend::insertFrameCode() {
                 pro += "\tmov\tpsw,#" + hex(unsigned(MF.bank * 8), 2) + "\n";
             } else if (fi.usesRegs) {
                 for (int r = 0; r < 8; ++r) pro += "\tpush\t" + hex(unsigned(r), 2) + "\n";
+                // The interrupted code may run on another bank: a __using
+                // handler of lower priority, or assembly that selected one.
+                pro += "\tmov\tpsw,#0x00\n";
                 for (int r = 7; r >= 0; --r) epi += "\tpop\t" + hex(unsigned(r), 2) + "\n";
                 fi.ownStack += 8;
             }
