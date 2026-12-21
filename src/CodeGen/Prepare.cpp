@@ -2,6 +2,7 @@
 // selector does not handle, clone code shared between interrupt handlers and
 // the main line (static frames, docs/ABI.md).
 #include "CodeGen/Prepare.h"
+#include "CodeGen/Widths.h"
 #include "Intrinsics.h"
 #include "Program.h"
 #include "Target.h"
@@ -150,7 +151,9 @@ bool prepareForCodeGen(Module &M) {
         if (!F.isDeclaration()) {
             expandIntrinsics(F);
             expandConstantExprs(F);
+            ok &= widenIntegers(F);
         }
+    if (!ok) return false;
 
     // Clone functions an interrupt handler shares with the main line or with
     // another handler, so each context has its own static frames.

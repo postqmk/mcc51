@@ -48,6 +48,7 @@ add_executable(mcc51
   src/CodeGen/Peephole.cpp
   src/CodeGen/Prepare.cpp
   src/CodeGen/RegAlloc.cpp
+  src/CodeGen/Widths.cpp
 )
 target_include_directories(mcc51 PRIVATE src ${CMAKE_BINARY_DIR}/generated ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(mcc51 PRIVATE ${LLVM_DEFINITIONS_LIST})
