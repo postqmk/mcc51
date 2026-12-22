@@ -1,0 +1,7 @@
+Overflow builtins with 64-bit operands or results, against Python: the
+multiplications that need 65 bits. The check-generated target runs every
+group.
+
+RUN: python3 %S/checked.py %tools -j 2 mul-int64_t-2 mul-uint64_t-3 | FileCheck %s
+CHECK-NOT: FAIL
+CHECK: all checks agree in 2 groups

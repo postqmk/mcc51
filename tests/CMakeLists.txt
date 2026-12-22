@@ -11,4 +11,6 @@ add_custom_target(check-generated
         --mcc51 $<TARGET_FILE:mcc51> --s51 ${MCC51_S51} ${MCC51_GENERATED_SEEDS}
     COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/generated/widths.py
         --mcc51 $<TARGET_FILE:mcc51> --s51 ${MCC51_S51}
+    COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/generated/checked.py
+        --mcc51 $<TARGET_FILE:mcc51> --s51 ${MCC51_S51}
     DEPENDS mcc51 runtime USES_TERMINAL VERBATIM)

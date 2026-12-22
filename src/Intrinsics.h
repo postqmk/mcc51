@@ -6,7 +6,7 @@ class Function;
 }
 
 namespace mcc51 {
-// Expand multiplications with an overflow check, up to 33 bits, and plain
+// Expand multiplications with an overflow check, up to 64 bits, and plain
 // ones of 33 to 64 bits into 32-bit ones. The result
 // can hold 32-bit multiplications, so run this before those become helper
 // calls. Returns true if the function changed.

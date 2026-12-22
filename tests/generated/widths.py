@@ -181,8 +181,6 @@ done:""", lambda x, y: loop(x, y, mask))
         out.append(Case(op, f"  %r = call i5 @llvm.{op}.i5.i{n}(i{n} %x, i{n} %y)", [("%r", 5, "sext")],
                         lambda x, y, c=c: [c(x, y) & M64]))
     for op, f in {"add": lambda x, y: x + y, "sub": lambda x, y: x - y, "mul": lambda x, y: x * y}.items():
-        if op == "mul" and n > 33:
-            continue  # not supported
         for sign in "us":
             def model(x, y, f=f, sign=sign):
                 r = f(s(x), s(y)) if sign == "s" else f(x, y)

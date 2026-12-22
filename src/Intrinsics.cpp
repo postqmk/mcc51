@@ -2,9 +2,12 @@
 #include "Intrinsics.h"
 #include "Program.h"
 
+#include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/Support/KnownBits.h>
 
 #include <vector>
 
@@ -50,37 +53,72 @@ Value *countOnes(IRBuilder<> &B, Value *x) {
     return sum;
 }
 
-// The product modulo 2^64 of two i64 below 2^33, from 32-bit products of
-// 16-bit halves.
-Value *product33(IRBuilder<> &B, Value *a, Value *b) {
-    Type *T = B.getInt64Ty();
-    auto half = [&](Value *v, unsigned at) {
-        return B.CreateZExt(B.CreateTrunc(B.CreateLShr(v, at), B.getInt16Ty()), B.getInt32Ty());
-    };
-    auto term = [&](Value *u, Value *v, unsigned at) { return B.CreateShl(B.CreateZExt(B.CreateMul(u, v), T), at); };
-    // Bit 32 of u times v. Its own product with bit 32 of v is a multiple of 2^64.
-    auto top = [&](Value *u, Value *v) {
-        return B.CreateSelect(B.CreateICmpUGT(u, B.getInt64(0xffffffff)), B.CreateShl(v, 32), B.getInt64(0));
-    };
-    Value *al = half(a, 0), *ah = half(a, 16), *bl = half(b, 0), *bh = half(b, 16);
-    Value *p = B.CreateAdd(term(al, bl, 0), B.CreateAdd(term(al, bh, 16), term(ah, bl, 16)));
-    return B.CreateAdd(B.CreateAdd(p, term(ah, bh, 32)), B.CreateAdd(top(a, b), top(b, a)));
-}
-
-// The product of two i64 modulo 2^64: the full product of the low halves
-// from 16-bit pieces, plus the cross products of the halves, shifted out
-// of the way by 32 bits.
-Value *product64(IRBuilder<> &B, Value *a, Value *b) {
+// The full product of two i32 as an i64, from 32-bit products of 16-bit
+// halves.
+Value *wide32(IRBuilder<> &B, Value *a, Value *b) {
     Type *T = B.getInt64Ty(), *W = B.getInt32Ty();
-    auto low = [&](Value *v) { return B.CreateTrunc(v, W); };
-    auto high = [&](Value *v) { return B.CreateTrunc(B.CreateLShr(v, 32), W); };
     auto half = [&](Value *v, unsigned at) { return B.CreateZExt(B.CreateTrunc(B.CreateLShr(v, at), B.getInt16Ty()), W); };
     auto term = [&](Value *u, Value *v, unsigned at) { return B.CreateShl(B.CreateZExt(B.CreateMul(u, v), T), at); };
     Value *al = half(a, 0), *ah = half(a, 16), *bl = half(b, 0), *bh = half(b, 16);
     Value *p = B.CreateAdd(term(al, bl, 0), B.CreateAdd(term(al, bh, 16), term(ah, bl, 16)));
-    p = B.CreateAdd(p, term(ah, bh, 32));
-    Value *cross = B.CreateAdd(B.CreateMul(high(a), low(b)), B.CreateMul(low(a), high(b)));
-    return B.CreateAdd(p, B.CreateShl(B.CreateZExt(cross, T), 32));
+    return B.CreateAdd(p, term(ah, bh, 32));
+}
+
+// Whether the magnitude of an i65 fits an i64, as it does when the value
+// comes from a 64-bit one.
+bool fitsMagnitude(Value *v, bool isSigned, const DataLayout &DL) {
+    return computeKnownBits(v, DL).isNonNegative() || (isSigned && ComputeNumSignBits(v, DL) >= 2);
+}
+
+Value *low32(IRBuilder<> &B, Value *v) { return B.CreateTrunc(v, B.getInt32Ty()); }
+Value *high32(IRBuilder<> &B, Value *v) { return B.CreateTrunc(B.CreateLShr(v, 32), B.getInt32Ty()); }
+
+// The product of two i64 modulo 2^64: the full product of the low halves,
+// plus the cross products of the halves, shifted out of the way by 32 bits.
+Value *product64(IRBuilder<> &B, Value *a, Value *b) {
+    Value *cross = B.CreateAdd(B.CreateMul(high32(B, a), low32(B, b)), B.CreateMul(low32(B, a), high32(B, b)));
+    return B.CreateAdd(wide32(B, low32(B, a), low32(B, b)), B.CreateShl(B.CreateZExt(cross, B.getInt64Ty()), 32));
+}
+
+// The exact product of two i64 as low and high halves, from a runtime
+// helper: inline, the 128-bit sums take about 2 KiB per check.
+std::pair<Value *, Value *> fullProduct(IRBuilder<> &B, Value *a, Value *b) {
+    Function &F = *B.GetInsertBlock()->getParent();
+    Type *T = B.getInt64Ty();
+    FunctionCallee fn = F.getParent()->getOrInsertFunction("__mcc51_mulfull64",
+                                                           FunctionType::get(T, {T, T, B.getPtrTy()}, false));
+    IRBuilder<> E(&F.getEntryBlock(), F.getEntryBlock().begin());
+    AllocaInst *slot = E.CreateAlloca(T, nullptr, "product.lo");
+    CallInst *call = B.CreateCall(fn, {a, b, slot});
+    // The verifier wants a position on calls in functions with debug info.
+    DebugLoc loc = B.getCurrentDebugLocation();
+    if (DISubprogram *SP = F.getSubprogram(); SP && !loc) loc = DILocation::get(F.getContext(), 0, 0, SP);
+    call->setDebugLoc(loc);
+    return {B.CreateLoad(T, slot), call};
+}
+
+// A plain product of more than 32 bits, modulo 2^w, from 32-bit ones: all
+// four of them, or fewer when known bits show that the product fits in 64
+// bits or in the low 64 bits of both factors. Null if it may need more.
+Value *product(IRBuilder<> &B, Value *x, Value *y, const DataLayout &DL) {
+    Type *T = B.getInt64Ty(), *X = x->getType();
+    unsigned w = X->getIntegerBitWidth();
+    KnownBits kx = computeKnownBits(x, DL), ky = computeKnownBits(y, DL);
+    unsigned ux = w - kx.countMinLeadingZeros(), uy = w - ky.countMinLeadingZeros();
+    if (ux <= 32 && uy <= 32)
+        return B.CreateZExtOrTrunc(wide32(B, B.CreateTrunc(x, B.getInt32Ty()), B.CreateTrunc(y, B.getInt32Ty())), X);
+    if (w <= 64)
+        return B.CreateTrunc(product64(B, B.CreateZExt(x, T), B.CreateZExt(y, T)), X);
+    if (ux + uy <= 64)
+        return B.CreateZExt(product64(B, B.CreateTrunc(x, T), B.CreateTrunc(y, T)), X);
+    // Signed widths, but a factor that is not negative needs no sign bit
+    // when the other one has it.
+    unsigned sx = w - ComputeNumSignBits(x, DL) + 1, sy = w - ComputeNumSignBits(y, DL) + 1;
+    if (kx.isNonNegative() != ky.isNonNegative())
+        kx.isNonNegative() ? sx = ux : sy = uy;
+    if (sx + sy <= 64)
+        return B.CreateSExt(product64(B, B.CreateTrunc(x, T), B.CreateTrunc(y, T)), X);
+    return nullptr;
 }
 
 } // namespace
@@ -88,6 +126,7 @@ Value *product64(IRBuilder<> &B, Value *a, Value *b) {
 bool expandMulOverflow(Function &F) {
     bool changed = false;
     std::vector<IntrinsicInst *> work = intrinsicsIn(F);
+    const DataLayout &DL = F.getParent()->getDataLayout();
     for (size_t k = 0; k < work.size(); ++k) {
         IntrinsicInst *II = work[k];
         bool isSigned = II->getIntrinsicID() == Intrinsic::smul_with_overflow;
@@ -134,41 +173,59 @@ bool expandMulOverflow(Function &F) {
                 o = B.CreateOr(o, B.CreateICmpUGT(r, limit));
                 r = B.CreateSelect(neg, B.CreateNeg(r), r);
             }
-        } else if (w == 33) {
-            // And i33 for int32_t times int32_t into uint32_t. The product of
-            // the magnitudes modulo 2^64 is exact unless one is at least 2^32
-            // and the other exceeds 1, and that overflows.
-            Type *T = B.getInt64Ty();
-            Value *a = extend(x, T), *b = extend(y, T), *zero = B.getInt64(0), *neg = B.getFalse();
+        } else if (w <= 64 || (w == 65 && fitsMagnitude(x, isSigned, DL) && fitsMagnitude(y, isSigned, DL))) {
+            // Clang needs i33 for int32_t times int32_t into uint32_t and i65
+            // for int64_t times uint64_t. The optimizer forms i64 from a
+            // hand-written test. The magnitudes fit an i64, and a runtime
+            // helper gives their exact product as two i64 halves.
+            Type *T = B.getInt64Ty(), *E = w <= 64 ? T : x->getType();
+            Value *a = extend(x, E), *b = extend(y, E), *neg = B.getFalse();
             if (isSigned) {
+                Value *zero = ConstantInt::get(E, 0);
                 neg = B.CreateICmpSLT(B.CreateXor(a, b), zero);
                 a = B.CreateSelect(B.CreateICmpSLT(a, zero), B.CreateNeg(a), a);
                 b = B.CreateSelect(B.CreateICmpSLT(b, zero), B.CreateNeg(b), b);
             }
-            Value *p = product33(B, a, b);
-            Value *ah = B.CreateICmpUGT(a, B.getInt64(0xffffffff)), *bh = B.CreateICmpUGT(b, B.getInt64(0xffffffff));
-            uint64_t max = isSigned ? 0xffffffff : 0x1ffffffff;
-            o = B.CreateICmpUGT(p, B.CreateAdd(B.getInt64(max), B.CreateZExt(neg, T)));
-            o = B.CreateOr(o, B.CreateAnd(ah, B.CreateICmpUGT(b, B.getInt64(1))));
-            o = B.CreateOr(o, B.CreateAnd(bh, B.CreateICmpUGT(a, B.getInt64(1))));
-            r = B.CreateTrunc(B.CreateSelect(neg, B.CreateNeg(p), p), x->getType());
+            a = B.CreateTrunc(a, T);
+            b = B.CreateTrunc(b, T);
+            auto [lo, hi] = fullProduct(B, a, b);
+            Value *zero = B.getInt64(0);
+            if (w <= 64) {
+                // The largest magnitude the type holds: one more when negative.
+                uint64_t max = isSigned ? (uint64_t(1) << (w - 1)) - 1 : w == 64 ? ~uint64_t(0) : (uint64_t(1) << w) - 1;
+                o = B.CreateICmpNE(hi, zero);
+                if (isSigned || w < 64)
+                    o = B.CreateOr(o, B.CreateICmpUGT(lo, B.CreateAdd(B.getInt64(max), B.CreateZExt(neg, T))));
+                r = B.CreateTrunc(B.CreateSelect(neg, B.CreateNeg(lo), lo), x->getType());
+            } else {
+                // i65 holds magnitudes below 2^65 unsigned, and up to 2^64
+                // signed: 2^64 itself only when negative.
+                Value *one = B.getInt64(1);
+                if (isSigned)
+                    o = B.CreateAnd(B.CreateICmpNE(hi, zero),
+                                    B.CreateNot(B.CreateAnd(neg, B.CreateAnd(B.CreateICmpEQ(hi, one), B.CreateICmpEQ(lo, zero)))));
+                else
+                    o = B.CreateICmpUGT(hi, one);
+                Value *v = B.CreateOr(B.CreateZExt(lo, E), B.CreateShl(B.CreateZExt(hi, E), 64));
+                r = B.CreateSelect(neg, B.CreateNeg(v), v);
+            }
         } else {
             continue; // reported as unsupported
         }
         replaceOverflow(II, r, o);
         changed = true;
     }
-    // Products of 33 to 64 bits: from C, or from the optimizer, which
-    // drops the check from an i33 product that always fits and widens
+    // Products of more than 32 bits: from C, or from the optimizer, which
+    // drops checks that always pass, from i33 or i65 products, and widens
     // some 32-bit ones.
     for (Instruction &I : make_early_inc_range(instructions(F))) {
         if (I.getOpcode() != Instruction::Mul) continue;
         unsigned w = I.getType()->getIntegerBitWidth();
-        if (w <= 32 || w > 64 || isSparseFactor(I.getOperand(0)) || isSparseFactor(I.getOperand(1))) continue;
+        if (w <= 32 || isSparseFactor(I.getOperand(0)) || isSparseFactor(I.getOperand(1))) continue;
         IRBuilder<> B(&I);
-        Type *T = B.getInt64Ty();
-        Value *p = product64(B, B.CreateZExtOrTrunc(I.getOperand(0), T), B.CreateZExtOrTrunc(I.getOperand(1), T));
-        I.replaceAllUsesWith(B.CreateTrunc(p, I.getType()));
+        Value *p = product(B, I.getOperand(0), I.getOperand(1), DL);
+        if (!p) continue; // reported as unsupported
+        I.replaceAllUsesWith(p);
         I.eraseFromParent();
         changed = true;
     }

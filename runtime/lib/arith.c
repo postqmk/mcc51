@@ -1,7 +1,7 @@
 // Arithmetic helpers that mcc51 calls for division and remainder up to 64
-// bits and for 32-bit multiplication (see Program::lowerLibcalls). Written
-// so that they never
-// need themselves: shifts, subtraction and 8x8 products only.
+// bits, for 32-bit multiplication and for the full 64-bit products that
+// overflow checks need (see Program::lowerLibcalls). Written so that they
+// never need themselves: shifts, subtraction and 8x8 products only.
 #include <stdint.h>
 
 #define HELPER __attribute__((noinline))
@@ -101,6 +101,25 @@ HELPER int64_t __mcc51_sdiv64(int64_t n, int64_t d) {
 HELPER int64_t __mcc51_srem64(int64_t n, int64_t d) {
     uint64_t r = udivmod64(n < 0 ? -(uint64_t)n : (uint64_t)n, d < 0 ? -(uint64_t)d : (uint64_t)d, 1);
     return (int64_t)(n < 0 ? -r : r);
+}
+
+// The full product of x and y: the high half, and the low half through lo.
+// Overflow checks of 33 to 65 bits need all 128 bits.
+HELPER uint64_t __mcc51_mulfull64(uint64_t x, uint64_t y, uint64_t *lo) {
+    union { uint64_t v; uint8_t b[8]; } a = {x}, c = {y};
+    union { uint8_t b[16]; uint64_t v[2]; } r = {{0}};
+    for (uint8_t i = 0; i < 8; ++i) {
+        if (!a.b[i]) continue; // its row adds nothing, and r.b[i + 8] is still 0
+        uint8_t carry = 0;
+        for (uint8_t j = 0; j < 8; ++j) {
+            uint16_t t = (uint16_t)((uint16_t)a.b[i] * c.b[j]) + r.b[i + j] + carry;
+            r.b[i + j] = (uint8_t)t;
+            carry = t >> 8;
+        }
+        r.b[i + 8] = carry;
+    }
+    *lo = r.v[0];
+    return r.v[1];
 }
 
 // Low 32 bits of a product from the 8x8 partial products that reach them.
