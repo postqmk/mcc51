@@ -1,4 +1,4 @@
 build/
-out/**/build/
 build-dev/
 __pycache__/
+out/
