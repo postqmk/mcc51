@@ -1322,6 +1322,7 @@ bool Backend::layout() {
             foldDeadCopies(fi.MF);
             useIncDec(fi.MF);
             compareInPlace(fi.MF);
+            combineDptrLoads(fi.MF);
             trackDptr(fi.MF);
             removeRedundantAccMoves(fi.MF);
         }

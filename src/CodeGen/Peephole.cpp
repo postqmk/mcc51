@@ -284,6 +284,37 @@ bool touchesDptr(const Inst &I) {
 
 } // namespace
 
+unsigned combineDptrLoads(Function &MF) {
+    auto half = [](const Inst &I, Phys p) {
+        return I.op == Op::MOV && I.a.isReg(p) && (I.b.kind == Operand::Imm || I.b.kind == Operand::ImmSym) &&
+               I.b.part < 2;
+    };
+    unsigned changed = 0;
+    for (Block &B : MF.blocks)
+        for (size_t i = 0; i + 1 < B.insts.size(); ++i) {
+            const Inst &x = B.insts[i], &y = B.insts[i + 1];
+            const Operand *lo, *hi;
+            if (half(x, DPL) && half(y, DPH)) lo = &x.b, hi = &y.b;
+            else if (half(x, DPH) && half(y, DPL)) lo = &y.b, hi = &x.b;
+            else continue;
+            Operand v;
+            if (lo->kind == Operand::Imm && hi->kind == Operand::Imm)
+                v = Operand::imm16((hi->value & 0xff) << 8 | (lo->value & 0xff));
+            else if (lo->kind == Operand::ImmSym && hi->kind == Operand::ImmSym && lo->sym == hi->sym &&
+                     lo->offset == hi->offset && lo->part == 0 && hi->part == 1)
+                v = Operand::immSym(lo->sym, lo->offset, 2);
+            else
+                continue;
+            Inst m(Op::MOV, Operand::of(Operand::Dptr), v);
+            m.defs = bit(DPL) | bit(DPH);
+            m.src = x.src;
+            B.insts[i] = m;
+            B.insts.erase(B.insts.begin() + long(i) + 1);
+            ++changed;
+        }
+    return changed;
+}
+
 unsigned foldDeadCopies(Function &MF) {
     if (MF.naked) return 0;
     for (const Block &B : MF.blocks)

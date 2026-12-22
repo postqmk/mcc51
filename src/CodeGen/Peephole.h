@@ -27,6 +27,12 @@ unsigned useIncDec(mir::Function &MF);
 // when A is dead afterwards on the fall-through path.
 unsigned compareInPlace(mir::Function &MF);
 
+// Adjacent "mov dpl,#lo" and "mov dph,#hi", in either order, become
+// "mov dptr,#hi:lo": 3 bytes and 2 cycles less. Also for the two bytes of
+// one symbol's address. Run after parallel copies are lowered; argument
+// moves for naked callees make most of these pairs.
+unsigned combineDptrLoads(mir::Function &MF);
+
 // Within a block, a "mov dptr,#E" that reloads DPTR's known value is
 // dropped, and one that loads the next address becomes "inc dptr".
 unsigned trackDptr(mir::Function &MF);
