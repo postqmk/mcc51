@@ -2,5 +2,3 @@
 .gitattributes export-ignore
 .github export-ignore
 AGENTS.md export-ignore
-docs/LOG.md export-ignore
-docs/PLAN.md export-ignore

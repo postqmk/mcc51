@@ -19,7 +19,7 @@ enum AddrSpace : unsigned {
     AS_PDATA = 26, // unsupported
 };
 
-// Generic pointer map (docs/PLAN.md):
+// Generic pointer map (docs/ABI.md, "Address spaces"):
 //   0x0000        null
 //   0x0001-0xBFFF CODE at the same address
 //   0xC000-0xFEFF XDATA at g - 0xC000 (0xC000 itself is one past CODE)

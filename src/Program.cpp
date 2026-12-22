@@ -1,4 +1,4 @@
-// Whole-program IR. See Program.h and docs/PLAN.md (M2).
+// Whole-program IR. See Program.h.
 #include "Program.h"
 #include "AsmText.h"
 #include "Intrinsics.h"

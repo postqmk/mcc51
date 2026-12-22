@@ -35,7 +35,7 @@ extern const char *const kDefaultPipeline;
 // this target, where a call costs little next to a duplicated body. A
 // negative threshold inlines only what the last-call-to-static bonus
 // covers, so a function is inlined only when that removes it. Sizes are
-// flat from -50 to -1000; see docs/LOG.md.
+// flat from -50 to -1000 on the RK87 firmware.
 constexpr int kDefaultInlineThreshold = -100;
 
 // Source position of an instruction or global, "file:line" or "<unknown>".
