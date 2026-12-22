@@ -2,10 +2,12 @@ import os
 import lit.formats
 
 config.name = "mcc51"
+# lit --param mcc51=PATH tests another mcc51, such as an installed one.
+config.mcc51 = os.path.abspath(lit_config.params.get("mcc51", config.mcc51))
 config.test_format = lit.formats.ShTest(execute_external=False)
 config.suffixes = [".c", ".test"]
 config.test_source_root = os.path.dirname(__file__)
-config.test_exec_root = os.path.join(os.path.dirname(config.mcc51), "tests")
+config.test_exec_root = config.exec_root
 config.excludes = ["Inputs", "run.py", "check.py", "progen.py", "widths.py", "checked.py", "lit.cfg.py", "lit.site.cfg.py.in", "CMakeLists.txt"]
 config.substitutions.append(("%mcc51", config.mcc51))
 config.substitutions.append(("%opt", os.path.join(config.llvm_tools_dir, "opt")))
