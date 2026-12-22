@@ -1489,11 +1489,25 @@ bool Backend::run() {
     if (!layout() || !checkAbsoluteXdata()) return false;
     if (opts.peephole) {
         std::vector<bool> hot = hotFunctions();
+        // Code that runs for a handler keeps its timing; elsewhere, threading
+        // only removes jumps.
+        std::vector<bool> handler(funcs.size(), false);
+        std::vector<int> work;
+        for (size_t i = 0; i < funcs.size(); ++i)
+            if (funcs[i].MF.interrupt) work.push_back(int(i));
+        while (!work.empty()) {
+            int f = work.back();
+            work.pop_back();
+            if (handler[f]) continue;
+            handler[f] = true;
+            work.insert(work.end(), funcs[f].callees.begin(), funcs[f].callees.end());
+        }
         for (size_t i = 0; i < funcs.size(); ++i) {
             FuncInfo &fi = funcs[i];
             convertTailCalls(fi.MF);
             inlineReturns(fi.MF);
             if (!hot[i]) mergeTails(fi.MF, [&](const mir::Inst &I) { return instSize(C, fi.MF, I); });
+            if (!handler[i]) threadJumps(fi.MF, [&](const mir::Inst &I) { return instSize(C, fi.MF, I); });
         }
     }
     if (!emitUnits() || C.errors) return false;

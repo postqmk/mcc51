@@ -3,6 +3,7 @@
 #include "CodeGen/RegAlloc.h"
 
 #include <map>
+#include <set>
 #include <optional>
 #include <llvm/ADT/BitVector.h>
 
@@ -721,6 +722,86 @@ unsigned trackDptr(Function &MF) {
             if (!reads && touchesDptr(I) && !isBranchOp(I.op)) cur.reset();
             if (I.op == Op::SJMP || I.op == Op::LJMP || I.op == Op::JMP || I.op == Op::JTAB) cur.reset();
         }
+    }
+    return changed;
+}
+
+unsigned threadJumps(Function &MF, const std::function<int(const Inst &)> &size) {
+    std::vector<int> blockOf;
+    for (size_t b = 0; b < MF.blocks.size(); ++b) {
+        int label = MF.blocks[b].label;
+        if (label >= int(blockOf.size())) blockOf.resize(label + 1, -1);
+        blockOf[label] = int(b);
+    }
+    // Estimated offset of each block, for the reach of short branches.
+    std::vector<int> offset(MF.blocks.size() + 1, 0);
+    for (size_t b = 0; b < MF.blocks.size(); ++b) {
+        offset[b + 1] = offset[b];
+        for (const Inst &I : MF.blocks[b].insts) offset[b + 1] += size(I);
+    }
+    auto known = [&](int label) { return label >= 0 && label < int(blockOf.size()) && blockOf[label] >= 0; };
+    // Where control arriving at a label ends up first doing work: past
+    // empty blocks it falls through and jumps it takes.
+    auto resolve = [&](int label) {
+        int result = label;
+        for (int hops = 0; hops < 16; ++hops) {
+            if (!known(result)) return label;
+            const Inst *first = nullptr;
+            for (size_t b = size_t(blockOf[result]); b < MF.blocks.size() && !first; ++b)
+                for (const Inst &I : MF.blocks[b].insts)
+                    if (I.op != Op::LABEL) {
+                        first = &I;
+                        break;
+                    }
+            if (!first || !(first->op == Op::SJMP || first->op == Op::LJMP) || first->a.kind != Operand::Label)
+                return result;
+            if (first->a.value == result) return label; // a loop of jumps
+            result = first->a.value;
+        }
+        return label;
+    };
+    unsigned changed = 0;
+    for (size_t b = 0; b < MF.blocks.size(); ++b)
+        for (Inst &I : MF.blocks[b].insts) {
+            Operand *t = I.c.kind == Operand::Label ? &I.c : I.b.kind == Operand::Label ? &I.b : I.a.kind == Operand::Label ? &I.a : nullptr;
+            if (!t || I.op == Op::LABEL || I.op == Op::JTAB) continue;
+            int to = resolve(t->value);
+            if (to == t->value) continue;
+            // A conditional branch out of reach would grow into a long form.
+            bool conditional = I.op != Op::SJMP && I.op != Op::LJMP;
+            if (conditional && std::abs(offset[size_t(blockOf[to])] - offset[b]) > 100) continue;
+            t->value = to;
+            ++changed;
+        }
+    if (!changed) return 0;
+    // Drop jump-only blocks that nothing reaches any more.
+    std::set<int> referenced;
+    for (const Block &B : MF.blocks)
+        for (const Inst &I : B.insts) {
+            if (I.op == Op::JTAB)
+                for (const Operand &o : I.srcs) referenced.insert(o.value);
+            else if (I.op != Op::LABEL)
+                for (const Operand *o : {&I.a, &I.b, &I.c})
+                    if (o->kind == Operand::Label) referenced.insert(o->value);
+        }
+    for (size_t b = 1; b < MF.blocks.size(); ++b) {
+        Block &B = MF.blocks[b];
+        auto first = std::find_if(B.insts.begin(), B.insts.end(), [](const Inst &I) { return I.op != Op::LABEL; });
+        if (first == B.insts.end() || !(first->op == Op::SJMP || first->op == Op::LJMP) || std::next(first) != B.insts.end())
+            continue;
+        if (referenced.count(B.label)) continue;
+        bool labelsReferenced = false;
+        for (const Inst &I : B.insts)
+            if (I.op == Op::LABEL && referenced.count(I.a.value)) labelsReferenced = true;
+        if (labelsReferenced) continue;
+        // Reached by falling in from the previous block?
+        const Block &P = MF.blocks[b - 1];
+        auto last = std::find_if(P.insts.rbegin(), P.insts.rend(), [](const Inst &I) { return I.op != Op::LABEL; });
+        bool fallsIn = last == P.insts.rend() ||
+                       !(last->op == Op::SJMP || last->op == Op::LJMP || last->op == Op::RET || last->op == Op::RETI ||
+                         last->op == Op::JMP || last->op == Op::JTAB);
+        if (fallsIn) continue;
+        B.insts.erase(first);
     }
     return changed;
 }

@@ -57,6 +57,13 @@ unsigned mergeTails(mir::Function &MF, const std::function<int(const mir::Inst &
 // whose outermost loop is the program's event loop.
 unsigned hotLoopDepth(const mir::Function &MF);
 
+// Retarget each branch to where its target leads through empty blocks and
+// unconditional jumps, unless a conditional branch would leave the reach
+// of its short form (size gives an instruction's bytes), and drop jump-only
+// blocks nothing reaches any more. Run on final code, and not on handlers
+// or anything they call, whose timing is left alone.
+unsigned threadJumps(mir::Function &MF, const std::function<int(const mir::Inst &)> &size);
+
 // Replace a jump to a block that only returns with the return itself.
 // Same restrictions and timing as convertTailCalls.
 unsigned inlineReturns(mir::Function &MF);
