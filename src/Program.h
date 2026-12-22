@@ -2,6 +2,8 @@
 // and optimize. The code generator consumes the resulting module.
 #pragma once
 
+#include "Target.h"
+
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 
@@ -85,6 +87,9 @@ public:
     // Check IR validity. With final, also check that the module uses only
     // constructs the backend supports and that every reference resolves.
     bool verify(bool final);
+    // The CPU profile code is generated for; its registers become the
+    // compiler's (see verify).
+    void setCpu(const CpuProfile *cpu) { cpu_ = cpu; }
     llvm::Module &module() { return *module_; }
     const std::vector<UnitRecord> &units() const { return units_; }
     unsigned errors() const { return errors_; }
@@ -99,6 +104,7 @@ private:
     llvm::LLVMContext &ctx_;
     std::unique_ptr<llvm::Module> module_;
     unsigned errors_ = 0;
+    const CpuProfile *cpu_ = &kCpuProfiles[0];
     std::set<std::string> reported_;
     std::string runtimeDir_, runtimeUnitDir_;
     std::set<std::string> linkedRuntime_;

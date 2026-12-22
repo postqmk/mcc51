@@ -31,6 +31,7 @@ int usage() {
               "                  [--stop-after link|ir] [--keep-function NAME]... [--inline-function NAME]...\n"
               "                  [--inline-threshold N]\n"
               "                  [--no-peephole] [--no-promote-data] [--no-paged-jumps] [--demote-all] [-v]\n"
+              "                  [-mcpu=8051|sh68f90]\n"
               "                  unit.bc... -o firmware.hex\n";
     return 2;
 }
@@ -68,7 +69,8 @@ void removeStaleModules(const Program &program, const BackendResult &result) {
 // <output base>.mcc51.json: the proof that mcc51 generated every unit. It
 // lists each bitcode module with the frontend that stamped it and every
 // module sdld received, all of them assembly written by this backend.
-bool writeStamp(const std::string &output, const Program &program, const BackendResult &result) {
+bool writeStamp(const std::string &output, const Program &program, const BackendResult &result,
+                const CpuProfile &cpu) {
     std::string base = output;
     if (StringRef(base).ends_with(".hex")) base.resize(base.size() - 4);
     json::Array units, modules;
@@ -94,6 +96,7 @@ bool writeStamp(const std::string &output, const Program &program, const Backend
                                       {"size", d.size}});
     json::Object stamp{{"compiler", "mcc51 " MCC51_VERSION " (LLVM " MCC51_LLVM_VERSION ")"},
                        {"output", output},
+                       {"cpu", cpu.name},
                        {"sha256", fileSha256(output)},
                        {"units", std::move(units)},
                        {"linked", std::move(modules)},
@@ -127,6 +130,7 @@ int linkMain(int argc, char **argv) {
     std::string sdld = toolPath("sdld", "MCC51_SDLD", MCC51_SDLD);
     std::string inlineThreshold = std::to_string(kDefaultInlineThreshold);
     bool peephole = true, promoteData = true, pagedJumps = true, demoteAll = false;
+    const CpuProfile *cpu = &kCpuProfiles[0]; // -mcpu
     unsigned long codeSize = 0xc000, xramSize = 0x1000;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -171,6 +175,14 @@ int linkMain(int argc, char **argv) {
             demoteAll = true;
         } else if (a == "-v") {
             opts.verbose = true;
+        } else if (StringRef(a).starts_with("-mcpu=")) {
+            cpu = findCpu(a.substr(6));
+            if (!cpu) {
+                errs() << "mcc51 link: unknown CPU '" << a.substr(6) << "'; known:";
+                for (const CpuProfile &p : kCpuProfiles) errs() << " " << p.name;
+                errs() << "\n";
+                return 2;
+            }
         } else if (a[0] == '-') {
             errs() << "mcc51 link: unsupported option " << a << "\n";
             return 2;
@@ -187,6 +199,7 @@ int linkMain(int argc, char **argv) {
 
     LLVMContext ctx;
     Program program(ctx);
+    program.setCpu(cpu);
     if (!program.load(opts)) return 1;
     program.internalize();
     program.prepare();
@@ -217,10 +230,11 @@ int linkMain(int argc, char **argv) {
     bopts.pagedJumps = pagedJumps;
     bopts.promoteData = promoteData;
     bopts.demoteAll = demoteAll;
+    bopts.cpu = cpu;
     BackendResult result;
     if (!generateProgram(program.module(), bopts, &result)) return 1;
     removeStaleModules(program, result);
-    return writeStamp(output, program, result) ? 0 : 1;
+    return writeStamp(output, program, result, *cpu) ? 0 : 1;
 }
 
 } // namespace mcc51

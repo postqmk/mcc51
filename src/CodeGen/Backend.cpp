@@ -100,13 +100,17 @@ struct FuncInfo {
     int root = -1;
     unsigned ownStack = 0;
     unsigned depth = 0;
-    mir::PhysMask special = 0; // A, B, DPL, DPH and CY (for all of PSW) it or its calls may change
+    mir::PhysMask special = 0; // A, B, DPL, DPH and CY (for all of PSW) it or its calls may change,
+                               // and the extension state bits below
     unsigned frameOffset = 0, xframeOffset = 0;
 };
 
 class Backend {
 public:
-    Backend(Module &M, const BackendOptions &opts) : M(M), opts(opts), C(M) { C.quiet = opts.quiet; }
+    Backend(Module &M, const BackendOptions &opts) : M(M), opts(opts), C(M) {
+        C.quiet = opts.quiet;
+        C.cpu = opts.cpu;
+    }
     bool run();
     // Everything up to and including the IRAM layout.
     bool layout();
@@ -660,6 +664,13 @@ std::vector<int> Backend::topoOrder() {
     return order;
 }
 
+// SH68F90 state beyond the registers, as bits of FuncInfo::special: a
+// write to INSCON, a write to DPL1 or DPH1, and code that needs INSCON
+// clear (instructions using DPTR, MUL and DIV). Assembly may use DPTR, but
+// by the ABI leaves INSCON clear where interrupts may occur and DPTR1 alone.
+constexpr mir::PhysMask kWritesInscon = mir::PhysMask(1) << 24, kWritesDptr1 = mir::PhysMask(1) << 25,
+                        kNeedsPlain = mir::PhysMask(1) << 26;
+
 // The special registers each function may change, itself or through its
 // calls: A, B, DPL, DPH, and CY standing for all of PSW. A change of A
 // changes the parity flag, so it counts as a change of PSW too. Interrupt
@@ -667,6 +678,7 @@ std::vector<int> Backend::topoOrder() {
 void Backend::computeRegUse() {
     using namespace mcc51::mir;
     constexpr PhysMask kSpecial = bit(A) | bit(B) | bit(DPL) | bit(DPH) | bit(CY);
+    constexpr PhysMask kUnknown = kSpecial | kNeedsPlain;
     std::map<int, const GlobalPlace *> places;
     for (const auto &[GV, p] : C.globals) places[p.sym] = &p;
     std::map<int, int> bySym;
@@ -679,6 +691,8 @@ void Backend::computeRegUse() {
         case 0x83: return bit(DPH);
         case 0xd0: return bit(CY);
         case 0x81: return kSpecial; // SP
+        case kSfrDpl1: case kSfrDph1: return kWritesDptr1;
+        case kSfrInscon: return kWritesInscon;
         default: return 0;
         }
     };
@@ -709,17 +723,17 @@ void Backend::computeRegUse() {
         const mir::Function &MF = fi.MF;
         calls[f].insert(fi.callees.begin(), fi.callees.end());
         PhysMask m = 0;
-        if (MF.naked) m = kSpecial;
+        if (MF.naked) m = kUnknown;
         if (MF.critical) m |= bit(CY); // the epilogue leaves EA in C
         for (auto &Blk : MF.blocks)
             for (auto &I : Blk.insts) {
                 switch (I.op) {
                 case Op::ASM: case Op::TEXT: case Op::JTAB:
-                    m |= kSpecial;
+                    m |= kUnknown;
                     continue;
                 case Op::LCALL: case Op::LJMP:
                     if (I.a.kind != Operand::Func) {
-                        if (I.op == Op::LCALL) m |= kSpecial;
+                        if (I.op == Op::LCALL) m |= kUnknown;
                         continue;
                     }
                     if (auto it = bySym.find(I.a.sym); it != bySym.end()) {
@@ -729,12 +743,13 @@ void Backend::computeRegUse() {
                     // Assembly helpers: __mcc51_icall changes A, then its
                     // targets, which are among the callees, run.
                     m |= C.sym(I.a.sym) == "__mcc51_icall" ? bit(A) | bit(CY) : I.defs & kSpecial;
+                    m |= kNeedsPlain; // helpers use DPTR and MUL
                     continue;
                 case Op::ADD: case Op::ADDC: case Op::SUBB: case Op::CJNE: case Op::DA:
                     m |= bit(CY);
                     break;
                 case Op::MUL: case Op::DIV:
-                    m |= bit(A) | bit(B) | bit(CY);
+                    m |= bit(A) | bit(B) | bit(CY) | kNeedsPlain;
                     break;
                 case Op::MOVC: case Op::RL: case Op::RR: case Op::RLC: case Op::RRC: case Op::SWAP:
                     m |= bit(A) | bit(CY);
@@ -742,6 +757,9 @@ void Backend::computeRegUse() {
                 default: break;
                 }
                 m |= I.defs & kSpecial;
+                for (const Operand *o : {&I.a, &I.b, &I.c})
+                    if (o->kind == Operand::IndDptr || o->kind == Operand::AtADptr || o->kind == Operand::Dptr)
+                        m |= kNeedsPlain;
                 for (const Operand &o : I.dsts) m |= written(o);
                 Roles r = roles(I);
                 if (r.aDef) m |= written(I.a);
@@ -761,6 +779,8 @@ void Backend::computeRegUse() {
 }
 
 void Backend::insertFrameCode() {
+    bool anyInscon = false; // some code changes INSCON, so handlers may meet DPS set
+    for (const FuncInfo &fi : funcs) anyInscon |= (fi.special & kWritesInscon) != 0;
     for (FuncInfo &fi : funcs) {
         mir::Function &MF = fi.MF;
         if (MF.naked) continue;
@@ -772,6 +792,20 @@ void Backend::insertFrameCode() {
             PhysMask regs = MF.bank ? 0 : MF.clobbers & kAllR;
             PhysMask save = fi.special;
             if (MF.bank || regs) save |= bit(CY); // selecting the bank writes PSW
+            // Code that may run with DPS set: the handler clears INSCON
+            // first, so that DPL and DPH below are those of DPTR0 however
+            // the core decodes them, and restores it last.
+            if (anyInscon && (save & kNeedsPlain)) {
+                pro += "\tpush\t" + hex(kSfrInscon, 2) + "\n\tmov\t" + hex(kSfrInscon, 2) + ",#0x00\n";
+                epi = "\tpop\t" + hex(kSfrInscon, 2) + "\n";
+                fi.ownStack += 1;
+            }
+            if (save & kWritesDptr1)
+                for (unsigned r : {kSfrDpl1, kSfrDph1}) {
+                    pro += "\tpush\t" + hex(r, 2) + "\n";
+                    epi = "\tpop\t" + hex(r, 2) + "\n" + epi;
+                    fi.ownStack += 1;
+                }
             static const std::pair<Phys, const char *> kSaved[] = {
                 {A, "acc"}, {B, "b"}, {DPL, "dpl"}, {DPH, "dph"}, {CY, "psw"}};
             for (auto [p, name] : kSaved)
@@ -1112,6 +1146,9 @@ bool Backend::emitProgramModule() {
 
     os << "__mcc51_start:\n";
     os << "\tmov\tsp,#" << hex(stackStart - 1, 2) << "\n";
+    // Code for the profile expects INSCON in its reset state, whatever
+    // started the application left there.
+    if (C.cpu->dualDptr) os << "\tmov\t" << hex(kSfrInscon, 2) << ",#0x00\n";
     // Clear internal RAM above R0, then XSEG; copy XINIT to XISEG.
     os << "\tmov\tr0,#0xff\n\tclr\ta\n00001$:\n\tmov\t@r0,a\n\tdjnz\tr0,00001$\n";
     os << R"(	mov	dptr,#s_XSEG

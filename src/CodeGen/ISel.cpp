@@ -1459,9 +1459,12 @@ constexpr uint64_t kCopyUnroll = 8;
 // A counted loop that fills XRAM at d with value, or copies to it from
 // XRAM or code at src, one byte at a time in ascending order. The pointers
 // stay in registers between iterations and pass through DPTR in turn; a
-// fill keeps its pointer in DPTR and the value in A. The count runs down
-// in one byte, or two for more than 256 bytes. False if the address
-// spaces need another form.
+// fill keeps its pointer in DPTR and the value in A. With a second data
+// pointer (CpuProfile::dualDptr), a copy keeps the source in DPTR and the
+// destination in DPTR1, selected only around the store: interrupt handlers
+// that use DPTR save INSCON and clear it (Backend::insertFrameCode). The
+// count runs down in one byte, or two for more than 256 bytes. False if
+// the address spaces need another form.
 bool Selector::copyLoop(Addr &d, Addr *src, uint64_t n, Value *value) {
     auto xram = [](const Addr &a) { return a.mode == Addr::XramConst || a.mode == Addr::XramPtr; };
     auto code = [](const Addr &a) { return a.mode == Addr::CodeConst || a.mode == Addr::CodePtr; };
@@ -1488,16 +1491,55 @@ bool Selector::copyLoop(Addr &d, Addr *src, uint64_t n, Value *value) {
     unsigned low = unsigned(n & 0xff), high = unsigned(n >> 8) + (low ? 1 : 0);
     Operand clo = Operand::vreg(MF.newVReg()), chi;
     int loop = newLabel();
-    if (!src) {
-        setDptr(d);
-        Operand v = byteOf(value, 0);
-        if (v.kind == Operand::Imm && (v.value & 0xff) == 0) emit(Op::CLR, Operand::reg(A));
-        else movA(v);
+    auto counter = [&] {
         emit(Op::MOV, clo, Operand::imm(int(low)));
         if (n > 256) {
             chi = Operand::vreg(MF.newVReg());
             emit(Op::MOV, chi, Operand::imm(int(high)));
         }
+    };
+    auto load = [&] {
+        if (code(*src)) {
+            emit(Op::CLR, Operand::reg(A));
+            emit(Op::MOVC, Operand::reg(A), Operand::of(Operand::AtADptr));
+        } else {
+            emit(Op::MOVX, Operand::reg(A), Operand::of(Operand::IndDptr));
+        }
+    };
+    if (src && C.cpu->dualDptr) {
+        // DPL1 and DPH1 are written directly while DPS is clear.
+        Operand dpl1 = Operand::dir(int(kSfrDpl1)), dph1 = Operand::dir(int(kSfrDph1));
+        Operand inscon = Operand::dir(int(kSfrInscon));
+        if ((d.mode == Addr::XramConst) && d.base.kind == Operand::ImmSym) {
+            emit(Op::MOV, dpl1, Operand::immSym(d.base.sym, d.base.offset, 0));
+            emit(Op::MOV, dph1, Operand::immSym(d.base.sym, d.base.offset, 1));
+        } else if (d.mode == Addr::XramConst) {
+            emit(Op::MOV, dpl1, Operand::imm(d.base.value & 0xff));
+            emit(Op::MOV, dph1, Operand::imm((d.base.value >> 8) & 0xff));
+        } else if (!d.symIndex && !d.genericXram) {
+            emit(Op::MOV, dpl1, d.lo);
+            emit(Op::MOV, dph1, d.hi);
+        } else {
+            setDptr(d);
+            emit(Op::MOV, dpl1, Operand::reg(DPL));
+            emit(Op::MOV, dph1, Operand::reg(DPH));
+        }
+        setDptr(*src);
+        counter();
+        jump(loop);
+        startBlock(loop);
+        load();
+        emit(Op::INC, Operand::of(Operand::Dptr));
+        emit(Op::INC, inscon); // DPS: 0 to 1, the other bits are clear
+        emit(Op::MOVX, Operand::of(Operand::IndDptr), Operand::reg(A));
+        emit(Op::INC, Operand::of(Operand::Dptr));
+        emit(Op::DEC, inscon);
+    } else if (!src) {
+        setDptr(d);
+        Operand v = byteOf(value, 0);
+        if (v.kind == Operand::Imm && (v.value & 0xff) == 0) emit(Op::CLR, Operand::reg(A));
+        else movA(v);
+        counter();
         jump(loop);
         startBlock(loop);
         emit(Op::MOVX, Operand::of(Operand::IndDptr), Operand::reg(A));
@@ -1505,21 +1547,12 @@ bool Selector::copyLoop(Addr &d, Addr *src, uint64_t n, Value *value) {
     } else {
         auto [slo, shi] = pointer(*src);
         auto [dlo, dhi] = pointer(d);
-        emit(Op::MOV, clo, Operand::imm(int(low)));
-        if (n > 256) {
-            chi = Operand::vreg(MF.newVReg());
-            emit(Op::MOV, chi, Operand::imm(int(high)));
-        }
+        counter();
         jump(loop);
         startBlock(loop);
         emit(Op::MOV, Operand::reg(DPL), slo);
         emit(Op::MOV, Operand::reg(DPH), shi);
-        if (code(*src)) {
-            emit(Op::CLR, Operand::reg(A));
-            emit(Op::MOVC, Operand::reg(A), Operand::of(Operand::AtADptr));
-        } else {
-            emit(Op::MOVX, Operand::reg(A), Operand::of(Operand::IndDptr));
-        }
+        load();
         emit(Op::INC, Operand::of(Operand::Dptr));
         emit(Op::MOV, slo, Operand::reg(DPL));
         emit(Op::MOV, shi, Operand::reg(DPH));

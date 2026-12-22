@@ -33,6 +33,7 @@ public:
 
     llvm::Module &M;
     const llvm::DataLayout &DL;
+    const CpuProfile *cpu = &kCpuProfiles[0]; // extensions code may use
 
     int intern(llvm::StringRef s);
     const std::string &sym(int i) const { return syms_[i]; }

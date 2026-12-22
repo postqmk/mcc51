@@ -1,5 +1,6 @@
 // Post-allocation clean-ups on mcc51 machine IR. See Peephole.h.
 #include "CodeGen/Peephole.h"
+#include "Target.h"
 #include "CodeGen/RegAlloc.h"
 
 #include <map>
@@ -280,6 +281,8 @@ bool touchesDptr(const Inst &I) {
     for (const Operand *o : {&I.a, &I.b, &I.c}) {
         if (o->isReg(DPL) || o->isReg(DPH)) return true;
         if (o->kind == Operand::IndDptr || o->kind == Operand::AtADptr || o->kind == Operand::Dptr) return true;
+        // INSCON selects which pointer DPTR names (CpuProfile::dualDptr).
+        if (o->kind == Operand::Dir && o->value == int(kSfrInscon)) return true;
     }
     return false;
 }

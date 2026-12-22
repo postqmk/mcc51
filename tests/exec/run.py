@@ -18,8 +18,17 @@ set error memory off
 set error stack off
 set opt selfjump_stop 0
 set hw simif xram 0x7654
-step {limit} vclk
+{extra}step {limit} vclk
 quit
+"""
+
+# The SH68F90's second data pointer (DPL1 0x84, DPH1 0x85, selected by
+# INSCON 0x86 bit 0), for images linked with -mcpu=sh68f90. s51 models it
+# as its "multi DPTR, SFR style"; the selector is set last.
+DUAL_DPTR = """expression cpu_mask_mdps=1
+expression cpu_aof_mdps1l=0x84
+expression cpu_aof_mdps1h=0x85
+expression cpu_aof_mdps=0x86
 """
 
 
@@ -55,11 +64,11 @@ def build_sdcc(args, work):
     return ihx
 
 
-def simulate(s51, image, limit=400000000):
+def simulate(s51, image, limit=400000000, extra=""):
     """Run an image for up to limit cycles. Returns what it printed and why it
     stopped, or None and the log."""
     r = subprocess.run([s51, "-t32", "-S", "in=/dev/null,out=/dev/null", image],
-                       input=SIM_COMMANDS.format(limit=limit), capture_output=True, text=True, errors="replace", timeout=120)
+                       input=SIM_COMMANDS.format(limit=limit, extra=extra), capture_output=True, text=True, errors="replace", timeout=120)
     log = r.stdout
     m = re.search(r"words read from [^\n]*\n", log)
     stop = log.rfind("\nStop at 0x")
@@ -84,7 +93,8 @@ def main():
         work = args.keep or tmp
         os.makedirs(work, exist_ok=True)
         image = (build_mcc51 if args.cc == "mcc51" else build_sdcc)(args, work)
-        out, reason = simulate(args.s51, image)
+        extra = DUAL_DPTR if args.cc == "mcc51" and "-mcpu=sh68f90" in args.link else ""
+        out, reason = simulate(args.s51, image, extra=extra)
     if out is None:
         sys.stderr.write(reason)
         print("RUN: simulator did not stop")

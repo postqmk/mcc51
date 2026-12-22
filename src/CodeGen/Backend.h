@@ -3,6 +3,8 @@
 
 #include <llvm/IR/Module.h>
 
+#include "Target.h"
+
 #include <set>
 #include <string>
 #include <vector>
@@ -27,6 +29,7 @@ struct BackendOptions {
     std::set<std::string> demote;
     bool demoteAll = false;
     bool quiet = false;            // trial runs: count errors without printing
+    const CpuProfile *cpu = &kCpuProfiles[0];
 };
 
 // What was assembled and handed to sdld, program module first.

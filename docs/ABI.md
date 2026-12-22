@@ -181,9 +181,43 @@ nor the bits of PSW, ACC or B through `__sbit`. The verifier reports each
 such access (`tests/link/compiler-sfr.c`). Inline assembly may use them
 under its own contract.
 
+## CPU profiles
+
+`mcc51 link -mcpu=NAME` chooses the instruction-set extensions that code
+generation may use. The profile applies at link, where machine code is
+generated, so bitcode is the same for every profile. The build record
+names it. Unknown names are rejected. `src/Target.h` holds the profiles.
+
+| Profile | Extensions |
+| --- | --- |
+| `8051` (default) | None. Standard SFRs only. |
+| `sh68f90` | DPTR1 (`DPL1` 0x84, `DPH1` 0x85), selected by `INSCON.DPS` (0x86 bit 0) |
+
+Under `sh68f90`:
+
+- **INSCON is 0** wherever interrupts may occur, except inside a copy loop,
+  which sets `DPS` only around each store (`inc 0x86`, `movx @dptr,a`,
+  `inc dptr`, `dec 0x86`). The startup code clears it, whatever started the
+  application left there.
+- **Direct accesses** to DPL, DPH, DPL1 and DPH1 happen only while `DPS` is
+  clear. The manual does not say which pointer 0x82 and 0x83 reach while it
+  is set.
+- **Handlers** that use DPTR, `MUL` or `DIV`, themselves or through calls,
+  push INSCON and clear it before any other save, and pop it last, if any
+  code in the program writes INSCON. Handlers that write DPL1 or DPH1 save
+  them. The interrupted copy resumes intact (`tests/exec/dual-dptr.c`).
+- **Assembly** keeps INSCON at 0 wherever interrupts may occur and leaves
+  DPL1 and DPH1 alone. Naked handlers get no saves: one that uses DPTR
+  must clear INSCON itself.
+- **Not used yet:** 16-bit `MUL` and `DIV` (`INSCON` bits 2 and 3, `AUXC`
+  0xF1) and `XPAGE` (0xF7). Under both profiles code expects these in their
+  reset state.
+
 ## Interrupts and critical sections
 
 - `__interrupt(n)` places an `ljmp` at vector `0x03 + 8n`.
+- Under `-mcpu=sh68f90`, the prologue may first save and clear INSCON and
+  save DPL1 and DPH1 (see [CPU profiles](#cpu-profiles)).
 - The prologue pushes those of ACC, B, DPL, DPH and PSW that the handler
   or anything it calls may change. A change of ACC also changes PSW's
   parity flag. Inline assembly, an unknown call target or a naked callee
@@ -212,7 +246,8 @@ under its own contract.
 The program module `<output>_crt0.asm` does the following:
 
 1. Holds the vectors at 0.
-2. Sets SP above the worst-case stack base and clears IRAM.
+2. Sets SP above the worst-case stack base and clears IRAM. Under
+   `-mcpu=sh68f90` it clears INSCON after setting SP.
 3. Zeroes XSEG.
 4. Copies XINIT to XISEG.
 5. Stores the initial values of `__data` and `__idata` objects, through
@@ -237,6 +272,7 @@ assumes that it reads and writes memory.
 `mcc51 link` refuses unstamped bitcode. After linking, it writes
 `<output>.mcc51.json` with:
 
+- `cpu`: the CPU profile (see [CPU profiles](#cpu-profiles));
 - the hash of every unit and runtime module, and its producer;
 - every module sdld received;
 - the IRAM layout (frames, stack start, worst-case stack) and the XRAM

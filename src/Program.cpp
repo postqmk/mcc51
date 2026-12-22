@@ -1049,9 +1049,13 @@ void Program::recognizeCopyLoops() {
 }
 
 // SFRs that generated code uses as scratch or for its stack and banks.
-// Reading SP is allowed, for stack measurements.
-static const char *compilerSfr(unsigned as, unsigned addr, bool store) {
+// Reading SP is allowed, for stack measurements. With a second data
+// pointer, its registers and INSCON are the compiler's too.
+static const char *compilerSfr(unsigned as, unsigned addr, bool store, const CpuProfile &cpu) {
     if (as == AS_SFR) {
+        if (cpu.dualDptr && addr == kSfrDpl1) return "DPL1";
+        if (cpu.dualDptr && addr == kSfrDph1) return "DPH1";
+        if (cpu.dualDptr && addr == kSfrInscon) return "INSCON";
         switch (addr) {
         case 0x81: return store ? "SP" : nullptr;
         case 0x82: return "DPL";
@@ -1111,7 +1115,7 @@ bool Program::verify(bool final) {
                 else if (auto *GV = dyn_cast<GlobalVariable>(P->stripPointerCasts()); GV && (as == AS_SFR || as == AS_BIT))
                     if (MDNode *at = GV->getMetadata(kMDAt)) {
                         auto addr = mdconst::extract<ConstantInt>(at->getOperand(0))->getZExtValue();
-                        if (const char *r = compilerSfr(as, unsigned(addr), store))
+                        if (const char *r = compilerSfr(as, unsigned(addr), store, *cpu_))
                             error(where(I), std::string(r) + " belongs to the compiler; C code may not " +
                                                 (store ? "write" : "read") + " it");
                     }

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 
 namespace mcc51 {
 
@@ -45,6 +46,29 @@ inline const char *addrSpaceName(unsigned as) {
 inline bool isKnownAddrSpace(unsigned as) {
     return as == AS_GENERIC || as == AS_PROGRAM || (as >= AS_XDATA && as <= AS_BIT);
 }
+
+// CPU profiles, chosen at link (mcc51 link -mcpu=NAME), where machine code
+// is generated: the instruction-set extensions code generation may use.
+// Bitcode is the same for every profile. See docs/ABI.md, "CPU profiles".
+struct CpuProfile {
+    const char *name;
+    // DPTR1 (DPL1 0x84, DPH1 0x85), which instructions using DPTR take
+    // while INSCON.DPS (0x86 bit 0) is set. Copies keep source and
+    // destination in separate pointers (Selector::copyLoop).
+    bool dualDptr;
+};
+inline constexpr CpuProfile kCpuProfiles[] = {
+    {"8051", false},   // any MCS-51 core: standard SFRs only
+    {"sh68f90", true}, // Sino Wealth SH68F90 (manual CV1.0, 7.1.2)
+};
+inline const CpuProfile *findCpu(std::string_view name) {
+    for (const CpuProfile &p : kCpuProfiles)
+        if (name == p.name) return &p;
+    return nullptr;
+}
+// SH68F90 extension registers. INSCON is 0 after reset: one data pointer,
+// 8-bit MUL and DIV.
+constexpr unsigned kSfrDpl1 = 0x84, kSfrDph1 = 0x85, kSfrInscon = 0x86;
 
 // Metadata and attribute names attached during unit normalization.
 constexpr const char *kMDUnit = "mcc51.unit";       // !{!"quantum/keyboard"}
