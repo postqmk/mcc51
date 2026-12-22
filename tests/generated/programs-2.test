@@ -1,6 +1,6 @@
 Random programs against the model in progen.py.
 The check-generated target runs 4,000.
 
-RUN: python3 %S/check.py %tools -j 2 13-24 | FileCheck %s
+RUN: python3 %S/check.py %tools -j 2 --modes release,reduced,nopeep 13-24 | FileCheck %s
 CHECK-NOT: FAIL
 CHECK: all generated programs agree with the model

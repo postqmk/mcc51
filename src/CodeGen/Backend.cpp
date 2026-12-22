@@ -117,6 +117,11 @@ public:
     };
     const std::vector<Promotable> &promotable() const { return promotable_; }
     unsigned directFree() const { return frameEnd < kDirectEnd ? kDirectEnd - frameEnd : 0; }
+    // After a layout whose static frames did not fit: the function with the
+    // largest frame on the calls that make a context large, other than
+    // those in done, by the name it had before interrupt cloning. Empty if
+    // there is none.
+    std::string demotionCandidate(const std::set<std::string> &done) const;
 
 private:
     Module &M;
@@ -134,6 +139,9 @@ private:
     std::map<std::string, std::map<std::string, unsigned>> unitEquates; // C names, per unit
     std::vector<std::pair<unsigned, std::string>> iramInit; // address, byte expression
     unsigned frameBase = 0, frameEnd = 0, stackStart = 0, stackNeed = 0, xovlSize = 0;
+    // For each context whose frames did not fit: its deepest calls, from the
+    // root, with the bytes of each frame.
+    std::vector<std::vector<std::pair<int, unsigned>>> overflow_;
     std::vector<std::string> asmFiles;
     // Per unit assembly file: 1-based line of each call or long jump site.
     std::map<std::string, std::map<int, std::pair<std::string, int>>> siteLines;
@@ -792,8 +800,32 @@ bool Backend::layoutFrames() {
     frameEnd = next;
     xovlSize = xnext;
     if (frameEnd > kDirectEnd) {
+        std::string demoted;
+        for (const std::string &n : opts.demote) demoted += (demoted.empty() ? "" : ", ") + n;
         C.error("mcc51", "static frames need " + std::to_string(frameEnd - frameBase) + " bytes from " +
-                             hex(frameBase, 2) + ", past the direct RAM limit 0x80");
+                             hex(frameBase, 2) + ", past the direct RAM limit 0x80" +
+                             (demoted.empty() ? "" : ", with the values of " + demoted + " in XRAM frames"));
+        // Name the calls that make each context this large: from the
+        // deepest frame end back through the caller that placed it.
+        auto end = [&](int f) { return funcs[f].frameOffset + funcs[f].MF.numSlots + funcs[f].MF.overflowArgs; };
+        for (int r : roots) {
+            int f = -1;
+            for (int g : order)
+                if (funcs[g].root == r && (f < 0 || end(g) > end(f))) f = g;
+            if (f < 0 || !end(f)) continue;
+            std::vector<std::pair<int, unsigned>> chain;
+            for (int g = f; g >= 0;) {
+                chain.insert(chain.begin(), {g, end(g) - funcs[g].frameOffset});
+                int up = -1;
+                for (int c : funcs[g].callers)
+                    if (funcs[g].frameOffset && end(c) == funcs[g].frameOffset) up = c;
+                g = up;
+            }
+            std::string text;
+            for (auto [g, n] : chain) text += " " + funcs[g].F->getName().str() + " (" + std::to_string(n) + ")";
+            C.error("mcc51", "  " + std::to_string(end(f)) + " bytes for " + funcs[r].F->getName().str() + ":" + text);
+            overflow_.push_back(std::move(chain));
+        }
         ok = false;
     }
     for (FuncInfo &fi : funcs) {
@@ -1260,8 +1292,22 @@ bool Backend::relaxPagedSites() {
     }
 }
 
+std::string Backend::demotionCandidate(const std::set<std::string> &done) const {
+    std::string best;
+    unsigned most = 0;
+    for (const auto &chain : overflow_)
+        for (auto [g, n] : chain) {
+            std::string name = cloneOrigin(funcs[g].F->getName().str());
+            if (n > most && !done.count(name) && !funcs[g].F->hasFnAttribute(Attribute::Naked)) {
+                best = name;
+                most = n;
+            }
+        }
+    return best;
+}
+
 bool Backend::layout() {
-    if (!prepareForCodeGen(M)) return false;
+    if (!prepareForCodeGen(M, opts.demote, opts.demoteAll)) return false;
     if (!placeGlobals()) return false;
     if (!selectAll()) return false;
     for (FuncInfo &fi : funcs) {
@@ -1311,12 +1357,9 @@ bool Backend::run() {
 // temporaries, so frames usually shrink: while a trial layout with the
 // choice leaves room, more objects are added. A failing trial drops the
 // last object added.
-static void choosePromotions(Module &M, BackendOptions &opts) {
+static void choosePromotions(Module &M, BackendOptions &opts, const Backend &probe) {
     BackendOptions trial = opts;
     trial.quiet = true;
-    std::unique_ptr<Module> probeModule = CloneModule(M);
-    Backend probe(*probeModule, trial);
-    if (!probe.layout()) return;
     auto cands = probe.promotable();
     std::stable_sort(cands.begin(), cands.end(), [](const auto &a, const auto &b) {
         if (a.accesses * b.size != b.accesses * a.size) return a.accesses * b.size > b.accesses * a.size;
@@ -1351,9 +1394,41 @@ static void choosePromotions(Module &M, BackendOptions &opts) {
     opts.promote = std::set<std::string>(chosen.begin(), chosen.end());
 }
 
+// When the static frames do not fit in direct RAM, demote the function with
+// the largest frame on the calls that fill it, and try again, until they fit
+// or no function is left to demote. Its values that live across blocks go
+// to the XRAM frame: slower, but the program builds. Then choose the XDATA
+// objects for the direct RAM that is left. The first trial layout serves
+// both, so a program whose frames fit is laid out as before.
+static void chooseLayout(Module &M, BackendOptions &opts) {
+    bool promote = opts.promoteData && opts.promote.empty();
+    BackendOptions trial = opts;
+    trial.quiet = true;
+    for (;;) {
+        std::unique_ptr<Module> probeModule = CloneModule(M);
+        Backend probe(*probeModule, trial);
+        if (probe.layout()) {
+            opts.demote = trial.demote;
+            if (promote) choosePromotions(M, opts, probe);
+            return;
+        }
+        std::string next = probe.demotionCandidate(trial.demote);
+        if (next.empty()) {
+            opts.demote = trial.demote; // the real run reports the closest layout
+            return;
+        }
+        trial.demote.insert(next);
+    }
+}
+
 bool generateProgram(Module &M, const BackendOptions &givenOpts, BackendResult *result) {
     BackendOptions opts = givenOpts;
-    if (opts.promoteData && opts.promote.empty()) choosePromotions(M, opts);
+    chooseLayout(M, opts);
+    if (opts.verbose && !opts.demote.empty()) {
+        errs() << "mcc51: XRAM frames for the values of";
+        for (const std::string &n : opts.demote) errs() << " " << n;
+        errs() << "\n";
+    }
     if (opts.verbose && !opts.promote.empty()) {
         errs() << "mcc51: direct RAM for";
         for (const std::string &n : opts.promote) errs() << " " << n;

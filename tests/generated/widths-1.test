@@ -1,4 +1,5 @@
 Integer operations at widths C does not have, as LLVM IR.
+The demoted pipeline keeps every value that lives across blocks in XRAM frames.
 The check-generated target covers more widths.
 
 RUN: python3 %S/widths.py %tools -j 2 1 3 7 9 | FileCheck %s

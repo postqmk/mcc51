@@ -23,7 +23,7 @@ sys.path[:0] = [HERE, os.path.join(HERE, "../exec")]
 import progen  # noqa: E402
 from run import simulate  # noqa: E402
 
-MODES = {"release": [], "reduced": ["--pipeline", "globaldce"], "nopeep": ["--no-peephole"]}
+MODES = {"release": [], "reduced": ["--pipeline", "globaldce"], "nopeep": ["--no-peephole"], "demoted": ["--demote-all"]}
 LIMIT = 100000000  # cycles. Most programs need about 100,000, slow ones with a busy timer 50 million.
 FULL = re.compile(r"past the end of internal RAM|past the direct RAM limit|do not fit|does not fit|Insufficient ROM")
 

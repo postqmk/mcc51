@@ -21,6 +21,11 @@ struct BackendOptions {
     // Place XDATA objects whose address never escapes in free direct RAM.
     bool promoteData = true;
     std::set<std::string> promote; // the objects so placed; chosen when empty
+    // Functions that keep values living across blocks in the XRAM frame,
+    // chosen when the static frames do not fit in direct RAM. demoteAll
+    // takes every function that way, for tests.
+    std::set<std::string> demote;
+    bool demoteAll = false;
     bool quiet = false;            // trial runs: count errors without printing
 };
 

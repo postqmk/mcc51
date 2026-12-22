@@ -14,6 +14,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/ValueMapper.h>
 
 using namespace llvm;
@@ -264,14 +265,67 @@ private:
     }
 };
 
+// Keep the integers and pointers that live across blocks in allocas, which
+// get the XRAM frame instead of direct RAM: what LLVM's reg2mem does, and
+// arguments too. For programs whose static frames do not fit.
+void demoteValues(Function &F) {
+    if (F.hasFnAttribute(Attribute::Naked)) return;
+    // Bits and SFRs have no pointers to store.
+    auto fits = [](Type *T) {
+        return T->isIntegerTy() || (T->isPointerTy() && T->getPointerAddressSpace() != AS_BIT &&
+                                    T->getPointerAddressSpace() != AS_SFR);
+    };
+    BasicBlock &entry = F.getEntryBlock();
+    BasicBlock::iterator point = entry.begin();
+    while (isa<AllocaInst>(point)) ++point;
+    // Arguments are stored first and loaded where they are used.
+    IRBuilder<> B(&entry, point);
+    for (Argument &A : F.args()) {
+        if (!fits(A.getType()) || A.use_empty()) continue;
+        AllocaInst *slot = B.CreateAlloca(A.getType(), nullptr, A.getName() + ".slot");
+        StoreInst *St = B.CreateStore(&A, slot);
+        for (Use &U : make_early_inc_range(A.uses())) {
+            if (U.getUser() == St) continue;
+            auto *I = cast<Instruction>(U.getUser());
+            Instruction *at = isa<PHINode>(I) ? cast<PHINode>(I)->getIncomingBlock(U)->getTerminator() : I;
+            U.set(new LoadInst(A.getType(), slot, A.getName() + ".load", at->getIterator()));
+        }
+    }
+    std::vector<Instruction *> live;
+    std::vector<PHINode *> phis;
+    for (Instruction &I : instructions(F)) {
+        if (auto *P = dyn_cast<PHINode>(&I)) {
+            if (fits(P->getType())) phis.push_back(P);
+            continue;
+        }
+        if (!fits(I.getType()) || (isa<AllocaInst>(I) && I.getParent() == &entry)) continue;
+        for (User *U : I.users())
+            if (cast<Instruction>(U)->getParent() != I.getParent() || isa<PHINode>(U)) {
+                live.push_back(&I);
+                break;
+            }
+    }
+    for (Instruction *I : live) DemoteRegToStack(*I, false, entry.begin());
+    for (PHINode *P : phis) DemotePHIToStack(P, entry.begin());
+}
+
 } // namespace
 
-bool prepareForCodeGen(Module &M) {
+std::string cloneOrigin(const std::string &name) {
+    size_t dot = name.rfind(".isr");
+    if (dot == std::string::npos || dot + 4 == name.size()) return name;
+    for (size_t k = dot + 4; k < name.size(); ++k)
+        if (!isdigit((unsigned char)name[k])) return name;
+    return name.substr(0, dot);
+}
+
+bool prepareForCodeGen(Module &M, const std::set<std::string> &demote, bool demoteAll) {
     bool ok = true;
     for (Function &F : M)
         if (!F.isDeclaration()) {
             expandIntrinsics(F);
             DirectAccesses().run(F);
+            if (demoteAll || demote.count(F.getName().str())) demoteValues(F);
             expandConstantExprs(F);
             ok &= widenIntegers(F);
         }

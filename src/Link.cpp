@@ -27,7 +27,7 @@ namespace {
 int usage() {
     errs() << "usage: mcc51 link [--code-size N] [--xram-size N] [--pipeline P] [--emit-ir F]\n"
               "                  [--stop-after link|ir] [--keep-function NAME]... [--inline-threshold N]\n"
-              "                  [--no-peephole] [--no-promote-data] [--no-paged-jumps] [-v]\n"
+              "                  [--no-peephole] [--no-promote-data] [--no-paged-jumps] [--demote-all] [-v]\n"
               "                  unit.bc... -o firmware.hex\n";
     return 2;
 }
@@ -118,7 +118,7 @@ int linkMain(int argc, char **argv) {
     std::string output, emitIR, stopAfter;
     std::string sdas = MCC51_SDAS, sdld = MCC51_SDLD;
     std::string inlineThreshold = std::to_string(kDefaultInlineThreshold);
-    bool peephole = true, promoteData = true, pagedJumps = true;
+    bool peephole = true, promoteData = true, pagedJumps = true, demoteAll = false;
     if (const char *e = getenv("MCC51_SDAS")) sdas = e;
     if (const char *e = getenv("MCC51_SDLD")) sdld = e;
     unsigned long codeSize = 0xc000, xramSize = 0x1000;
@@ -158,6 +158,8 @@ int linkMain(int argc, char **argv) {
             pagedJumps = false;
         } else if (a == "--no-promote-data") {
             promoteData = false;
+        } else if (a == "--demote-all") {
+            demoteAll = true;
         } else if (a == "-v") {
             opts.verbose = true;
         } else if (a[0] == '-') {
@@ -200,6 +202,7 @@ int linkMain(int argc, char **argv) {
     bopts.peephole = peephole;
     bopts.pagedJumps = pagedJumps;
     bopts.promoteData = promoteData;
+    bopts.demoteAll = demoteAll;
     BackendResult result;
     if (!generateProgram(program.module(), bopts, &result)) return 1;
     removeStaleModules(program, result);

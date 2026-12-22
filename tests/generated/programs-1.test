@@ -1,4 +1,5 @@
 Random programs against the model in progen.py.
+The demoted pipeline keeps every value that lives across blocks in XRAM frames.
 The check-generated target runs 4,000.
 
 RUN: python3 %S/check.py %tools -j 2 1-12 | FileCheck %s
