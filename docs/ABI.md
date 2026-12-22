@@ -120,7 +120,14 @@ object the pointer refers to.
 - Locals live in static frames. Byte values live in R0–R7 or in IRAM slots,
   and allocas live in XRAM. Frames overlay along the call graph. Main and
   each interrupt handler are separate contexts and never overlay each
-  other. After allocation the compiler recomputes liveness and stops with
+  other. If the IRAM slots of all contexts do not fit below 0x80, the
+  function with the largest frame on the deepest calls of a context keeps
+  its values that live across blocks in allocas instead, and so its XRAM
+  frame. That repeats, one function at a time, until the frames fit or
+  none is left; the error then names what moved and the calls that fill
+  each context (`tests/exec/frames-xram.c`, `tests/link/frames.c`,
+  `--demote-all` for tests). Programs whose frames fit are unaffected.
+  After allocation the compiler recomputes liveness and stops with
   an internal error if an instruction overwrites another live value
   (`tests/exec/regalloc-fault.test`).
 - A function reachable from main and from a handler is cloned per context
@@ -140,9 +147,15 @@ is a `mov` and reads the pins.
 The backend expands the LLVM intrinsics for minima, maxima, absolute
 value, saturation, overflow checks, three-way comparison, rotates, bit
 counts, bit and byte reversal (`tests/exec/intrinsics.c`,
-`tests/exec/onebit.c`). Checked multiplication works up to 33 bits, which
-covers every mix of 8, 16 and 32-bit types, but not 64-bit operands.
-Multiplication of 64-bit integers becomes 32-bit multiplications.
+`tests/exec/onebit.c`). Checked multiplication works up to 65 bits, which
+covers every mix of the C integer types; the hand-written test
+`(x * y) / y != x` becomes one too. From 33 bits on the runtime helper
+`__mcc51_mulfull64` gives the exact product of the magnitudes as two
+64-bit halves, and the checks are comparisons. At 65 bits the magnitudes
+must fit 64 bits, which they do when the operands come from 64-bit types,
+and anything else is reported (`tests/exec/overflow-wide.c`,
+`tests/generated/checked.py`). Multiplication of 64-bit integers becomes
+32-bit multiplications, fewer when known bits show narrower factors.
 Division and remainder call runtime helpers, as at 16 and 32 bits.
 Floating point is not supported and is reported.
 
