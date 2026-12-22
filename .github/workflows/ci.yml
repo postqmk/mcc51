@@ -30,7 +30,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: arch-package
-          path: packaging/arch/mcc51-*.pkg.tar.zst
+          path: packaging/arch/mcc51-[0-9]*.pkg.tar.zst
           if-no-files-found: error
 
   linux:
@@ -117,8 +117,10 @@ jobs:
         run: |
           mkdir release
           git archive --format=tar.gz --prefix="mcc51-$VERSION/" -o "release/mcc51-$VERSION.tar.gz" HEAD
+      # Only the packages: the Docker build stores a build record artifact too.
       - uses: actions/download-artifact@v8
         with:
+          pattern: '{arch-package,linux-x86_64}'
           path: release
           merge-multiple: true
       - name: Publish
