@@ -11,8 +11,27 @@ permissions:
   contents: read
 
 jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read the version and check it against a tag
+        id: version
+        run: |
+          version=$(sed -n 's/^project(mcc51 VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          test -n "$version"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in CMakeLists.txt"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   arch:
     name: Arch package and tests
+    needs: version
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
@@ -35,6 +54,7 @@ jobs:
 
   linux:
     name: Self-contained Linux archive
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -71,6 +91,7 @@ jobs:
 
   docker:
     name: Docker image
+    needs: version
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -102,18 +123,15 @@ jobs:
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [arch, linux, linux-test, docker]
+    needs: [version, arch, linux, linux-test, docker]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      - name: Check the tag against the version
-        run: |
-          version=$(sed -n 's/^project(mcc51 VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
-          test "v$version" = "$GITHUB_REF_NAME"
-          echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Source archive
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           mkdir release
           git archive --format=tar.gz --prefix="mcc51-$VERSION/" -o "release/mcc51-$VERSION.tar.gz" HEAD
@@ -126,6 +144,7 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           cd release
           sha256sum * > SHA256SUMS
