@@ -110,7 +110,8 @@ void clobber(const Function &MF, AccState &s, const Operand &o) {
 
 } // namespace
 
-unsigned removeRedundantAccMoves(Function &MF) {
+unsigned removeRedundantAccMoves(Function &MF, AccMode mode) {
+    const bool remove = mode == AccMode::Remove, reuseRegisters = mode == AccMode::Reuse;
     unsigned removed = 0;
     for (Block &Bk : MF.blocks) {
         AccState s;
@@ -131,7 +132,7 @@ unsigned removeRedundantAccMoves(Function &MF) {
             }
             if (I.op == Op::MOV && I.a.isReg(A)) {
                 Key k = keyOf(MF, I.b);
-                if (k.kind != Key::None && s.holds(k) && !(I.defs & ~bit(A))) {
+                if (remove && k.kind != Key::None && s.holds(k) && !(I.defs & ~bit(A))) {
                     ++removed;
                     continue;
                 }
@@ -148,7 +149,7 @@ unsigned removeRedundantAccMoves(Function &MF) {
             }
             if (I.op == Op::MOV && I.b.isReg(A)) {
                 Key k = keyOf(MF, I.a);
-                if ((k.kind == Key::Phys || k.kind == Key::Slot) && s.holds(k) && !I.defs) {
+                if (remove && (k.kind == Key::Phys || k.kind == Key::Slot) && s.holds(k) && !I.defs) {
                     ++removed;
                     continue;
                 }
@@ -161,6 +162,18 @@ unsigned removeRedundantAccMoves(Function &MF) {
                 out.push_back(std::move(I));
                 continue;
             }
+            // add a,acc doubles A. A register R0-R7 known to equal A does the
+            // same with the same flags in one byte instead of two. Run last,
+            // after dead copies are gone (none is kept alive for this) and
+            // after tail merging (a merged tail starts at a label, so tails
+            // that this would make differ stay merged).
+            if (reuseRegisters && (I.op == Op::ADD || I.op == Op::ADDC) && I.a.isReg(A) && I.b.isReg(A))
+                for (const Key &k : s.same)
+                    if (k.kind == Key::Phys && k.a <= R7) {
+                        I.b = Operand::reg(Phys(k.a));
+                        ++removed;
+                        break;
+                    }
             // Anything else: forget what it may change.
             if (writesFirstOperand(I.op)) clobber(MF, s, I.a);
             if (I.op == Op::XCH) clobber(MF, s, I.b);

@@ -1545,6 +1545,7 @@ bool Backend::run() {
             inlineReturns(fi.MF);
             if (!hot[i]) mergeTails(fi.MF, [&](const mir::Inst &I) { return instSize(C, fi.MF, I); });
             if (!handler[i]) threadJumps(fi.MF, [&](const mir::Inst &I) { return instSize(C, fi.MF, I); });
+            removeRedundantAccMoves(fi.MF, AccMode::Reuse);
         }
     }
     if (!emitUnits() || C.errors) return false;
