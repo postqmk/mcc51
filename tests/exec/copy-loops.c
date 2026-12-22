@@ -1,11 +1,13 @@
 // Copies and fills of 0, 1, 255, 256, 257 and 306 bytes into XDATA, from
-// XDATA and CODE: typed loops, which become counted loops. Each starts 16 bytes before a
+// XDATA and CODE: typed loops, which become counted loops, and runtime
+// calls with constant lengths, which do too. Each starts 16 bytes before a
 // page boundary or on one, chosen at run time, and is checked with a byte
 // of sentinel on each side. Overlapping and volatile loops keep their
 // order. The checks do not depend on where the arrays are placed.
 // RUN: rm -rf %t && mkdir -p %t
 // RUN: %run --keep %t %s | FileCheck %s
 // RUN: FileCheck %s --check-prefix=ASM < %t/u0_copy-loops.asm
+// RUN: FileCheck %s --check-prefix=CALLS --implicit-check-not=_memcpy --implicit-check-not=_memset < %t/u0_copy-loops.asm
 // RUN: %run -O0 %s | FileCheck %s
 // RUN: %run --link=--no-peephole %s | FileCheck %s
 // RUN: %run-sdcc %s | FileCheck %s
@@ -25,6 +27,9 @@
 // ASM: movx @dptr,a
 // ASM-NEXT: inc dptr
 // ASM-NEXT: djnz
+//
+// Runtime calls of more than 8 bytes become loops in place.
+// CALLS: _main:
 #include <string.h>
 #include "sim.h"
 
@@ -127,6 +132,15 @@ void main(void) {
         sim_putc('\n');
         // CHECK-NEXT: 8942 e182 3dc0 6942 7400 f363
     }
+    // Runtime calls with constant lengths into a fixed place.
+    memcpy((void *)(dst + 300), (void *)(src + 5), 0), check(dst + 300, 0);
+    memcpy((void *)(dst + 300), (void *)(src + 5), 9), check(dst + 300, 9);
+    memcpy((void *)(dst + 300), (void *)(src + 5), 257), check(dst + 300, 257);
+    memcpy((void *)(dst + 300), (const void *)tab, 306), check(dst + 300, 306);
+    memset((void *)(dst + 300), value, 256), check(dst + 300, 256);
+    memset((void *)(dst + 300), 0, 306), check(dst + 300, 306);
+    sim_putc('\n');
+    // CHECK-NEXT: 1dc0 af8c b3b0 f363 3dc0 4540
     memcpy((void *)(dst + 10), (void *)(src + 5), 301);
     shift_up(dst + 10, 300), check(dst + 10, 301);
     memcpy((void *)(dst + 10), (void *)(src + 5), 301);

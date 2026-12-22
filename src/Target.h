@@ -49,6 +49,7 @@ inline bool isKnownAddrSpace(unsigned as) {
 // Metadata and attribute names attached during unit normalization.
 constexpr const char *kMDUnit = "mcc51.unit";       // !{!"quantum/keyboard"}
 constexpr const char *kMDAt = "mcc51.at";           // !{i32 addr}
+constexpr const char *kRuntimeAttr = "mcc51-runtime"; // function attribute: defined by the runtime
 constexpr const char *kMDCName = "mcc51.cname";     // !{!"name"} original C name
 constexpr const char *kMDUnits = "mcc51.units";     // named: per-unit records
 constexpr const char *kMDFrontend = "mcc51.frontend"; // named: !{!"mcc51 0.1", !"source.c"} from mcc51 -c

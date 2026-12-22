@@ -50,7 +50,7 @@ namespace mcc51 {
 const char *const kDefaultPipeline =
     "globaldce,"
     "function(sroa<modify-cfg>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),"
-    "ipsccp,globalopt,deadargelim,mcc51-specialize-globals,"
+    "mcc51-runtime-copies,ipsccp,globalopt,deadargelim,mcc51-specialize-globals,"
     "cgscc(inline,function-attrs,function(sroa<modify-cfg>,early-cse<memssa>,"
     "instcombine<no-verify-fixpoint>,mcc51-infer-address-spaces,simplifycfg,reassociate,"
     "loop-mssa(licm<allowspeculation>),gvn,sccp,dse,adce,simplifycfg,"
@@ -453,7 +453,11 @@ bool Program::linkRuntime() {
     for (const std::string &path : chosen) {
         auto mod = std::move(runtime[path]);
         for (GlobalValue &GV : mod->global_values())
-            if (!GV.isDeclaration() && GV.hasExternalLinkage()) GV.setLinkage(GlobalValue::WeakAnyLinkage);
+            if (!GV.isDeclaration() && GV.hasExternalLinkage()) {
+                GV.setLinkage(GlobalValue::WeakAnyLinkage);
+                // A program's own definition replaces this one, and the mark.
+                if (auto *F = dyn_cast<Function>(&GV)) F->addFnAttr(kRuntimeAttr);
+            }
         std::string unit = runtimeUnitDir_ + sys::path::stem(path).str();
         linkedRuntime_.insert(path);
         records[path].runtime = true;
@@ -659,6 +663,20 @@ std::optional<uint64_t> constantLength(const MemIntrinsic &MI) {
     return std::nullopt;
 }
 
+// The space the object behind a pointer has or will have: generic objects
+// are placed in CODE when constant and XDATA otherwise, as below.
+int objectSpace(const Value *V) {
+    const Value *O = getUnderlyingObject(V);
+    if (auto *GV = dyn_cast<GlobalVariable>(O)) {
+        unsigned as = GV->getAddressSpace();
+        if (as == AS_XDATA || as == AS_CODE) return int(as);
+        if (as == AS_GENERIC && !GV->isDeclaration() && !GV->getName().starts_with("llvm.") && !GV->hasSection() &&
+            !GV->getMetadata(kMDAt))
+            return GV->isConstant() ? AS_CODE : AS_XDATA;
+    }
+    return kNoSpace;
+}
+
 // A loop that copies or fills more than 8 elements, one store per
 // iteration through a pointer that steps by the element size, of a value
 // that is invariant or loaded the same way from memory the store cannot
@@ -719,6 +737,45 @@ struct RotateCopyLoopsPass : PassInfoMixin<RotateCopyLoopsPass> {
     }
 };
 
+// Calls to the runtime's memcpy and memset with a constant length of more
+// than 8 bytes into XDATA, from XDATA or CODE, become intrinsics the backend
+// expands as counted loops. Runs before interprocedural passes change the runtime's
+// signatures; address space inference later gives the pointers their
+// spaces.
+struct RuntimeCopiesPass : PassInfoMixin<RuntimeCopiesPass> {
+    PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+        std::vector<CallInst *> work;
+        for (const char *name : {"memcpy", "memset"}) {
+            Function *F = M.getFunction(name);
+            if (!F || F->isDeclaration() || !F->hasFnAttribute(kRuntimeAttr) || F->arg_size() != 3) continue;
+            for (User *U : F->users())
+                if (auto *CI = dyn_cast<CallInst>(U); CI && CI->getCalledFunction() == F) work.push_back(CI);
+        }
+        bool changed = false;
+        for (CallInst *CI : work) {
+            auto *len = dyn_cast<ConstantInt>(CI->getArgOperand(2));
+            // Up to 8 bytes would unroll, which is larger than the call.
+            if (!len || len->getZExtValue() <= 8 || len->getZExtValue() > 0xffff ||
+                objectSpace(CI->getArgOperand(0)) != AS_XDATA)
+                continue;
+            bool set = CI->getCalledFunction()->getName() == "memset";
+            if (!set) {
+                int src = objectSpace(CI->getArgOperand(1));
+                if (src != AS_XDATA && src != AS_CODE) continue;
+            }
+            IRBuilder<> B(CI);
+            Value *dst = CI->getArgOperand(0);
+            if (set)
+                B.CreateMemSet(dst, B.CreateTrunc(CI->getArgOperand(1), B.getInt8Ty()), len, MaybeAlign(1));
+            else
+                B.CreateMemCpy(dst, MaybeAlign(1), CI->getArgOperand(1), MaybeAlign(1), len);
+            CI->replaceAllUsesWith(dst);
+            CI->eraseFromParent();
+            changed = true;
+        }
+        return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    }
+};
 
 int originSpace(const Value *V) {
     if (isa<ConstantPointerNull>(V) || isa<UndefValue>(V)) return kAnySpace;
@@ -885,6 +942,10 @@ void registerTargetPasses(PassBuilder &PB) {
                 MPM.addPass(SpecializeGlobalsPass());
                 return true;
             }
+            if (name == "mcc51-runtime-copies") {
+                MPM.addPass(RuntimeCopiesPass());
+                return true;
+            }
             if (name == "mcc51-narrow-pointer-args") {
                 MPM.addPass(NarrowPointerArgsPass());
                 return true;
@@ -966,7 +1027,8 @@ void Program::recognizeCopyLoops() {
     for (Function *F : freestanding) F->addFnAttr("no-builtins");
     // Keep what the backend expands well: a few bytes unrolled, or a
     // counted loop into XDATA. Other new ones become byte loops again, as
-    // they were, and so does any intrinsic the backend cannot expand.
+    // they were, and so does any intrinsic the backend cannot expand, such
+    // as a converted runtime call whose pointer lost its space.
     TargetTransformInfo TTI(M.getDataLayout());
     std::vector<MemIntrinsic *> undo;
     for (Function &F : M)
