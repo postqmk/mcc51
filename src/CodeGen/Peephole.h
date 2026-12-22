@@ -32,6 +32,14 @@ unsigned useIncDec(mir::Function &MF);
 // when A is dead afterwards on the fall-through path.
 unsigned compareInPlace(mir::Function &MF);
 
+// A byte compared with a constant and kept as 0/1 in A, with the byte in
+// R0-R7 or @Ri, becomes cjne, which compares in place and sets C:
+//   x == K: clr a; cjne x,#K,L; inc a; L:
+//   x != K: clr a; cjne x,#K,L; dec a; L: inc a
+//   x <  K: clr a; cjne x,#K,L; L: rlc a        (x >= K adds cpl c)
+// Each is shorter and no slower than the arithmetic form it replaces.
+unsigned compareWithCjne(mir::Function &MF);
+
 // Adjacent "mov dpl,#lo" and "mov dph,#hi", in either order, become
 // "mov dptr,#hi:lo": 3 bytes and 2 cycles less. Also for the two bytes of
 // one symbol's address. Run after parallel copies are lowered; argument

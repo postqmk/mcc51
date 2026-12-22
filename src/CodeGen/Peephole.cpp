@@ -628,6 +628,8 @@ bool writesPhys(const Inst &I, Phys p) {
 // Whether p is dead after instruction i of block b. A block that does not
 // end in a jump falls into the next one, which may still read A (switch
 // chains do). Branch targets start fresh: A and C carry no value to them.
+// The labels compareWithCjne adds are an exception, but the code at each
+// is also reached by falling in, which this follows.
 bool deadAfter(const Function &MF, size_t b, size_t i, Phys p) {
     for (size_t k = i + 1, hops = 0; hops < 8; ++hops, k = 0) {
         const auto &insts = MF.blocks[b].insts;
@@ -689,6 +691,107 @@ unsigned compareInPlace(Function &MF) {
             C.uses |= L.uses;
             insts.erase(insts.begin() + long(i));
             ++changed;
+        }
+    }
+    return changed;
+}
+
+// Replace instructions [i, i + len) of block b with head, which ends in a
+// conditional branch to a new label; skipped runs only when the branch is
+// not taken, and the label leads to taken, then the rest of the block. As
+// the selector does, a conditional branch ends its block.
+void splitAtBranch(Function &MF, int &nextLabel, size_t b, size_t i, size_t len, std::vector<Inst> head,
+                   std::vector<Inst> skipped, std::vector<Inst> taken, const Operand &label) {
+    auto &insts = MF.blocks[b].insts;
+    const llvm::Instruction *src = insts[i].src;
+    Block T;
+    T.label = label.value;
+    T.insts.push_back(Inst(Op::LABEL, label));
+    for (Inst &I : taken) I.src = src, T.insts.push_back(std::move(I));
+    T.insts.insert(T.insts.end(), insts.begin() + long(i + len), insts.end());
+    insts.erase(insts.begin() + long(i), insts.end());
+    for (Inst &I : head) I.src = src, insts.push_back(std::move(I));
+    size_t at = b + 1;
+    if (!skipped.empty()) {
+        Block S;
+        S.label = nextLabel++;
+        S.insts.push_back(Inst(Op::LABEL, Operand{Operand::Label, 0, S.label}));
+        for (Inst &I : skipped) I.src = src, S.insts.push_back(std::move(I));
+        MF.blocks.insert(MF.blocks.begin() + long(at++), std::move(S));
+    }
+    MF.blocks.insert(MF.blocks.begin() + long(at), std::move(T));
+}
+
+unsigned compareWithCjne(Function &MF) {
+    if (MF.naked) return 0;
+    int nextLabel = 0;
+    for (const Block &B : MF.blocks)
+        for (const Inst &I : B.insts)
+            if (I.op == Op::LABEL) nextLabel = std::max(nextLabel, I.a.value + 1);
+    auto is = [](const Inst &I, Op op, const Operand &a) { return I.op == op && I.a == a && !I.defs; };
+    auto isA = [&](const Inst &I, Op op) { return is(I, op, Operand::reg(A)); };
+    auto isImm = [](const Operand &o, int v) { return o.kind == Operand::Imm && o.value == v; };
+    unsigned changed = 0;
+    for (size_t b = 0; b < MF.blocks.size(); ++b) {
+        auto &insts = MF.blocks[b].insts;
+        for (size_t i = 0; i < insts.size(); ++i) {
+            auto at = [&](size_t k) -> const Inst * { return i + k < insts.size() ? &insts[i + k] : nullptr; };
+            auto atIs = [&](size_t k, Op op) { const Inst *I = at(k); return I && isA(*I, op); };
+            // The byte compared: R0-R7 or @Ri, never A.
+            auto inPlace = [&](const Operand &x) {
+                MovClass c = movClass(MF, x);
+                return (c == MovClass::Rn && !(x.kind == Operand::Reg && x.value > R7)) || c == MovClass::Indirect;
+            };
+            enum { Eq, Ne, Lt, Ge } kind;
+            size_t len;
+            Operand x, k;
+            if (atIs(0, Op::MOV) && inPlace(insts[i].b)) {
+                // mov a,x; [xrl a,#K;] add a,#0xff; [cpl c;] clr a; rlc a
+                x = insts[i].b;
+                size_t j = 1;
+                k = Operand::imm(0);
+                if (atIs(j, Op::XRL) && at(j)->b.kind == Operand::Imm) k = at(j++)->b;
+                if (!atIs(j, Op::ADD) || !isImm(at(j)->b, 0xff)) continue;
+                ++j;
+                bool eq = at(j) && is(*at(j), Op::CPL, Operand::reg(CY));
+                if (eq) ++j;
+                if (!atIs(j, Op::CLR) || !atIs(j + 1, Op::RLC)) continue;
+                // x != 0 is already as short as the cjne form.
+                if (!eq && k.value == 0) continue;
+                kind = eq ? Eq : Ne;
+                len = j + 2;
+                // The arithmetic form leaves C clear, the cjne form does not.
+                if (!deadAfter(MF, b, i + len - 1, CY)) continue;
+            } else if (at(0) && is(insts[i], Op::CLR, Operand::reg(CY)) && atIs(1, Op::MOV) && inPlace(at(1)->b) &&
+                       atIs(2, Op::SUBB) && at(2)->b.kind == Operand::Imm) {
+                // clr c; mov a,x; subb a,#K; [cpl c;] clr a; rlc a. rlc
+                // leaves C clear after both forms.
+                x = at(1)->b;
+                k = at(2)->b;
+                size_t j = 3;
+                bool ge = at(j) && is(*at(j), Op::CPL, Operand::reg(CY));
+                if (ge) ++j;
+                if (!atIs(j, Op::CLR) || !atIs(j + 1, Op::RLC)) continue;
+                kind = ge ? Ge : Lt;
+                len = j + 2;
+            } else {
+                continue;
+            }
+            Operand label{Operand::Label, 0, nextLabel++};
+            std::vector<Inst> skipped, taken;
+            switch (kind) {
+            case Eq: skipped.push_back(Inst(Op::INC, Operand::reg(A))); break;
+            case Ne:
+                skipped.push_back(Inst(Op::DEC, Operand::reg(A)));
+                taken.push_back(Inst(Op::INC, Operand::reg(A)));
+                break;
+            case Ge: taken.push_back(Inst(Op::CPL, Operand::reg(CY))); [[fallthrough]];
+            case Lt: taken.push_back(Inst(Op::RLC, Operand::reg(A))); break;
+            }
+            splitAtBranch(MF, nextLabel, b, i, len, {Inst(Op::CLR, Operand::reg(A)), Inst(Op::CJNE, x, k, label)},
+                          std::move(skipped), std::move(taken), label);
+            ++changed;
+            break; // continue in the new blocks
         }
     }
     return changed;
