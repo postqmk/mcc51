@@ -61,6 +61,13 @@ class FunctionEmitter {
 public:
     FunctionEmitter(Context &C, const mir::Function &MF, std::set<int> &syms) : C(C), MF(MF), syms_(syms) {}
     std::string run(std::vector<EmitSite> *sites);
+    int size(const Inst &I) {
+        lines_.clear();
+        emitInst(I);
+        int n = 0;
+        for (const Line &l : lines_) n += l.size;
+        return n;
+    }
 
 private:
     Context &C;
@@ -459,6 +466,12 @@ std::string emitFunctionBody(Context &C, const mir::Function &MF, std::set<int> 
                              std::vector<EmitSite> *sites) {
     FunctionEmitter E(C, MF, symsUsed);
     return E.run(sites);
+}
+
+int instSize(Context &C, const mir::Function &MF, const mir::Inst &I) {
+    std::set<int> syms;
+    FunctionEmitter E(C, MF, syms);
+    return E.size(I);
 }
 
 } // namespace mcc51

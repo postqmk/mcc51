@@ -3,6 +3,8 @@
 
 #include "CodeGen/MIR.h"
 
+#include <functional>
+
 namespace mcc51 {
 // Delete moves between A and a register or frame slot that already hold the
 // same value, and loads into A of an immediate it already holds. Device
@@ -42,6 +44,18 @@ unsigned trackDptr(mir::Function &MF);
 // functions, whose returns restore state, are left alone. Run on final
 // code, after frames and the call graph are laid out.
 unsigned convertTailCalls(mir::Function &MF);
+
+// Blocks that end in the same jump, tail call or return share their
+// longest common tail: all but one jump to a single copy when that saves
+// bytes. Only straight-line code merges, never inline assembly. Blocks in
+// loops keep their code, except in main's outermost loop, the program's
+// event loop; naked functions are left alone. size gives an instruction's
+// bytes. Run on final code, and not on hot functions: see the caller.
+unsigned mergeTails(mir::Function &MF, const std::function<int(const mir::Inst &)> &size);
+
+// The loop depth from which blocks of MF are a tight loop: 1, or 2 in main,
+// whose outermost loop is the program's event loop.
+unsigned hotLoopDepth(const mir::Function &MF);
 
 // Replace a jump to a block that only returns with the return itself.
 // Same restrictions and timing as convertTailCalls.

@@ -16,4 +16,7 @@ struct EmitSite {
 };
 std::string emitFunctionBody(Context &C, const mir::Function &MF, std::set<int> &symsUsed,
                              std::vector<EmitSite> *sites = nullptr);
+// Bytes of one straight-line instruction of MF, before relaxation: calls
+// and long jumps count in their long form.
+int instSize(Context &C, const mir::Function &MF, const mir::Inst &I);
 } // namespace mcc51

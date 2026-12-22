@@ -169,6 +169,7 @@ private:
     // -1 failed.
     int assembleAndLink(bool pageErrorsOk = false);
     bool relaxPagedSites();
+    std::vector<bool> hotFunctions();
 
 public:
     BackendResult result() const {
@@ -1363,13 +1364,48 @@ bool Backend::layout() {
     return layoutFrames() && !C.errors;
 }
 
+// Functions whose timing matters: handlers, functions called from a tight
+// loop (see hotLoopDepth) and everything they call. A call through a
+// pointer in a tight loop makes every callee of its function hot.
+std::vector<bool> Backend::hotFunctions() {
+    std::map<int, int> bySym;
+    for (size_t i = 0; i < funcs.size(); ++i) bySym[C.intern(funcs[i].MF.name)] = int(i);
+    std::vector<bool> hot(funcs.size(), false);
+    std::vector<int> work;
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        mir::Function &MF = funcs[i].MF;
+        if (MF.interrupt) work.push_back(int(i));
+        computeCFG(MF);
+        for (const mir::Block &B : MF.blocks) {
+            if (B.loopDepth < hotLoopDepth(MF)) continue;
+            for (const mir::Inst &I : B.insts) {
+                if ((I.op != Op::LCALL && I.op != Op::LJMP) || I.a.kind != Operand::Func) continue;
+                if (auto it = bySym.find(I.a.sym); it != bySym.end()) work.push_back(it->second);
+                else work.insert(work.end(), funcs[i].callees.begin(), funcs[i].callees.end());
+            }
+        }
+    }
+    while (!work.empty()) {
+        int f = work.back();
+        work.pop_back();
+        if (hot[f]) continue;
+        hot[f] = true;
+        work.insert(work.end(), funcs[f].callees.begin(), funcs[f].callees.end());
+    }
+    return hot;
+}
+
 bool Backend::run() {
     if (!layout() || !checkAbsoluteXdata()) return false;
-    if (opts.peephole)
-        for (FuncInfo &fi : funcs) {
+    if (opts.peephole) {
+        std::vector<bool> hot = hotFunctions();
+        for (size_t i = 0; i < funcs.size(); ++i) {
+            FuncInfo &fi = funcs[i];
             convertTailCalls(fi.MF);
             inlineReturns(fi.MF);
+            if (!hot[i]) mergeTails(fi.MF, [&](const mir::Inst &I) { return instSize(C, fi.MF, I); });
         }
+    }
     if (!emitUnits() || C.errors) return false;
     if (!emitProgramModule()) return false;
     if (opts.verbose)

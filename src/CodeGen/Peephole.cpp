@@ -2,6 +2,7 @@
 #include "CodeGen/Peephole.h"
 #include "CodeGen/RegAlloc.h"
 
+#include <map>
 #include <optional>
 #include <llvm/ADT/BitVector.h>
 
@@ -313,6 +314,144 @@ unsigned combineDptrLoads(Function &MF) {
             ++changed;
         }
     return changed;
+}
+
+namespace {
+
+// The same operand after allocation: virtual registers by location.
+bool sameOperand(const Function &MF, const Operand &x, const Operand &y) {
+    if (x.isVReg() && y.isVReg()) {
+        const Loc &p = MF.locs.at(x.value), &q = MF.locs.at(y.value);
+        return x.part == y.part && p.kind == q.kind && p.index == q.index;
+    }
+    return x.kind == y.kind && x.part == y.part && x.value == y.value && x.sym == y.sym && x.offset == y.offset;
+}
+
+bool sameInst(const Function &MF, const Inst &x, const Inst &y) {
+    if (x.op != y.op || !sameOperand(MF, x.a, y.a) || !sameOperand(MF, x.b, y.b) || !sameOperand(MF, x.c, y.c) ||
+        x.defs != y.defs || x.uses != y.uses || x.text != y.text || x.dsts.size() != y.dsts.size() ||
+        x.srcs.size() != y.srcs.size())
+        return false;
+    for (size_t i = 0; i < x.dsts.size(); ++i)
+        if (!sameOperand(MF, x.dsts[i], y.dsts[i])) return false;
+    for (size_t i = 0; i < x.srcs.size(); ++i)
+        if (!sameOperand(MF, x.srcs[i], y.srcs[i])) return false;
+    return true;
+}
+
+// Instructions that may move to a shared tail: no labels, branches or
+// inline assembly. Frame code (TEXT) is the same wherever it appears.
+bool straight(const Inst &I) {
+    switch (I.op) {
+    case Op::LABEL: case Op::ASM: case Op::JZ: case Op::JNZ: case Op::JC: case Op::JNC: case Op::JB:
+    case Op::JNB: case Op::CJNE: case Op::DJNZ: case Op::SJMP: case Op::LJMP: case Op::JMP: case Op::RET:
+    case Op::RETI: case Op::JTAB: case Op::PCOPY:
+        return false;
+    default:
+        return true;
+    }
+}
+
+// Where a block goes when it is done: a key for its jump, tail call or
+// return, or for the label of the block it falls into. term is 1 if the
+// last instruction is that jump or return, 0 if the block falls through.
+// Blocks ending in a conditional branch have no key.
+struct Exit {
+    std::string key;
+    size_t term = 0;
+};
+
+Exit exitOf(const Function &MF, size_t b) {
+    const Block &B = MF.blocks[b];
+    if (B.insts.empty()) return {};
+    const Inst &T = B.insts.back();
+    switch (T.op) {
+    case Op::RET: return {"ret", 1};
+    case Op::RETI: return {"reti", 1};
+    case Op::SJMP: case Op::LJMP:
+        if (T.a.kind == Operand::Label) return {"L" + std::to_string(T.a.value), 1};
+        if (T.a.kind == Operand::Func) return {"F" + std::to_string(T.a.sym) + "+" + std::to_string(T.a.offset), 1};
+        return {};
+    default:
+        break;
+    }
+    if (!straight(T) || b + 1 == MF.blocks.size()) return {};
+    const Block &N = MF.blocks[b + 1];
+    if (N.insts.empty() || N.insts.front().op != Op::LABEL) return {};
+    return {"L" + std::to_string(N.insts.front().a.value), 0};
+}
+
+} // namespace
+
+unsigned hotLoopDepth(const Function &MF) { return MF.name == "_main" ? 2 : 1; }
+
+unsigned mergeTails(Function &MF, const std::function<int(const Inst &)> &size) {
+    if (MF.naked || MF.interrupt) return 0;
+    const unsigned hot = hotLoopDepth(MF);
+    int nextLabel = 0;
+    for (const Block &B : MF.blocks)
+        for (const Inst &I : B.insts)
+            if (I.op == Op::LABEL) nextLabel = std::max(nextLabel, I.a.value + 1);
+    // A jump to a function usually relaxes to ajmp: count it as 2 bytes, so
+    // that sharing only the jump never counts as a saving.
+    auto bytes = [&](const Inst &I) {
+        return (I.op == Op::LJMP || I.op == Op::SJMP) && I.a.kind == Operand::Func ? 2 : size(I);
+    };
+    unsigned merged = 0;
+    for (bool again = true; again;) {
+        again = false;
+        computeCFG(MF);
+        std::map<std::string, std::vector<std::pair<size_t, size_t>>> groups; // key -> (block, term)
+        for (size_t b = 0; b < MF.blocks.size(); ++b)
+            if (MF.blocks[b].loopDepth < hot)
+                if (Exit e = exitOf(MF, b); !e.key.empty()) groups[e.key].push_back({b, e.term});
+        // The pair with the largest saving. The block that keeps the tail
+        // falls into it; the other drops the tail and its own terminator
+        // for a short jump.
+        int best = 0;
+        size_t keep = 0, drop = 0, len = 0;
+        for (auto &[key, bs] : groups)
+            for (size_t i = 0; i < bs.size(); ++i)
+                for (size_t j = 0; j < bs.size(); ++j) {
+                    if (i == j) continue;
+                    auto [kb, kt] = bs[i];
+                    auto [db, dt] = bs[j];
+                    if (kt == 0 && dt == 0 && i > j) continue; // symmetric
+                    const auto &x = MF.blocks[kb].insts, &y = MF.blocks[db].insts;
+                    size_t n = 0;
+                    int shared = 0;
+                    while (n + kt < x.size() && n + dt < y.size()) {
+                        const Inst &p = x[x.size() - 1 - kt - n], &q = y[y.size() - 1 - dt - n];
+                        if (!straight(p) || !sameInst(MF, p, q)) break;
+                        shared += bytes(p);
+                        ++n;
+                    }
+                    if (!n && !(kt && dt)) continue;
+                    // Both end in the same jump or return: the drop side
+                    // loses its copy of it too.
+                    int saving = shared + (dt ? bytes(y.back()) : 0) - 2;
+                    if (!n && kt && dt) saving = bytes(y.back()) - 2;
+                    if (saving > best) best = saving, keep = kb, drop = db, len = n + kt;
+                }
+        if (best <= 0) break;
+        // keep: [prefix][tail] becomes [prefix] then a new block [label][tail].
+        size_t dropTerm = exitOf(MF, drop).term;
+        size_t tail = len; // instructions moved out of keep, terminator included
+        size_t shared = len - exitOf(MF, keep).term;
+        Block &K = MF.blocks[keep];
+        Block T;
+        T.label = nextLabel++;
+        T.insts.push_back(Inst(Op::LABEL, Operand{Operand::Label, 0, T.label}));
+        T.insts.insert(T.insts.end(), K.insts.end() - long(tail), K.insts.end());
+        K.insts.erase(K.insts.end() - long(tail), K.insts.end());
+        Block &D = MF.blocks[drop];
+        D.insts.erase(D.insts.end() - long(shared + dropTerm), D.insts.end());
+        D.insts.push_back(Inst(Op::SJMP, Operand{Operand::Label, 0, T.label}));
+        MF.blocks.insert(MF.blocks.begin() + long(keep) + 1, std::move(T));
+        ++merged;
+        again = true;
+    }
+    return merged;
 }
 
 unsigned foldDeadCopies(Function &MF) {
