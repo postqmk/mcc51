@@ -1,9 +1,19 @@
 // mcc51 frontend. See Frontend.h.
 #include "Frontend.h"
 #include "Config.h"
+#include "Paths.h"
 #include "Target.h"
 #include "Util.h"
 
+#include <clang/Basic/Diagnostic.h>
+#include <clang/Basic/DiagnosticIDs.h>
+#include <clang/Basic/DiagnosticOptions.h>
+#include <clang/Frontend/CompilerInstance.h>
+#include <clang/Frontend/CompilerInvocation.h>
+#include <clang/Frontend/TextDiagnosticBuffer.h>
+#include <clang/CodeGen/CodeGenAction.h>
+#include <clang/Frontend/FrontendActions.h>
+#include <clang/Frontend/FrontendOptions.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/LLVMContext.h>
@@ -191,8 +201,8 @@ bool adaptPreprocessed(const std::string &in, std::string &out, std::string &err
 }
 
 std::vector<std::string> dialectArgs() {
-    std::string runtimeInclude = std::string(MCC51_SOURCE_DIR) + "/runtime/include";
-    std::string clangInclude = std::string(MCC51_CLANG_RESOURCE_DIR) + "/include";
+    std::string runtimeInclude = runtimeIncludeDir();
+    std::string clangInclude = builtinIncludeDir();
     return {
         "-triple", "avr",
         "-std=gnu2y",
@@ -216,19 +226,47 @@ std::vector<std::string> dialectArgs() {
 
 namespace {
 
+// Run Clang's frontend in-process, as clang -cc1 would. args[0] is "-cc1".
 int runClang(const std::vector<std::string> &args, bool verbose) {
-    std::vector<llvm::StringRef> argv;
-    argv.push_back(MCC51_CLANG);
-    for (auto &a : args) argv.push_back(a);
+    if (supportDir().empty()) {
+        llvm::errs() << "mcc51: cannot find lib/mcc51 beside the executable\n";
+        return 1;
+    }
     if (verbose) {
-        llvm::errs() << MCC51_CLANG;
+        llvm::errs() << "clang";
         for (auto &a : args) llvm::errs() << " " << a;
         llvm::errs() << "\n";
     }
-    std::string err;
-    int rc = llvm::sys::ExecuteAndWait(MCC51_CLANG, argv, std::nullopt, {}, 0, 0, &err);
-    if (rc < 0) llvm::errs() << "mcc51: cannot run " << MCC51_CLANG << ": " << err << "\n";
-    return rc;
+    std::vector<const char *> argv;
+    for (size_t i = 1; i < args.size(); ++i) argv.push_back(args[i].c_str());
+    auto instance = std::make_unique<clang::CompilerInstance>();
+    // Buffer argument diagnostics until the instance's own engine exists.
+    clang::DiagnosticOptions argOpts;
+    auto *buffer = new clang::TextDiagnosticBuffer;
+    clang::DiagnosticsEngine argDiags(clang::DiagnosticIDs::create(), argOpts, buffer);
+    bool ok = clang::CompilerInvocation::CreateFromArgs(instance->getInvocation(), argv, argDiags, "mcc51");
+    instance->createVirtualFileSystem();
+    instance->createDiagnostics();
+    if (!instance->hasDiagnostics()) return 1;
+    buffer->FlushDiagnostics(instance->getDiagnostics());
+    if (!ok || instance->getDiagnostics().hasErrorOccurred())
+        return 1;
+    // Only the two actions mcc51 asks for; this keeps the rest of Clang's
+    // frontend tools (the static analyzer among them) out of the binary.
+    std::unique_ptr<clang::FrontendAction> action;
+    switch (instance->getFrontendOpts().ProgramAction) {
+    case clang::frontend::PrintPreprocessedInput:
+        action = std::make_unique<clang::PrintPreprocessedAction>();
+        break;
+    case clang::frontend::EmitBC:
+        action = std::make_unique<clang::EmitBCAction>();
+        break;
+    default:
+        llvm::errs() << "mcc51: internal error: unexpected Clang action\n";
+        return 1;
+    }
+    ok = instance->ExecuteAction(*action);
+    return ok ? 0 : 1;
 }
 
 } // namespace

@@ -97,7 +97,7 @@ int main(int argc, char **argv) {
     if (argc < 2) return usage();
     std::string cmd = argv[1];
     if (cmd == "--version") {
-        llvm::outs() << "mcc51 " MCC51_VERSION " (LLVM " MCC51_LLVM_VERSION ", " MCC51_CLANG ")\n";
+        llvm::outs() << "mcc51 " MCC51_VERSION " (LLVM " MCC51_LLVM_VERSION ")\n";
         return 0;
     }
     if (cmd == "link") return linkMain(argc - 1, argv + 1);

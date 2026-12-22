@@ -2,3 +2,7 @@ build/
 build-dev/
 __pycache__/
 out/
+dist/
+packaging/arch/src/
+packaging/arch/pkg/
+packaging/arch/*.pkg.tar.*

@@ -1,6 +1,7 @@
 // mcc51 link: whole-program build driver. See Link.h.
 #include "Link.h"
 #include "Config.h"
+#include "Paths.h"
 #include "Program.h"
 #include "CodeGen/Backend.h"
 
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <tuple>
 
 using namespace llvm;
 
@@ -90,7 +92,7 @@ bool writeStamp(const std::string &output, const Program &program, const Backend
                                       {"space", d.bit ? "bit" : "data"},
                                       {"address", d.address},
                                       {"size", d.size}});
-    json::Object stamp{{"compiler", "mcc51 " MCC51_VERSION " (LLVM " MCC51_LLVM_VERSION ", " MCC51_CLANG ")"},
+    json::Object stamp{{"compiler", "mcc51 " MCC51_VERSION " (LLVM " MCC51_LLVM_VERSION ")"},
                        {"output", output},
                        {"sha256", fileSha256(output)},
                        {"units", std::move(units)},
@@ -115,13 +117,16 @@ bool writeStamp(const std::string &output, const Program &program, const Backend
 
 int linkMain(int argc, char **argv) {
     ProgramOptions opts;
-    opts.runtimeDir = MCC51_RUNTIME_DIR;
+    if (supportDir().empty()) {
+        errs() << "mcc51: cannot find lib/mcc51 beside the executable\n";
+        return 1;
+    }
+    opts.runtimeDir = runtimeBitcodeDir();
     std::string output, emitIR, stopAfter;
-    std::string sdas = MCC51_SDAS, sdld = MCC51_SDLD;
+    std::string sdas = toolPath("sdas8051", "MCC51_SDAS", MCC51_SDAS);
+    std::string sdld = toolPath("sdld", "MCC51_SDLD", MCC51_SDLD);
     std::string inlineThreshold = std::to_string(kDefaultInlineThreshold);
     bool peephole = true, promoteData = true, pagedJumps = true, demoteAll = false;
-    if (const char *e = getenv("MCC51_SDAS")) sdas = e;
-    if (const char *e = getenv("MCC51_SDLD")) sdld = e;
     unsigned long codeSize = 0xc000, xramSize = 0x1000;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -196,6 +201,11 @@ int linkMain(int argc, char **argv) {
     if (!emitIR.empty() && !writeIR(program.module(), emitIR)) return 1;
     if (!ok) return 1;
     if (stopAfter == "ir") return 0;
+    for (auto [tool, path, env] : {std::tuple{"sdas8051", &sdas, "MCC51_SDAS"}, {"sdld", &sdld, "MCC51_SDLD"}})
+        if (path->empty()) {
+            errs() << "mcc51: cannot find SDCC's " << tool << "; install SDCC or set " << env << "\n";
+            return 1;
+        }
     BackendOptions bopts;
     bopts.output = output;
     bopts.codeSize = unsigned(codeSize);

@@ -27,7 +27,7 @@
 // CHECK: "units": [
 // CHECK: "bitcode": "{{.*}}unit.bc"
 // CHECK: "frontend": "mcc51 {{[0-9.]+}}"
-// CHECK: "producer": "clang version 23
+// CHECK: "producer": "{{([^" ]+ )?}}clang version 23.
 // CHECK: "runtime": false
 // CHECK: "source": "{{.*}}stamp.c"
 // CHECK: "xovl": 0
