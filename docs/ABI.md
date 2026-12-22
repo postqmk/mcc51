@@ -180,11 +180,17 @@ under its own contract.
 ## Interrupts and critical sections
 
 - `__interrupt(n)` places an `ljmp` at vector `0x03 + 8n`.
-- The prologue pushes ACC, B, DPL, DPH and PSW.
-  - With `__using(b)`, it then selects bank `b`.
-  - Otherwise, if the handler's call tree uses registers, it also pushes
-    0x00–0x07 and selects bank 0. The interrupted code may be on another
-    bank (`tests/exec/bank.c`).
+- The prologue pushes those of ACC, B, DPL, DPH and PSW that the handler
+  or anything it calls may change. A change of ACC also changes PSW's
+  parity flag. Inline assembly, an unknown call target or a naked callee
+  counts as changing all of them. Calls through pointers count as
+  changing ACC, plus whatever their possible targets change.
+  - With `__using(b)`, it then pushes PSW and selects bank `b`.
+  - Otherwise it pushes those of 0x00–0x07 that the handler's call tree
+    writes, and if there are any, pushes PSW and selects bank 0. The
+    interrupted code may be on another bank (`tests/exec/bank.c`).
+  - A handler that changes nothing is a bare `reti`
+    (`tests/exec/isr-saves.c`).
 - The epilogue restores in reverse order and ends with `reti`.
 - A `__critical` function or block saves EA through C and PSW, clears EA,
   and restores the saved value on exit (`tests/exec/interrupts.c`). A

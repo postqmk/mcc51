@@ -100,7 +100,7 @@ struct FuncInfo {
     int root = -1;
     unsigned ownStack = 0;
     unsigned depth = 0;
-    bool usesRegs = false;
+    mir::PhysMask special = 0; // A, B, DPL, DPH and CY (for all of PSW) it or its calls may change
     unsigned frameOffset = 0, xframeOffset = 0;
 };
 
@@ -660,24 +660,104 @@ std::vector<int> Backend::topoOrder() {
     return order;
 }
 
+// The special registers each function may change, itself or through its
+// calls: A, B, DPL, DPH, and CY standing for all of PSW. A change of A
+// changes the parity flag, so it counts as a change of PSW too. Interrupt
+// handlers save exactly these.
 void Backend::computeRegUse() {
     using namespace mcc51::mir;
-    for (FuncInfo &fi : funcs) {
+    constexpr PhysMask kSpecial = bit(A) | bit(B) | bit(DPL) | bit(DPH) | bit(CY);
+    std::map<int, const GlobalPlace *> places;
+    for (const auto &[GV, p] : C.globals) places[p.sym] = &p;
+    std::map<int, int> bySym;
+    for (size_t i = 0; i < funcs.size(); ++i) bySym[C.intern(funcs[i].MF.name)] = int(i);
+    auto direct = [&](unsigned addr) -> PhysMask {
+        switch (addr) {
+        case 0xe0: return bit(A) | bit(CY);
+        case 0xf0: return bit(B);
+        case 0x82: return bit(DPL);
+        case 0x83: return bit(DPH);
+        case 0xd0: return bit(CY);
+        case 0x81: return kSpecial; // SP
+        default: return 0;
+        }
+    };
+    auto written = [&](const Operand &o) -> PhysMask {
+        switch (o.kind) {
+        case Operand::Reg:
+            if (o.value == A) return bit(A) | bit(CY);
+            return o.value <= R7 ? 0 : bit(Phys(o.value)) & kSpecial;
+        case Operand::Dptr: return bit(DPL) | bit(DPH);
+        case Operand::Dir: return direct(unsigned(o.value));
+        case Operand::Bit: return o.value >= 0x80 ? direct(unsigned(o.value) & 0xf8) : 0;
+        case Operand::Sym:
+        case Operand::BitSym: {
+            auto it = places.find(o.sym);
+            if (it == places.end()) return StringRef(C.sym(o.sym)).starts_with("__oa") ? 0 : kSpecial;
+            const GlobalPlace &p = *it->second;
+            unsigned addr = p.addr + unsigned(o.offset);
+            if (p.kind == GlobalPlace::Sfr) return p.absolute ? direct(addr) : kSpecial;
+            if (p.kind == GlobalPlace::Bit) return p.absolute && addr >= 0x80 ? direct(addr & 0xf8) : 0;
+            return 0; // internal RAM
+        }
+        default: return 0; // memory through @Ri or @DPTR, immediates, labels
+        }
+    };
+    std::vector<std::set<int>> calls(funcs.size());
+    for (size_t f = 0; f < funcs.size(); ++f) {
+        FuncInfo &fi = funcs[f];
         const mir::Function &MF = fi.MF;
-        auto isRn = [&](const Operand &o) {
-            if (o.kind == Operand::Reg) return o.value <= R7;
-            if (o.kind == Operand::VReg) return MF.locs[o.value].kind == Loc::Reg;
-            return o.kind == Operand::IndR0 || o.kind == Operand::IndR1;
-        };
-        for (auto &B : MF.blocks)
-            for (auto &I : B.insts)
-                if (I.op == Op::ASM || isRn(I.a) || isRn(I.b) || isRn(I.c) || (I.op == Op::LCALL && (I.defs & kAllR)))
-                    fi.usesRegs = true;
+        calls[f].insert(fi.callees.begin(), fi.callees.end());
+        PhysMask m = 0;
+        if (MF.naked) m = kSpecial;
+        if (MF.critical) m |= bit(CY); // the epilogue leaves EA in C
+        for (auto &Blk : MF.blocks)
+            for (auto &I : Blk.insts) {
+                switch (I.op) {
+                case Op::ASM: case Op::TEXT: case Op::JTAB:
+                    m |= kSpecial;
+                    continue;
+                case Op::LCALL: case Op::LJMP:
+                    if (I.a.kind != Operand::Func) {
+                        if (I.op == Op::LCALL) m |= kSpecial;
+                        continue;
+                    }
+                    if (auto it = bySym.find(I.a.sym); it != bySym.end()) {
+                        calls[f].insert(it->second); // its own mask joins below
+                        continue;
+                    }
+                    // Assembly helpers: __mcc51_icall changes A, then its
+                    // targets, which are among the callees, run.
+                    m |= C.sym(I.a.sym) == "__mcc51_icall" ? bit(A) | bit(CY) : I.defs & kSpecial;
+                    continue;
+                case Op::ADD: case Op::ADDC: case Op::SUBB: case Op::CJNE: case Op::DA:
+                    m |= bit(CY);
+                    break;
+                case Op::MUL: case Op::DIV:
+                    m |= bit(A) | bit(B) | bit(CY);
+                    break;
+                case Op::MOVC: case Op::RL: case Op::RR: case Op::RLC: case Op::RRC: case Op::SWAP:
+                    m |= bit(A) | bit(CY);
+                    break;
+                default: break;
+                }
+                m |= I.defs & kSpecial;
+                for (const Operand &o : I.dsts) m |= written(o);
+                Roles r = roles(I);
+                if (r.aDef) m |= written(I.a);
+                if (r.bDef) m |= written(I.b);
+            }
+        fi.special = m;
     }
-    // Propagate from callees.
-    std::vector<int> order = topoOrder();
-    for (auto it = order.rbegin(); it != order.rend(); ++it)
-        for (int c : funcs[*it].callees) funcs[*it].usesRegs |= funcs[c].usesRegs;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t f = 0; f < funcs.size(); ++f)
+            for (int c : calls[f])
+                if (funcs[c].special & ~funcs[f].special) {
+                    funcs[f].special |= funcs[c].special;
+                    changed = true;
+                }
+    }
 }
 
 void Backend::insertFrameCode() {
@@ -686,19 +766,29 @@ void Backend::insertFrameCode() {
         if (MF.naked) continue;
         std::string pro, epi;
         if (MF.interrupt) {
-            pro = "\tpush\tacc\n\tpush\tb\n\tpush\tdpl\n\tpush\tdph\n\tpush\tpsw\n";
-            fi.ownStack += 5;
-            if (MF.bank) {
-                pro += "\tmov\tpsw,#" + hex(unsigned(MF.bank * 8), 2) + "\n";
-            } else if (fi.usesRegs) {
-                for (int r = 0; r < 8; ++r) pro += "\tpush\t" + hex(unsigned(r), 2) + "\n";
-                // The interrupted code may run on another bank: a __using
-                // handler of lower priority, or assembly that selected one.
-                pro += "\tmov\tpsw,#0x00\n";
-                for (int r = 7; r >= 0; --r) epi += "\tpop\t" + hex(unsigned(r), 2) + "\n";
-                fi.ownStack += 8;
-            }
-            epi += "\tpop\tpsw\n\tpop\tdph\n\tpop\tdpl\n\tpop\tb\n\tpop\tacc\n";
+            // Save what the handler and its calls change. Registers R0-R7
+            // are those of bank 0, or the handler's own bank.
+            using namespace mcc51::mir;
+            PhysMask regs = MF.bank ? 0 : MF.clobbers & kAllR;
+            PhysMask save = fi.special;
+            if (MF.bank || regs) save |= bit(CY); // selecting the bank writes PSW
+            static const std::pair<Phys, const char *> kSaved[] = {
+                {A, "acc"}, {B, "b"}, {DPL, "dpl"}, {DPH, "dph"}, {CY, "psw"}};
+            for (auto [p, name] : kSaved)
+                if (save & bit(p)) {
+                    pro += std::string("\tpush\t") + name + "\n";
+                    epi = std::string("\tpop\t") + name + "\n" + epi;
+                    fi.ownStack += 1;
+                }
+            for (int r = 0; r < 8; ++r)
+                if (regs & bit(Phys(r))) {
+                    pro += "\tpush\t" + hex(unsigned(r), 2) + "\n";
+                    epi = "\tpop\t" + hex(unsigned(r), 2) + "\n" + epi;
+                    fi.ownStack += 1;
+                }
+            // The interrupted code may run on another bank: a __using
+            // handler of lower priority, or assembly that selected one.
+            if (MF.bank || regs) pro += "\tmov\tpsw,#" + hex(unsigned(MF.bank * 8), 2) + "\n";
         } else if (MF.critical) {
             pro = "\tmov\tc,0xaf\n\tclr\t0xaf\n\tpush\tpsw\n";
             epi = "\tpop\tpsw\n\tmov\t0xaf,c\n";
