@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arch:
+    name: Arch package and tests
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel clang cmake git llvm ninja python sdcc
+          useradd -m builder
+      - uses: actions/checkout@v7
+      - name: Build, test and package
+        # makepkg builds without NDEBUG, so LLVM's header assertions are on.
+        run: |
+          chown -R builder .
+          cd packaging/arch
+          sudo -u builder makepkg --noconfirm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arch-package
+          path: packaging/arch/mcc51-*.pkg.tar.zst
+          if-no-files-found: error
+
+  linux:
+    name: Self-contained Linux archive
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the builder image
+        run: docker build -t mcc51-linux-builder packaging/linux
+      - name: Build the archive
+        run: |
+          mkdir dist
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" mcc51-linux-builder packaging/linux/build.sh /src/dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  linux-test:
+    name: Tests of the Linux archive
+    needs: linux
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install dependencies
+        run: pacman -Syu --noconfirm --needed clang cmake gcc llvm ninja python sdcc
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-x86_64
+          path: dist
+      - name: Run the tests against the archive's mcc51
+        run: |
+          tar -xzf dist/mcc51-*-linux-x86_64.tar.gz -C dist
+          cmake -S . -B build -G Ninja
+          lit -sv build/tests --param mcc51="$(echo "$PWD"/dist/mcc51-*-linux-x86_64/bin/mcc51)"
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/metadata-action@v6
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+      - uses: docker/login-action@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # The build itself checks that the image compiles examples/blink.
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [arch, linux, linux-test, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the tag against the version
+        run: |
+          version=$(sed -n 's/^project(mcc51 VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          test "v$version" = "$GITHUB_REF_NAME"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Source archive
+        run: |
+          mkdir release
+          git archive --format=tar.gz --prefix="mcc51-$VERSION/" -o "release/mcc51-$VERSION.tar.gz" HEAD
+      - uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release
+          sha256sum * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --title "mcc51 $VERSION" --generate-notes ./*
