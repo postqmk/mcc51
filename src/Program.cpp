@@ -334,6 +334,21 @@ bool Program::load(const ProgramOptions &opts) {
     }
     if (errors_) return false;
 
+    // The linker keeps the first declaration it meets, metadata included, and
+    // only the defining unit's carries the address: put it back on
+    // declarations that came from a plain extern in another unit.
+    for (auto &[key, abs] : absolute_) {
+        GlobalVariable *GV = module_->getNamedGlobal(key);
+        if (!GV || GV->getMetadata(kMDAt)) continue;
+        if (GV->getAddressSpace() != abs.as) {
+            error(abs.loc, "declared in another memory space elsewhere");
+            continue;
+        }
+        GV->setMetadata(kMDAt, mdInt(ctx_, abs.addr));
+        GV->setMetadata(kMDCName, mdString(ctx_, key));
+    }
+    if (errors_) return false;
+
     // SDCC calls this before its own static initialization. mcc51's startup
     // already zeroes and initializes static storage, so a program that
     // defines it for that purpose loses nothing. Anything else it does would
