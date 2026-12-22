@@ -545,23 +545,44 @@ void Selector::selectMul(BinaryOperator &I) {
         return;
     }
     if (n == 2) {
-        // lo(x*y) = x0*y0 + ((x0*y1 + x1*y0) << 8)
-        int t = MF.newVReg();
-        toA(x, 0);
-        emit(Op::MOV, Operand::reg(B), byteOf(y, 0));
-        emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
-        fromA(dst(&I, 0));
-        emit(Op::MOV, Operand::vreg(t), Operand::reg(B));
-        toA(x, 0);
-        emit(Op::MOV, Operand::reg(B), byteOf(y, 1));
-        emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
-        emit(Op::ADD, Operand::reg(A), Operand::vreg(t));
-        emit(Op::MOV, Operand::vreg(t), Operand::reg(A));
-        toA(x, 1);
-        emit(Op::MOV, Operand::reg(B), byteOf(y, 0));
-        emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
-        emit(Op::ADD, Operand::reg(A), Operand::vreg(t));
-        fromA(dst(&I, 1));
+        // lo(x*y) = x0*y0 + ((x0*y1 + x1*y0) << 8), leaving out the
+        // products with a factor byte known to be zero.
+        auto zero = [](const Operand &o) { return o.kind == Operand::Imm && o.value == 0; };
+        Operand x0 = byteOf(x, 0), x1 = byteOf(x, 1), y0 = byteOf(y, 0), y1 = byteOf(y, 1);
+        std::vector<std::pair<unsigned, Operand>> cross; // x byte, y byte
+        if (!zero(x0) && !zero(y1)) cross.push_back({0, y1});
+        if (!zero(x1) && !zero(y0)) cross.push_back({1, y0});
+        int t = -1; // the high byte so far
+        if (!zero(x0) && !zero(y0)) {
+            toA(x, 0);
+            emit(Op::MOV, Operand::reg(B), y0);
+            emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
+            fromA(dst(&I, 0));
+            if (cross.empty()) {
+                emit(Op::MOV, dst(&I, 1), Operand::reg(B));
+                return;
+            }
+            t = MF.newVReg();
+            emit(Op::MOV, Operand::vreg(t), Operand::reg(B));
+        } else {
+            copy(dst(&I, 0), Operand::imm(0));
+            if (cross.empty()) {
+                copy(dst(&I, 1), Operand::imm(0));
+                return;
+            }
+        }
+        for (size_t k = 0; k < cross.size(); ++k) {
+            toA(x, cross[k].first);
+            emit(Op::MOV, Operand::reg(B), cross[k].second);
+            emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
+            if (t >= 0) emit(Op::ADD, Operand::reg(A), Operand::vreg(t));
+            if (k + 1 == cross.size()) {
+                fromA(dst(&I, 1));
+            } else {
+                if (t < 0) t = MF.newVReg();
+                emit(Op::MOV, Operand::vreg(t), Operand::reg(A));
+            }
+        }
         return;
     }
     Value *cx = x, *cy = y;
@@ -1412,11 +1433,13 @@ void Selector::selectGEP(GetElementPtrInst &I) {
             emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
             emit(Op::MOV, Operand::vreg(a), Operand::reg(A));
             emit(Op::MOV, Operand::vreg(b), Operand::reg(B));
-            movA(v1);
-            emit(Op::MOV, Operand::reg(B), Operand::imm(int(scale)));
-            emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
-            emit(Op::ADD, Operand::reg(A), Operand::vreg(b));
-            emit(Op::MOV, Operand::vreg(b), Operand::reg(A));
+            if (!(v1.kind == Operand::Imm && v1.value == 0)) {
+                movA(v1);
+                emit(Op::MOV, Operand::reg(B), Operand::imm(int(scale)));
+                emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
+                emit(Op::ADD, Operand::reg(A), Operand::vreg(b));
+                emit(Op::MOV, Operand::vreg(b), Operand::reg(A));
+            }
             t0 = Operand::vreg(a);
             t1 = Operand::vreg(b);
         }
