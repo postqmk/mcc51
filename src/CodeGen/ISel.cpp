@@ -863,7 +863,7 @@ bool Selector::foldedGEP(const Value *V, FoldedGEP *out) {
             scale = DL.getTypeAllocSize(ty).getFixedValue();
         }
         if (auto *CI = dyn_cast<ConstantInt>(*it)) {
-            off += APInt(16, uint64_t(CI->getSExtValue() * int64_t(scale)));
+            off += APInt(16, uint64_t(CI->getSExtValue() * int64_t(scale)), false, /*implicitTrunc=*/true);
             continue;
         }
         if (index || scale != 1 || !(*it)->getType()->isIntegerTy(16)) return false;
@@ -1362,7 +1362,7 @@ void Selector::selectGEP(GetElementPtrInst &I) {
             ty = ty->isArrayTy() ? ty->getArrayElementType() : ty;
             scale = DL.getTypeAllocSize(ty).getFixedValue();
         }
-        if (auto *CI = dyn_cast<ConstantInt>(v)) constOff += APInt(16, uint64_t(CI->getSExtValue() * int64_t(scale)));
+        if (auto *CI = dyn_cast<ConstantInt>(v)) constOff += APInt(16, uint64_t(CI->getSExtValue() * int64_t(scale)), false, /*implicitTrunc=*/true);
         else vars.push_back({v, scale});
     }
     Value *base = I.getPointerOperand();
