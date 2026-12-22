@@ -26,7 +26,8 @@ namespace {
 
 int usage() {
     errs() << "usage: mcc51 link [--code-size N] [--xram-size N] [--pipeline P] [--emit-ir F]\n"
-              "                  [--stop-after link|ir] [--keep-function NAME]... [--inline-threshold N]\n"
+              "                  [--stop-after link|ir] [--keep-function NAME]... [--inline-function NAME]...\n"
+              "                  [--inline-threshold N]\n"
               "                  [--no-peephole] [--no-promote-data] [--no-paged-jumps] [--demote-all] [-v]\n"
               "                  unit.bc... -o firmware.hex\n";
     return 2;
@@ -146,6 +147,9 @@ int linkMain(int argc, char **argv) {
         } else if (a == "--keep-function") {
             if (!value(v)) return usage();
             opts.keepFunctions.push_back(v);
+        } else if (a == "--inline-function") {
+            if (!value(v)) return usage();
+            opts.inlineFunctions.push_back(v);
         } else if (a == "--inline-threshold") {
             if (!value(inlineThreshold)) return usage();
         } else if (a == "--emit-ir") {

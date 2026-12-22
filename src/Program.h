@@ -22,6 +22,10 @@ struct ProgramOptions {
     // Functions to keep out of line under their own symbol, for probes and
     // debugging. Matches the C name, including renamed statics (name.N).
     std::vector<std::string> keepFunctions;
+    // Functions to inline at every direct call, matched the same way. A
+    // build can name small functions on its hot path that it cannot mark
+    // inline in their source.
+    std::vector<std::string> inlineFunctions;
 };
 
 extern const char *const kDefaultPipeline;

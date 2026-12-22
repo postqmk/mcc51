@@ -351,14 +351,16 @@ bool Program::load(const ProgramOptions &opts) {
     // A definition replaces a marked declaration from another unit, so mark
     // the program again.
     std::vector<GlobalValue *> kept = markAsmRefs(*module_, false);
+    auto named = [](const Function &F, const std::string &name) {
+        StringRef n = F.getName();
+        return !F.isDeclaration() &&
+               (n == name || (n.starts_with(name + ".") &&
+                              n.drop_front(name.size() + 1).find_first_not_of("0123456789") == StringRef::npos));
+    };
     for (const std::string &name : keepFunctions_) {
         bool found = false;
         for (Function &F : *module_) {
-            StringRef n = F.getName();
-            if (F.isDeclaration() || !(n == name || (n.starts_with(name + ".") &&
-                                                      n.drop_front(name.size() + 1).find_first_not_of("0123456789") ==
-                                                          StringRef::npos)))
-                continue;
+            if (!named(F, name)) continue;
             F.addFnAttr(Attribute::NoInline);
             F.addFnAttr(kAttrKeep);
             kept.push_back(&F);
@@ -366,6 +368,22 @@ bool Program::load(const ProgramOptions &opts) {
         }
         // Probe lists are shared between builds; a function one build lacks is fine.
         if (!found && opts.verbose) errs() << "mcc51: --keep-function " << name << ": not in this program\n";
+    }
+    for (const std::string &name : opts.inlineFunctions) {
+        bool found = false;
+        for (Function &F : *module_) {
+            if (!named(F, name)) continue;
+            found = true;
+            if (F.hasFnAttribute(kAttrKeep)) continue; // --keep-function wins
+            if (F.hasFnAttribute(Attribute::NoInline) || F.hasFnAttribute(Attribute::Naked)) {
+                errs() << where(F) << ": warning: --inline-function " << name << ": '" << F.getName()
+                       << "' is " << (F.hasFnAttribute(Attribute::Naked) ? "naked" : "noinline")
+                       << " and stays out of line\n";
+                continue;
+            }
+            F.addFnAttr(Attribute::AlwaysInline);
+        }
+        if (!found && opts.verbose) errs() << "mcc51: --inline-function " << name << ": not in this program\n";
     }
     if (!kept.empty()) appendToCompilerUsed(*module_, kept);
     runtimeUnitDir_ = commonDirectory(opts.inputs) + "/mcc51rt/";
