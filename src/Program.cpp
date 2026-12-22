@@ -8,6 +8,7 @@
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringSet.h>
 #include <llvm/Analysis/CallGraph.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DebugInfoMetadata.h>
@@ -455,11 +456,39 @@ bool Program::linkRuntime() {
 }
 
 // Replace operations the backend leaves to the runtime with calls:
-// division and remainder (except unsigned 8-bit, which DIV AB does) and
-// multiplication wider than 16 bits.
+// division and remainder (except those that fit DIV AB, see
+// narrowDivision) and multiplication wider than 16 bits.
 bool isSparseFactor(const Value *V) {
     auto *CI = dyn_cast<ConstantInt>(V);
     return CI && CI->getValue().popcount() <= kSparseFactorBits;
+}
+
+// A division or remainder whose operands fit in 8 bits, as one DIV AB:
+// unsigned operands directly, signed ones on their magnitudes, which are
+// at most 128, with the sign put back. Null if the operands may not fit.
+static Value *narrowDivision(BinaryOperator *BO) {
+    const DataLayout &DL = BO->getModule()->getDataLayout();
+    Type *T = BO->getType();
+    unsigned w = T->getIntegerBitWidth();
+    bool rem = BO->getOpcode() == Instruction::URem || BO->getOpcode() == Instruction::SRem;
+    bool isSigned = BO->getOpcode() == Instruction::SDiv || BO->getOpcode() == Instruction::SRem;
+    Value *x = BO->getOperand(0), *y = BO->getOperand(1);
+    auto fitsUnsigned = [&](Value *v) { return computeKnownBits(v, DL, nullptr, BO).countMinLeadingZeros() >= w - 8; };
+    auto fitsSigned = [&](Value *v) { return ComputeNumSignBits(v, DL, nullptr, BO) >= w - 7; };
+    IRBuilder<> B(BO);
+    Type *I8 = B.getInt8Ty();
+    auto divide = [&](Value *a, Value *b) { return rem ? B.CreateURem(a, b) : B.CreateUDiv(a, b); };
+    if (w > 8 && fitsUnsigned(x) && fitsUnsigned(y))
+        return B.CreateZExt(divide(B.CreateTrunc(x, I8), B.CreateTrunc(y, I8)), T);
+    if (!isSigned || !fitsSigned(x) || !fitsSigned(y)) return nullptr;
+    Value *x8 = B.CreateSExtOrTrunc(x, I8), *y8 = B.CreateSExtOrTrunc(y, I8);
+    Value *zero = ConstantInt::get(I8, 0);
+    Value *xn = B.CreateICmpSLT(x8, zero), *yn = B.CreateICmpSLT(y8, zero);
+    Value *ax = B.CreateSelect(xn, B.CreateNeg(x8), x8), *ay = B.CreateSelect(yn, B.CreateNeg(y8), y8);
+    Value *r = B.CreateZExtOrTrunc(divide(ax, ay), T);
+    // The quotient is negative when the signs differ, the remainder when
+    // the dividend is.
+    return B.CreateSelect(rem ? xn : B.CreateXor(xn, yn), B.CreateNeg(r), r);
 }
 
 bool Program::lowerOps() {
@@ -486,6 +515,13 @@ bool Program::lowerOps() {
             default: break;
             }
             if (!op || (w <= 8 && !isSigned && BO->getOpcode() != Instruction::Mul)) continue;
+            if (BO->getOpcode() != Instruction::Mul)
+                if (Value *n = narrowDivision(BO)) {
+                    n->takeName(BO);
+                    BO->replaceAllUsesWith(n);
+                    BO->eraseFromParent();
+                    continue;
+                }
             // Wider products were expanded into 32-bit ones before.
             bool mul = BO->getOpcode() == Instruction::Mul;
             unsigned n = w <= 8 ? 8 : w <= 16 ? 16 : w <= 32 ? 32 : w <= 64 && !mul ? 64 : 0;

@@ -160,7 +160,11 @@ and anything else is reported (`tests/exec/overflow-wide.c`,
 `tests/generated/checked.py`). Multiplication of 64-bit integers becomes
 32-bit multiplications, fewer when known bits show narrower factors.
 Division and remainder call runtime helpers, as at 16 and 32 bits.
-Floating point is not supported and is reported.
+When known bits show that both operands of a division or remainder fit
+in 8 bits, at any width, it is one `DIV AB` instead. Unsigned operands
+are divided directly, signed ones as magnitudes of at most 128, and the
+sign is put back afterwards. This covers the `char` operands C promotes
+to `int` (`tests/exec/div8.c`). Floating point is not supported and is reported.
 
 LLVM also forms integers that are not whole bytes, such as i9 for an
 overflow check that mixes `int8_t` and `uint8_t`. They are widened to whole
