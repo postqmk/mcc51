@@ -13,9 +13,12 @@ frames along the call graph, interrupt handlers included, and bounds the
 worst-case stack depth at link time.
 
 It targets the Sino Wealth SH68F90 and generates all application code of
-[PQMK](https://github.com/postqmk) for two SH68F90 keyboards. The generated
-code uses only the standard 8051 core and assumes 256 bytes of IRAM. Other
-derivatives haven't been tested.
+[PQMK](https://github.com/postqmk) for two SH68F90 keyboards. The default
+profile uses the standard 8051 core and assumes 256 bytes of IRAM.
+At link time, `-mcpu=sh68f90` enables the second data pointer and paged
+peripheral stores. See [CPU profiles](docs/ABI.md#cpu-profiles) for the
+interrupt contract and how to disable paged stores. Other derivatives
+haven't been tested.
 
 ## Install
 

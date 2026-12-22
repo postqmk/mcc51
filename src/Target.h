@@ -56,10 +56,11 @@ struct CpuProfile {
     // while INSCON.DPS (0x86 bit 0) is set. Copies keep source and
     // destination in separate pointers (Selector::copyLoop).
     bool dualDptr;
+    bool xpage; // MOVX @Ri takes the high byte from XPAGE.
 };
 inline constexpr CpuProfile kCpuProfiles[] = {
-    {"8051", false},   // any MCS-51 core: standard SFRs only
-    {"sh68f90", true}, // Sino Wealth SH68F90 (manual CV1.0, 7.1.2)
+    {"8051", false, false},   // any MCS-51 core: standard SFRs only
+    {"sh68f90", true, true},  // Sino Wealth SH68F90 (manual CV1.0, 7.1.2)
 };
 inline const CpuProfile *findCpu(std::string_view name) {
     for (const CpuProfile &p : kCpuProfiles)
@@ -68,7 +69,7 @@ inline const CpuProfile *findCpu(std::string_view name) {
 }
 // SH68F90 extension registers. INSCON is 0 after reset: one data pointer,
 // 8-bit MUL and DIV.
-constexpr unsigned kSfrDpl1 = 0x84, kSfrDph1 = 0x85, kSfrInscon = 0x86;
+constexpr unsigned kSfrDpl1 = 0x84, kSfrDph1 = 0x85, kSfrInscon = 0x86, kSfrXpage = 0xf7;
 
 // Metadata and attribute names attached during unit normalization.
 constexpr const char *kMDUnit = "mcc51.unit";       // !{!"quantum/keyboard"}

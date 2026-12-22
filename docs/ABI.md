@@ -191,7 +191,7 @@ names it. Unknown names are rejected. `src/Target.h` holds the profiles.
 | Profile | Extensions |
 | --- | --- |
 | `8051` (default) | None. Standard SFRs only. |
-| `sh68f90` | DPTR1 (`DPL1` 0x84, `DPH1` 0x85), selected by `INSCON.DPS` (0x86 bit 0) |
+| `sh68f90` | DPTR1 (`DPL1` 0x84, `DPH1` 0x85), selected by `INSCON.DPS` (0x86 bit 0), and `XPAGE` (0xF7) for paged MOVX |
 
 Under `sh68f90`:
 
@@ -209,9 +209,23 @@ Under `sh68f90`:
 - **Assembly** keeps INSCON at 0 wherever interrupts may occur and leaves
   DPL1 and DPH1 alone. Naked handlers get no saves: one that uses DPTR
   must clear INSCON itself.
-- **Not used yet:** 16-bit `MUL` and `DIV` (`INSCON` bits 2 and 3, `AUXC`
-  0xF1) and `XPAGE` (0xF7). Under both profiles code expects these in their
-  reset state.
+- **XPAGE** supplies the high byte for `MOVX @Ri`. In a straight-line run
+  of at least four volatile XDATA byte transfers, DPTR can walk the source
+  while R0 and R1 address consecutive absolute registers at 0xFF80–0xFFFF.
+  Each step can add a constant and write a constant to a second register
+  array before writing the result. The order and number of accesses stay
+  the same, including when source and destination overlap.
+- **Interrupt contract for XPAGE.** Each generated stream saves the incoming
+  page, selects 0xFF and restores the page before any call or other user
+  code. An interrupt may see 0xFF. Handlers that explicitly use XPAGE
+  (including through callees or assembly) must set their own page and
+  preserve the interrupted value. Foreground code may still use the SFR,
+  for example in a flash programming sequence with interrupts masked.
+  Link with `-mno-xpage` to keep DPTR1 without borrowing XPAGE on boards
+  where the peripheral mapping or interrupt contract is uncertain.
+  The link stamp records whether paged stores are enabled.
+- The compiler uses 8-bit `MUL` and `DIV` and expects `INSCON` bits 2 and
+  3 and `AUXC` (0xF1) in their reset state.
 
 ## Interrupts and critical sections
 

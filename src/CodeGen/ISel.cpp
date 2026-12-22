@@ -150,6 +150,7 @@ private:
     void selectCast(CastInst &I);
     void selectICmp(ICmpInst &I);
     void selectSelect(SelectInst &I);
+    Instruction *pagedStream(LoadInst &first);
     void selectLoad(LoadInst &I);
     void selectStore(StoreInst &I);
     void selectGEP(GetElementPtrInst &I);
@@ -393,8 +394,16 @@ bool Selector::run() {
             // Only now are the argument registers free to receive these.
             for (auto &[d, s] : overflow) emit(Op::MOV, d, s);
         }
-        for (Instruction &I : BB) {
+        for (Instruction *ip = &BB.front(); ip;) {
+            Instruction &I = *ip;
+            ip = I.getNextNode();
             srcInst_ = &I;
+            if (auto *L = dyn_cast<LoadInst>(&I); L && C.cpu->xpage && !MF.naked && L->isVolatile()) {
+                if (Instruction *after = pagedStream(*L)) {
+                    ip = after;
+                    continue;
+                }
+            }
             if (isa<PHINode>(&I)) continue; // copies are placed in predecessors
             select(I);
             if (failed_) return false;
@@ -1342,6 +1351,133 @@ void Selector::storeBytes(Addr &a, const std::vector<Operand> &in, bool) {
         fail("store to __code memory");
         return;
     }
+}
+
+// An unrolled stream of volatile byte accesses to a peripheral register
+// array. DPTR walks the source (even across a page boundary); @Ri walks
+// the destination. A paired constant store may precede each data store.
+// Match a straight-line prefix only. Every consumed SSA result must be
+// private to it. Keep the order even when source and destination overlap.
+Instruction *Selector::pagedStream(LoadInst &first) {
+    auto output = [&](StoreInst *S) -> int {
+        if (!S || !S->isVolatile() || S->isAtomic() || S->getPointerAddressSpace() != AS_XDATA ||
+            !S->getValueOperand()->getType()->isIntegerTy(8))
+            return -1;
+        auto *K = dyn_cast<Constant>(S->getPointerOperand());
+        PtrConst p;
+        if (!K || !ptrConst(K, p) || p.fn) return -1;
+        if (p.gv) {
+            const auto &place = C.globals.at(p.gv);
+            if (!place.absolute || place.kind != GlobalPlace::Xram) return -1;
+            p.offset += place.addr;
+        }
+        // Stay in the SH68F90 peripheral window. Compare subsequent
+        // addresses at full width so an 8-bit pointer never wraps mid-run.
+        return p.offset >= 0xff80 && p.offset <= 0xffff ? int(p.offset) : -1;
+    };
+
+    Value *base = first.getPointerOperand();
+    Instruction *next = &first;
+    unsigned n = 0;
+    int dst = -1, prefix = -1, fill = -1, bias = 0;
+    for (; n < 128; ++n) {
+        Instruction *I = next;
+        // A variable base normally gets one GEP per load. With a fixed
+        // source address the GEP may instead be a constant expression.
+        auto *G = dyn_cast<GetElementPtrInst>(I);
+        if (G) {
+            if (!G->hasOneUse()) break;
+            I = G->getNextNode();
+        }
+        auto *L = dyn_cast<LoadInst>(I);
+        if (!L || !L->isVolatile() || L->isAtomic() || !L->getType()->isIntegerTy(8) ||
+            L->getPointerAddressSpace() != AS_XDATA || !L->hasOneUse())
+            break;
+        if (n) {
+            auto *step = dyn_cast<GEPOperator>(L->getPointerOperand());
+            APInt offset(16, 0);
+            if (!step || (G && G != L->getPointerOperand()) || step->getPointerOperand() != base ||
+                !step->accumulateConstantOffset(DL, offset) || offset != n)
+                break;
+        }
+        Value *data = L;
+        I = L->getNextNode();
+        int add = 0;
+        if (I->getOpcode() == Instruction::Add && I->getOperand(0) == L && I->hasOneUse()) {
+            auto *K = dyn_cast<ConstantInt>(I->getOperand(1));
+            if (!K) break;
+            add = int(K->getZExtValue());
+            data = I;
+            I = I->getNextNode();
+        }
+        auto *S = dyn_cast<StoreInst>(I);
+        int addr = output(S);
+        if (addr < 0) break;
+        int other = -1, value = -1;
+        if (auto *K = dyn_cast<ConstantInt>(S->getValueOperand())) {
+            other = addr;
+            value = int(K->getZExtValue());
+            S = dyn_cast<StoreInst>(S->getNextNode());
+            addr = output(S);
+        }
+        if (addr < 0 || S->getValueOperand() != data) break;
+        if (!n) {
+            dst = addr;
+            prefix = other;
+            fill = value;
+            bias = add;
+        } else if (addr != dst + int(n) || value != fill || add != bias ||
+                   (prefix >= 0 && other != prefix + int(n))) {
+            break;
+        }
+        next = S->getNextNode();
+    }
+    if (n < 4) return nullptr;
+
+    Addr source = address(base, AS_XDATA);
+    if (source.mode != Addr::XramConst && source.mode != Addr::XramPtr) return nullptr;
+    setDptr(source);
+    // Keep the incoming page live across the loop, including interrupts.
+    // Allocate it like other bytes so the allocator handles spills and banks.
+    Operand page = Operand::dir(kSfrXpage), saved = Operand::vreg(MF.newVReg());
+    emit(Op::MOV, saved, page);
+    emit(Op::MOV, page, Operand::imm(0xff));
+    if (prefix >= 0) emit(Op::MOV, Operand::reg(R0), Operand::imm(prefix & 255));
+    emit(Op::MOV, Operand::reg(R1), Operand::imm(dst & 255));
+
+    // Amortize DJNZ without a remainder loop or a long backward branch.
+    unsigned group = std::min(n, 6u);
+    while (n % group) --group;
+    Operand count = Operand::vreg(MF.newVReg()), tmp = Operand::vreg(MF.newVReg());
+    int loop = newLabel();
+    if (group < n) {
+        emit(Op::MOV, count, Operand::imm(n / group));
+        jump(loop);
+        startBlock(loop);
+    }
+    for (unsigned i = 0; i < group; ++i) {
+        emit(Op::MOVX, Operand::reg(A), Operand::of(Operand::IndDptr));
+        if (bias) emit(Op::ADD, Operand::reg(A), Operand::imm(bias));
+        if (prefix >= 0) {
+            fromA(tmp);
+            if (fill) movA(Operand::imm(fill));
+            else emit(Op::CLR, Operand::reg(A));
+            emit(Op::MOVX, Operand::of(Operand::IndR0), Operand::reg(A)).uses = bit(R0);
+            movA(tmp);
+        }
+        emit(Op::MOVX, Operand::of(Operand::IndR1), Operand::reg(A)).uses = bit(R1);
+        if (i + 1 < n) {
+            emit(Op::INC, Operand::of(Operand::Dptr));
+            if (prefix >= 0) emit(Op::INC, Operand::reg(R0));
+            emit(Op::INC, Operand::reg(R1));
+        }
+    }
+    if (group < n) {
+        emit(Op::DJNZ, count, Operand::label(loop));
+        startBlock(newLabel());
+    }
+    emit(Op::MOV, page, saved);
+    return next;
 }
 
 void Selector::selectLoad(LoadInst &I) {

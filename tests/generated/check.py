@@ -21,7 +21,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "../exec")]
 import progen  # noqa: E402
-from run import DUAL_DPTR, simulate  # noqa: E402
+from run import SH68F90_CONFIG, simulate  # noqa: E402
 
 MODES = {"release": [], "reduced": ["--pipeline", "globaldce"], "nopeep": ["--no-peephole"], "demoted": ["--demote-all"],
          "sh68f90": ["-mcpu=sh68f90"]}
@@ -47,7 +47,7 @@ def attempt(args, source, expected, modes, limit=LIMIT):
                 out.append((mode, "full" if FULL.search(r.stderr) else "build", r.stderr))
                 continue
             try:
-                text, reason = simulate(args.s51, image, limit, DUAL_DPTR if mode == "sh68f90" else "")
+                text, reason = simulate(args.s51, image, limit, SH68F90_CONFIG if mode == "sh68f90" else "")
             except subprocess.TimeoutExpired:
                 text, reason = None, "simulator timeout"
             got = (text or "").split()

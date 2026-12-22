@@ -31,7 +31,7 @@ int usage() {
               "                  [--stop-after link|ir] [--keep-function NAME]... [--inline-function NAME]...\n"
               "                  [--inline-threshold N]\n"
               "                  [--no-peephole] [--no-promote-data] [--no-paged-jumps] [--demote-all] [-v]\n"
-              "                  [-mcpu=8051|sh68f90]\n"
+              "                  [-mcpu=8051|sh68f90] [-mno-xpage]\n"
               "                  unit.bc... -o firmware.hex\n";
     return 2;
 }
@@ -97,6 +97,7 @@ bool writeStamp(const std::string &output, const Program &program, const Backend
     json::Object stamp{{"compiler", "mcc51 " MCC51_VERSION " (LLVM " MCC51_LLVM_VERSION ")"},
                        {"output", output},
                        {"cpu", cpu.name},
+                       {"xpage", cpu.xpage},
                        {"sha256", fileSha256(output)},
                        {"units", std::move(units)},
                        {"linked", std::move(modules)},
@@ -130,7 +131,8 @@ int linkMain(int argc, char **argv) {
     std::string sdld = toolPath("sdld", "MCC51_SDLD", MCC51_SDLD);
     std::string inlineThreshold = std::to_string(kDefaultInlineThreshold);
     bool peephole = true, promoteData = true, pagedJumps = true, demoteAll = false;
-    const CpuProfile *cpu = &kCpuProfiles[0]; // -mcpu
+    CpuProfile cpu = kCpuProfiles[0]; // -mcpu
+    bool disableXpage = false;
     unsigned long codeSize = 0xc000, xramSize = 0x1000;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -165,6 +167,8 @@ int linkMain(int argc, char **argv) {
             if (!value(emitIR)) return usage();
         } else if (a == "--stop-after") {
             if (!value(stopAfter)) return usage();
+        } else if (a == "-mno-xpage") {
+            disableXpage = true;
         } else if (a == "--no-peephole") {
             peephole = false;
         } else if (a == "--no-paged-jumps") {
@@ -176,13 +180,14 @@ int linkMain(int argc, char **argv) {
         } else if (a == "-v") {
             opts.verbose = true;
         } else if (StringRef(a).starts_with("-mcpu=")) {
-            cpu = findCpu(a.substr(6));
-            if (!cpu) {
+            const CpuProfile *profile = findCpu(a.substr(6));
+            if (!profile) {
                 errs() << "mcc51 link: unknown CPU '" << a.substr(6) << "'; known:";
                 for (const CpuProfile &p : kCpuProfiles) errs() << " " << p.name;
                 errs() << "\n";
                 return 2;
             }
+            cpu = *profile;
         } else if (a[0] == '-') {
             errs() << "mcc51 link: unsupported option " << a << "\n";
             return 2;
@@ -199,7 +204,8 @@ int linkMain(int argc, char **argv) {
 
     LLVMContext ctx;
     Program program(ctx);
-    program.setCpu(cpu);
+    if (disableXpage) cpu.xpage = false;
+    program.setCpu(&cpu);
     if (!program.load(opts)) return 1;
     program.internalize();
     program.prepare();
@@ -230,11 +236,11 @@ int linkMain(int argc, char **argv) {
     bopts.pagedJumps = pagedJumps;
     bopts.promoteData = promoteData;
     bopts.demoteAll = demoteAll;
-    bopts.cpu = cpu;
+    bopts.cpu = &cpu;
     BackendResult result;
     if (!generateProgram(program.module(), bopts, &result)) return 1;
     removeStaleModules(program, result);
-    return writeStamp(output, program, result, *cpu) ? 0 : 1;
+    return writeStamp(output, program, result, cpu) ? 0 : 1;
 }
 
 } // namespace mcc51
