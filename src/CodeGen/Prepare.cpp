@@ -8,6 +8,8 @@
 #include "Target.h"
 
 #include <llvm/ADT/SetVector.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -115,6 +117,49 @@ std::vector<Function *> indirectTargets(Module &M, FunctionType *FT) {
     return out;
 }
 
+// Every function a constant initializer names.
+void functionsIn(const Constant *C, SetVector<Function *> &out) {
+    if (auto *F = dyn_cast<Function>(C)) {
+        if (!F->isDeclaration()) out.insert(const_cast<Function *>(F));
+        return;
+    }
+    for (const Use &U : C->operands())
+        if (auto *K = dyn_cast<Constant>(U.get())) functionsIn(K, out);
+}
+
+// The functions an indirect callee can be when it is a whole entry loaded
+// from a constant table, possibly cast through an integer of pointer size
+// (as C51 programs write their dispatch tables), or a select or phi of
+// such values. False if it is anything else.
+bool tableTargets(const DataLayout &DL, Value *V, SetVector<Function *> &out, SmallPtrSet<Value *, 8> &seen) {
+    if (!seen.insert(V).second) return true;
+    V = V->stripPointerCasts();
+    if (auto *F = dyn_cast<Function>(V)) {
+        if (!F->isDeclaration()) out.insert(F);
+        return true;
+    }
+    auto *Op = dyn_cast<Operator>(V);
+    if (Op && (Op->getOpcode() == Instruction::IntToPtr || Op->getOpcode() == Instruction::PtrToInt) &&
+        DL.getTypeSizeInBits(Op->getType()) == DL.getTypeSizeInBits(Op->getOperand(0)->getType()))
+        return tableTargets(DL, Op->getOperand(0), out, seen);
+    if (auto *LI = dyn_cast<LoadInst>(V)) {
+        auto *GV = dyn_cast<GlobalVariable>(getUnderlyingObject(LI->getPointerOperand()));
+        if (!GV || !GV->isConstant() || !GV->hasDefinitiveInitializer() ||
+            DL.getTypeSizeInBits(LI->getType()) != DL.getPointerSizeInBits(AS_PROGRAM))
+            return false;
+        functionsIn(GV->getInitializer(), out);
+        return true;
+    }
+    if (auto *S = dyn_cast<SelectInst>(V))
+        return tableTargets(DL, S->getTrueValue(), out, seen) && tableTargets(DL, S->getFalseValue(), out, seen);
+    if (auto *P = dyn_cast<PHINode>(V)) {
+        for (Value *In : P->incoming_values())
+            if (!tableTargets(DL, In, out, seen)) return false;
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 // Direct and possible indirect callees of F.
@@ -125,6 +170,12 @@ SetVector<Function *> calleesOf(Module &M, Function &F) {
         if (!CB || CB->isInlineAsm()) continue;
         if (Function *G = CB->getCalledFunction()) {
             if (!G->isDeclaration()) out.insert(G);
+            continue;
+        }
+        SetVector<Function *> fromTables;
+        SmallPtrSet<Value *, 8> seen;
+        if (tableTargets(M.getDataLayout(), CB->getCalledOperand(), fromTables, seen)) {
+            out.insert(fromTables.begin(), fromTables.end());
         } else {
             for (Function *G : indirectTargets(M, CB->getFunctionType())) out.insert(G);
         }

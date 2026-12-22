@@ -19,6 +19,12 @@
 // RUN: not %mcc51 link %t.c.bc -o %t.hex 2>&1 | FileCheck --check-prefix=CHAIN %s
 // RUN: %mcc51 -c -DTYPES %s -o %t.t.bc
 // RUN: %mcc51 link %t.t.bc -o %t.hex
+// RUN: %mcc51 -c -DTABLES %s -o %t.tb.bc
+// RUN: %mcc51 link %t.tb.bc -o %t.hex
+// RUN: %mcc51 -c -DINTTABLES %s -o %t.it.bc
+// RUN: %mcc51 link %t.it.bc -o %t.hex
+// RUN: %mcc51 -c -DTABLESELF %s -o %t.ts.bc
+// RUN: not %mcc51 link %t.ts.bc -o %t.hex 2>&1 | FileCheck --check-prefix=TABLESELF %s
 #include <stdint.h>
 
 typedef uint8_t (*fn_t)(uint8_t);
@@ -78,6 +84,29 @@ static uint8_t (*volatile inner)(uint16_t) = leaf;
 static uint8_t outer(uint8_t n) { uint8_t l = n * three; return inner(n) + l; }
 volatile fn_t start = outer;
 #define CALL start(3)
+#elif defined TABLES
+// A pointer loaded from a constant table can only be one of its entries.
+static uint8_t leaf(uint8_t n) { return n + three; }
+static uint8_t leaf2(uint8_t n) { return n - three; }
+static const fn_t leaves[] = {leaf, leaf2};
+static uint8_t outer(uint8_t n) { uint8_t l = n * three; return leaves[three & 1](n) + l; }
+static const fn_t roots[] = {outer, leaf};
+#define CALL roots[three & 1](3)
+#elif defined INTTABLES
+// The same with tables of integers and casts, as C51 programs write them.
+static uint8_t leaf(uint8_t n) { return n + three; }
+static uint8_t leaf2(uint8_t n) { return n - three; }
+static const uint16_t leaves[] = {(uint16_t)leaf, (uint16_t)leaf2};
+static uint8_t outer(uint8_t n) { uint8_t l = n * three; return ((fn_t)leaves[three & 1])(n) + l; }
+static const uint16_t roots[] = {(uint16_t)outer, (uint16_t)leaf};
+#define CALL ((fn_t)roots[three & 1])(3)
+#elif defined TABLESELF
+// TABLESELF: error: recursive function 'outer' {{.*}}(outer -> outer){{.*}}through a pointer
+static uint8_t leaf(uint8_t n) { return n + three; }
+static uint8_t outer(uint8_t n);
+static const fn_t table[] = {outer, leaf};
+static uint8_t outer(uint8_t n) { uint8_t l = n * three; return table[three & 1](n) + l; }
+#define CALL table[three & 1](3)
 #endif
 
 void main(void) { out = CALL; }

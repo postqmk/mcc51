@@ -108,9 +108,12 @@ object the pointer refers to.
 - There are no reentrant functions, so recursion is rejected, with the
   cycle in the message (`tests/link/recursion.c`). The check runs on the
   graph that frame overlay and the stack bound use. In that graph a call
-  through a pointer reaches every function of the same type whose address
-  is taken. A program can be rejected for a cycle it never runs. Giving the
-  two functions different types resolves it.
+  through a pointer loaded from a constant table, also through an integer
+  cast as C51 programs write it, reaches the functions in that table
+  (`tests/exec/table-dispatch.c`). Any other call through a pointer reaches
+  every function of the same type whose address is taken. A program can be
+  rejected for a cycle it never runs. Giving the two functions different
+  types resolves it.
 - Inline assembly counts as calling every C function it names, and as taking its
   address too unless the name is the target of a call or a branch,
   so a C pointer may reach the function too (`tests/exec/asm-address.c`).
