@@ -76,6 +76,9 @@ public:
     // Lower SDCC hooks and recognised runtime calls before optimization.
     void prepare();
     bool optimize(const std::string &pipeline);
+    // Copy and fill loops as llvm.memcpy and llvm.memset where the backend
+    // expands those into counted loops; run after the default pipeline.
+    void recognizeCopyLoops();
     // Replace division and wide multiplication by runtime calls, link the
     // runtime modules they need and optimize again.
     bool lowerLibcalls(const std::string &pipeline);

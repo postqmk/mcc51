@@ -8,6 +8,13 @@
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringSet.h>
 #include <llvm/Analysis/CallGraph.h>
+#include <llvm/Analysis/AliasAnalysis.h>
+#include <llvm/Analysis/AssumptionCache.h>
+#include <llvm/Analysis/LoopInfo.h>
+#include <llvm/Analysis/ScalarEvolution.h>
+#include <llvm/Analysis/ScalarEvolutionExpressions.h>
+#include <llvm/Analysis/TargetLibraryInfo.h>
+#include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/IR/Constants.h>
@@ -29,6 +36,8 @@
 #include <llvm/Transforms/IPO/Internalize.h>
 #include <llvm/Transforms/Scalar/InferAddressSpaces.h>
 #include <llvm/Transforms/Utils/Local.h>
+#include <llvm/Transforms/Utils/LoopRotationUtils.h>
+#include <llvm/Transforms/Utils/LowerMemIntrinsics.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 
 #include <cctype>
@@ -633,6 +642,84 @@ struct SpecializeGlobalsPass : PassInfoMixin<SpecializeGlobalsPass> {
 // The space a generic pointer argument or result is known to come from.
 constexpr int kAnySpace = -1, kNoSpace = -2;
 
+// Whether the backend expands a memory intrinsic as a counted loop: a
+// constant length into XDATA, from XDATA or CODE (see Selector::copyLoop).
+bool countedLoop(const MemIntrinsic &MI) {
+    auto *len = dyn_cast<ConstantInt>(MI.getLength());
+    if (!len || len->getZExtValue() > 0xffff || MI.getDestAddressSpace() != AS_XDATA) return false;
+    if (isa<MemSetInst>(MI)) return true;
+    if (auto *MC = dyn_cast<MemCpyInst>(&MI))
+        return MC->getSourceAddressSpace() == AS_XDATA || MC->getSourceAddressSpace() == AS_CODE;
+    return false;
+}
+
+// Bytes of a constant-length intrinsic, or none.
+std::optional<uint64_t> constantLength(const MemIntrinsic &MI) {
+    if (auto *len = dyn_cast<ConstantInt>(MI.getLength())) return len->getZExtValue();
+    return std::nullopt;
+}
+
+// A loop that copies or fills more than 8 elements, one store per
+// iteration through a pointer that steps by the element size, of a value
+// that is invariant or loaded the same way from memory the store cannot
+// reach; and tests its exit at the top.
+bool copyLoopCandidate(Loop *L, ScalarEvolution &SE, AAResults &AA) {
+    BasicBlock *H = L->getHeader(), *latch = L->getLoopLatch();
+    if (!L->isInnermost() || L->getNumBlocks() != 2 || !latch || latch == H || !L->isLoopExiting(H) ||
+        L->isLoopExiting(latch) || SE.getSmallConstantTripCount(L) <= 8)
+        return false;
+    StoreInst *store = nullptr;
+    for (BasicBlock *BB : L->blocks())
+        for (Instruction &I : *BB) {
+            if (auto *S = dyn_cast<StoreInst>(&I)) {
+                if (store || !S->isSimple()) return false;
+                store = S;
+            } else if (I.mayHaveSideEffects() || (I.mayReadFromMemory() && !isa<LoadInst>(I))) {
+                return false;
+            }
+        }
+    if (!store || store->getParent() != latch) return false;
+    const DataLayout &DL = H->getDataLayout();
+    auto strided = [&](Value *P, Type *T) {
+        auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(P));
+        if (!AR || AR->getLoop() != L || !AR->isAffine()) return false;
+        auto *step = dyn_cast<SCEVConstant>(AR->getStepRecurrence(SE));
+        return step && step->getAPInt() == DL.getTypeStoreSize(T).getFixedValue();
+    };
+    Value *V = store->getValueOperand();
+    if (!strided(store->getPointerOperand(), V->getType())) return false;
+    if (L->isLoopInvariant(V)) return true;
+    auto *load = dyn_cast<LoadInst>(V);
+    // Overlapping copies would become memmove, which has no counted loop.
+    return load && load->isSimple() && L->contains(load) && strided(load->getPointerOperand(), load->getType()) &&
+           AA.isNoAlias(MemoryLocation::getBeforeOrAfter(load->getPointerOperand()),
+                        MemoryLocation::getBeforeOrAfter(store->getPointerOperand()));
+}
+
+// Rotates the copy loop candidates, so that loop idiom recognition sees
+// their store run on every iteration. Other loops keep their form.
+struct RotateCopyLoopsPass : PassInfoMixin<RotateCopyLoopsPass> {
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM) {
+        auto &LI = FAM.getResult<LoopAnalysis>(F);
+        auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
+        auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+        auto &AC = FAM.getResult<AssumptionAnalysis>(F);
+        auto &TTI = FAM.getResult<TargetIRAnalysis>(F);
+        auto &AA = FAM.getResult<AAManager>(F);
+        SimplifyQuery SQ(F.getDataLayout(), &DT, &AC);
+        bool changed = false;
+        for (Loop *L : LI.getLoopsInPreorder())
+            if (copyLoopCandidate(L, SE, AA))
+                changed |= LoopRotation(L, &LI, &TTI, &AC, &DT, &SE, nullptr, SQ, false, unsigned(-1), false);
+        if (!changed) return PreservedAnalyses::all();
+        PreservedAnalyses PA;
+        PA.preserve<LoopAnalysis>();
+        PA.preserve<DominatorTreeAnalysis>();
+        return PA;
+    }
+};
+
+
 int originSpace(const Value *V) {
     if (isa<ConstantPointerNull>(V) || isa<UndefValue>(V)) return kAnySpace;
     if (auto *C = dyn_cast<AddrSpaceCastOperator>(V)) {
@@ -832,7 +919,71 @@ bool Program::optimize(const std::string &pipeline) {
         return false;
     }
     MPM.run(*module_, MAM);
+    if (pipeline.empty()) recognizeCopyLoops();
     return true;
+}
+
+void Program::recognizeCopyLoops() {
+    Module &M = *module_;
+    // Loop idiom recognition forms only what library info allows: memcpy
+    // and memset here, never other functions. The freestanding attribute
+    // would allow none, so it is lifted for this pass.
+    std::vector<Function *> freestanding;
+    std::set<const Instruction *> before;
+    for (Function &F : M) {
+        if (F.hasFnAttribute("no-builtins")) {
+            F.removeFnAttr("no-builtins");
+            freestanding.push_back(&F);
+        }
+        for (Instruction &I : instructions(F))
+            if (isa<MemIntrinsic>(I)) before.insert(&I);
+    }
+    TargetLibraryInfoImpl TLII(M.getTargetTriple());
+    TLII.disableAllFunctions();
+    TLII.setAvailable(LibFunc_memcpy);
+    TLII.setAvailable(LibFunc_memset);
+    LoopAnalysisManager LAM;
+    FunctionAnalysisManager FAM;
+    CGSCCAnalysisManager CGAM;
+    ModuleAnalysisManager MAM;
+    FAM.registerPass([&] { return TargetLibraryAnalysis(TLII); });
+    PassBuilder PB;
+    PB.registerModuleAnalyses(MAM);
+    PB.registerCGSCCAnalyses(CGAM);
+    PB.registerFunctionAnalyses(FAM);
+    PB.registerLoopAnalyses(LAM);
+    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+    PB.registerPipelineParsingCallback(
+        [](StringRef name, FunctionPassManager &FPM, ArrayRef<PassBuilder::PipelineElement>) {
+            if (name != "mcc51-rotate-copy-loops") return false;
+            FPM.addPass(RotateCopyLoopsPass());
+            return true;
+        });
+    ModulePassManager MPM;
+    cantFail(PB.parsePassPipeline(MPM, "function(loop-simplify,lcssa,mcc51-rotate-copy-loops,loop(loop-idiom,"
+                                       "loop-deletion),simplifycfg,instcombine<no-verify-fixpoint>)"));
+    MPM.run(M, MAM);
+    for (Function *F : freestanding) F->addFnAttr("no-builtins");
+    // Keep what the backend expands well: a few bytes unrolled, or a
+    // counted loop into XDATA. Other new ones become byte loops again, as
+    // they were, and so does any intrinsic the backend cannot expand.
+    TargetTransformInfo TTI(M.getDataLayout());
+    std::vector<MemIntrinsic *> undo;
+    for (Function &F : M)
+        for (Instruction &I : instructions(F)) {
+            auto *MI = dyn_cast<MemIntrinsic>(&I);
+            if (!MI) continue;
+            auto n = constantLength(*MI);
+            bool keep = before.count(MI) ? (n && *n <= 64) || countedLoop(*MI) // what the backend expands
+                                         : (n && *n <= 8) || countedLoop(*MI); // and does well
+            if (!keep) undo.push_back(MI);
+        }
+    for (MemIntrinsic *MI : undo) {
+        if (auto *MC = dyn_cast<MemCpyInst>(MI)) expandMemCpyAsLoop(MC, TTI);
+        else if (auto *MS = dyn_cast<MemSetInst>(MI)) expandMemSetAsLoop(MS);
+        else if (!expandMemMoveAsLoop(cast<MemMoveInst>(MI), TTI)) continue;
+        MI->eraseFromParent();
+    }
 }
 
 // SFRs that generated code uses as scratch or for its stack and banks.

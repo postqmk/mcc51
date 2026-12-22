@@ -156,6 +156,7 @@ private:
     void selectCall(CallInst &I);
     void selectTerminator(Instruction &I);
     void selectMemIntrinsic(MemIntrinsic &I);
+    bool copyLoop(Addr &s, Addr *src, uint64_t n, Value *value);
     void phiCopies(const BasicBlock *from, const BasicBlock *to);
 
     // Compare-and-branch. Emits branches so control reaches T if the
@@ -1452,6 +1453,89 @@ void Selector::selectGEP(GetElementPtrInst &I) {
     }
 }
 
+// Copies and fills of more bytes than this become a counted loop.
+constexpr uint64_t kCopyUnroll = 8;
+
+// A counted loop that fills XRAM at d with value, or copies to it from
+// XRAM or code at src, one byte at a time in ascending order. The pointers
+// stay in registers between iterations and pass through DPTR in turn; a
+// fill keeps its pointer in DPTR and the value in A. The count runs down
+// in one byte, or two for more than 256 bytes. False if the address
+// spaces need another form.
+bool Selector::copyLoop(Addr &d, Addr *src, uint64_t n, Value *value) {
+    auto xram = [](const Addr &a) { return a.mode == Addr::XramConst || a.mode == Addr::XramPtr; };
+    auto code = [](const Addr &a) { return a.mode == Addr::CodeConst || a.mode == Addr::CodePtr; };
+    if (!xram(d) || n > 0xffff || (src && !xram(*src) && !code(*src))) return false;
+    // The 16-bit address in two registers.
+    auto pointer = [&](Addr &a) {
+        Operand lo = Operand::vreg(MF.newVReg()), hi = Operand::vreg(MF.newVReg());
+        if ((a.mode == Addr::XramConst || a.mode == Addr::CodeConst) && a.base.kind == Operand::ImmSym) {
+            copy(lo, Operand::immSym(a.base.sym, a.base.offset, 0));
+            copy(hi, Operand::immSym(a.base.sym, a.base.offset, 1));
+        } else if (a.mode == Addr::XramConst || a.mode == Addr::CodeConst) {
+            copy(lo, Operand::imm(a.base.value & 0xff));
+            copy(hi, Operand::imm((a.base.value >> 8) & 0xff));
+        } else if (!a.symIndex && !a.genericXram) {
+            copy(lo, a.lo);
+            copy(hi, a.hi);
+        } else {
+            setDptr(a);
+            emit(Op::MOV, lo, Operand::reg(DPL));
+            emit(Op::MOV, hi, Operand::reg(DPH));
+        }
+        return std::pair{lo, hi};
+    };
+    unsigned low = unsigned(n & 0xff), high = unsigned(n >> 8) + (low ? 1 : 0);
+    Operand clo = Operand::vreg(MF.newVReg()), chi;
+    int loop = newLabel();
+    if (!src) {
+        setDptr(d);
+        Operand v = byteOf(value, 0);
+        if (v.kind == Operand::Imm && (v.value & 0xff) == 0) emit(Op::CLR, Operand::reg(A));
+        else movA(v);
+        emit(Op::MOV, clo, Operand::imm(int(low)));
+        if (n > 256) {
+            chi = Operand::vreg(MF.newVReg());
+            emit(Op::MOV, chi, Operand::imm(int(high)));
+        }
+        jump(loop);
+        startBlock(loop);
+        emit(Op::MOVX, Operand::of(Operand::IndDptr), Operand::reg(A));
+        emit(Op::INC, Operand::of(Operand::Dptr));
+    } else {
+        auto [slo, shi] = pointer(*src);
+        auto [dlo, dhi] = pointer(d);
+        emit(Op::MOV, clo, Operand::imm(int(low)));
+        if (n > 256) {
+            chi = Operand::vreg(MF.newVReg());
+            emit(Op::MOV, chi, Operand::imm(int(high)));
+        }
+        jump(loop);
+        startBlock(loop);
+        emit(Op::MOV, Operand::reg(DPL), slo);
+        emit(Op::MOV, Operand::reg(DPH), shi);
+        if (code(*src)) {
+            emit(Op::CLR, Operand::reg(A));
+            emit(Op::MOVC, Operand::reg(A), Operand::of(Operand::AtADptr));
+        } else {
+            emit(Op::MOVX, Operand::reg(A), Operand::of(Operand::IndDptr));
+        }
+        emit(Op::INC, Operand::of(Operand::Dptr));
+        emit(Op::MOV, slo, Operand::reg(DPL));
+        emit(Op::MOV, shi, Operand::reg(DPH));
+        emit(Op::MOV, Operand::reg(DPL), dlo);
+        emit(Op::MOV, Operand::reg(DPH), dhi);
+        emit(Op::MOVX, Operand::of(Operand::IndDptr), Operand::reg(A));
+        emit(Op::INC, Operand::of(Operand::Dptr));
+        emit(Op::MOV, dlo, Operand::reg(DPL));
+        emit(Op::MOV, dhi, Operand::reg(DPH));
+    }
+    emit(Op::DJNZ, clo, Operand::label(loop));
+    if (n > 256) emit(Op::DJNZ, chi, Operand::label(loop));
+    startBlock(newLabel());
+    return true;
+}
+
 void Selector::selectMemIntrinsic(MemIntrinsic &I) {
     // Inline loops: the runtime functions are not guaranteed to be linked.
     Value *dstPtr = I.getDest();
@@ -1462,11 +1546,17 @@ void Selector::selectMemIntrinsic(MemIntrinsic &I) {
     }
     uint64_t n = len->getZExtValue();
     unsigned das = dstPtr->getType()->getPointerAddressSpace();
-    if (auto *MS = dyn_cast<MemSetInst>(&I)) {
-        for (uint64_t i = 0; i < n; ++i) {
-            Value *p = dstPtr;
-            (void)p;
+    if (n > kCopyUnroll) {
+        Addr d = address(dstPtr, das);
+        if (auto *MS = dyn_cast<MemSetInst>(&I)) {
+            if (copyLoop(d, nullptr, n, MS->getValue())) return;
+        } else if (isa<MemCpyInst>(&I)) { // ascending order: not for memmove
+            Value *srcPtr = cast<MemTransferInst>(&I)->getSource();
+            Addr s = address(srcPtr, srcPtr->getType()->getPointerAddressSpace());
+            if (copyLoop(d, &s, n, nullptr)) return;
         }
+    }
+    if (auto *MS = dyn_cast<MemSetInst>(&I)) {
         // Byte-by-byte through an address computed once per byte (small n).
         if (n > 64) {
             fail("large memset intrinsic");
