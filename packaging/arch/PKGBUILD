@@ -1,0 +1,34 @@
+# Builds mcc51 from the source tree this file is in:
+#   cd packaging/arch && makepkg -si
+pkgname=mcc51
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='LLVM-based C compiler for the 8051 with whole-program optimization'
+arch=(x86_64)
+url='https://github.com/postqmk/mcc51'
+license=('Apache-2.0 WITH LLVM-exception')
+depends=(clang-libs gcc-libs glibc llvm-libs sdcc)
+makedepends=(clang cmake llvm ninja python)
+
+_tree=$(realpath "$startdir/../..")
+
+pkgver() {
+  sed -n 's/^project(mcc51 VERSION \([0-9.]*\).*/\1/p' "$_tree/CMakeLists.txt"
+}
+
+build() {
+  cmake -S "$_tree" -B build -G Ninja \
+    -DCMAKE_BUILD_TYPE=None \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -Wno-dev
+  cmake --build build
+}
+
+check() {
+  cmake --build build --target check
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+  install -Dm644 "$_tree/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
