@@ -24,8 +24,8 @@ glibc 2.34 or newer. It contains mcc51 linked statically with LLVM and
 Clang, and SDCC's `sdas8051` and `sdld`:
 
 ```sh
-tar -xzf mcc51-0.1.0-linux-x86_64.tar.gz
-export PATH=$PWD/mcc51-0.1.0-linux-x86_64/bin:$PATH
+tar -xzf mcc51-0.1.1-linux-x86_64.tar.gz
+export PATH=$PWD/mcc51-0.1.1-linux-x86_64/bin:$PATH
 ```
 
 **Arch Linux.** Build the package from this tree:
