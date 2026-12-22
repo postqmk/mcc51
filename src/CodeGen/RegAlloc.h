@@ -21,4 +21,8 @@ void allocateRegisters(mir::Function &MF);
 std::string verifyAllocation(const mir::Function &MF);
 // Replace PCOPY with MOV sequences using the allocated locations.
 void lowerParallelCopies(mir::Function &MF);
+// The registers a call of MF may change, after allocation and lowering:
+// R0-R7 that MF writes itself or through its calls, and always A, B, DPTR
+// and C. Naked functions and inline assembly may change anything.
+mir::PhysMask writtenRegisters(const mir::Function &MF);
 } // namespace mcc51

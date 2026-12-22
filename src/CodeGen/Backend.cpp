@@ -27,6 +27,7 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
+#include <functional>
 #include <cctype>
 #include <map>
 #include <set>
@@ -491,6 +492,8 @@ void Backend::mergeFramelessClones() {
         llvm::Function *H = M.getFunction(F->getFnAttribute(kAttrCloneFor).getValueAsString());
         if (!O || !index.count(O) || !H || !index.count(H)) continue;
         if (!frameless[F] || !frameless[O] || funcs[index[H]].MF.bank != 0) continue;
+        // Callers of the clone keep values in the registers it leaves alone.
+        if (funcs[index[O]].MF.clobbers & ~funcs[i].MF.clobbers) continue;
         replace[int(i)] = index[O];
     }
     if (replace.empty()) return;
@@ -1310,7 +1313,31 @@ bool Backend::layout() {
     if (!prepareForCodeGen(M, opts.demote, opts.demoteAll)) return false;
     if (!placeGlobals()) return false;
     if (!selectAll()) return false;
-    for (FuncInfo &fi : funcs) {
+    // Callees first: a direct call of a function already allocated changes
+    // only the registers that function writes, so values in the others
+    // stay in registers across it. Other calls change all of them.
+    std::map<int, int> bySym;
+    for (size_t i = 0; i < funcs.size(); ++i) bySym[C.intern(funcs[i].MF.name)] = int(i);
+    std::vector<int> order;
+    std::vector<char> state(funcs.size(), 0);
+    std::function<void(int)> visit = [&](int f) {
+        if (state[f]) return;
+        state[f] = 1;
+        for (auto &B : funcs[f].MF.blocks)
+            for (auto &I : B.insts)
+                if (I.op == Op::LCALL && I.a.kind == Operand::Func)
+                    if (auto it = bySym.find(I.a.sym); it != bySym.end()) visit(it->second);
+        order.push_back(f);
+    };
+    for (size_t i = 0; i < funcs.size(); ++i) visit(int(i));
+    std::vector<char> done(funcs.size(), 0);
+    for (int f : order) {
+        FuncInfo &fi = funcs[f];
+        for (auto &B : fi.MF.blocks)
+            for (auto &I : B.insts)
+                if (I.op == Op::LCALL && I.a.kind == Operand::Func)
+                    if (auto it = bySym.find(I.a.sym); it != bySym.end() && done[it->second])
+                        I.defs = funcs[it->second].MF.clobbers;
         allocateRegisters(fi.MF);
         if (std::string bad = verifyAllocation(fi.MF); !bad.empty()) {
             C.error("mcc51", "internal error: register allocation of '" + fi.F->getName().str() + "' " + bad);
@@ -1326,6 +1353,8 @@ bool Backend::layout() {
             trackDptr(fi.MF);
             removeRedundantAccMoves(fi.MF);
         }
+        fi.MF.clobbers = writtenRegisters(fi.MF);
+        done[f] = 1;
     }
     mergeFramelessClones();
     if (!buildCallGraph()) return false;

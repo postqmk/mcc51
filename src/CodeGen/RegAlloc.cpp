@@ -226,6 +226,25 @@ void computeCFG(mir::Function &MF) {
     }
 }
 
+PhysMask writtenRegisters(const Function &MF) {
+    if (MF.naked) return kAllPhys;
+    PhysMask m = kAllPhys & ~kAllR;
+    auto add = [&](const Operand &o) {
+        if (o.kind == Operand::Reg && o.value <= R7) m |= bit(Phys(o.value));
+        if (o.isVReg() && MF.locs[o.value].kind == Loc::Reg) m |= bit(Phys(MF.locs[o.value].index));
+    };
+    for (const Block &B : MF.blocks)
+        for (const Inst &I : B.insts) {
+            if (I.op == Op::ASM || I.op == Op::TEXT) return kAllPhys;
+            m |= I.defs & kAllPhys;
+            for (const Operand &o : I.dsts) add(o);
+            Roles r = roles(I);
+            if (r.aDef) add(I.a);
+            if (r.bDef) add(I.b);
+        }
+    return m;
+}
+
 void allocateRegisters(mir::Function &MF) {
     computeCFG(MF);
     int nv = MF.numVRegs;
