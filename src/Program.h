@@ -31,6 +31,7 @@ struct ProgramOptions {
 };
 
 extern const char *const kDefaultPipeline;
+extern const char *const kFinalPipeline; // see Program::finish
 // Inliner threshold (LLVM's -inline-threshold). Code size dominates on
 // this target, where a call costs little next to a duplicated body. A
 // negative threshold inlines only what the last-call-to-static bonus
@@ -79,11 +80,14 @@ public:
     void prepare();
     bool optimize(const std::string &pipeline);
     // Copy and fill loops as llvm.memcpy and llvm.memset where the backend
-    // expands those into counted loops; run after the default pipeline.
+    // expands those into counted loops.
     void recognizeCopyLoops();
     // Replace division and wide multiplication by runtime calls, link the
     // runtime modules they need and optimize again.
     bool lowerLibcalls(const std::string &pipeline);
+    // The last IR passes, after all inlining: fixed addresses for locals and
+    // what follows from them. Does nothing with a custom pipeline.
+    bool finish(const std::string &pipeline);
     // Check IR validity. With final, also check that the module uses only
     // constructs the backend supports and that every reference resolves.
     bool verify(bool final);
@@ -99,6 +103,7 @@ private:
     bool normalizeUnit(llvm::Module &M, const std::string &unit, unsigned index);
     bool linkRuntime();
     bool lowerOps();
+    bool runPasses(const std::string &pipeline);
     void error(const std::string &loc, const std::string &msg);
 
     llvm::LLVMContext &ctx_;

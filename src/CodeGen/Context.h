@@ -21,6 +21,7 @@ struct GlobalPlace {
     bool absolute = false;
     bool generic = false;     // addressed through generic (AS0) pointers
     bool initialized = false; // has a nonzero initializer
+    bool frame = false;       // in its function's XRAM frame, at offset addr
     uint32_t addr = 0;        // absolute address, or IRAM address once allocated
     unsigned size = 0;
     int sym = -1;

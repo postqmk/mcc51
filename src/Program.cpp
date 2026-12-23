@@ -1,6 +1,7 @@
 // Whole-program IR. See Program.h.
 #include "Program.h"
 #include "AsmText.h"
+#include "CodeGen/Prepare.h"
 #include "Intrinsics.h"
 #include "Target.h"
 
@@ -56,6 +57,10 @@ const char *const kDefaultPipeline =
     "loop-mssa(licm<allowspeculation>),gvn,sccp,dse,adce,simplifycfg,"
     "instcombine<no-verify-fixpoint>)),"
     "mcc51-narrow-pointer-args,globalopt,globaldce,constmerge";
+
+const char *const kFinalPipeline =
+    "mcc51-fixed-frames,mcc51-narrow-pointer-args,"
+    "function(simplifycfg,instcombine<no-verify-fixpoint>),globalopt,globaldce,constmerge";
 
 std::string where(const Instruction &I) {
     if (const DebugLoc &DL = I.getDebugLoc()) {
@@ -935,6 +940,45 @@ struct NarrowPointerArgsPass : PassInfoMixin<NarrowPointerArgsPass> {
     }
 };
 
+// Gives the allocas of a function that only one context runs an XDATA object
+// each. Frames are static, so such a local has one address anyway; as an
+// object, that address is a constant and its space is known in every callee
+// it is passed to. The backend places the object in its function's XRAM
+// frame (kAttrFrame). Functions that a handler shares with another context
+// keep their allocas, because the backend gives each context a copy. So do
+// runtime functions, which operations formed later may still call from
+// another context. Runs after all inlining: a copy of the function would
+// share the object.
+struct FixedFramesPass : PassInfoMixin<FixedFramesPass> {
+    PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+        Contexts ctx = contextsOf(M);
+        bool any = false;
+        for (Function &F : M) {
+            if (F.isDeclaration() || F.hasFnAttribute(Attribute::Naked) || F.hasFnAttribute(kRuntimeAttr) ||
+                ctx.count(&F) != 1)
+                continue;
+            std::vector<AllocaInst *> work;
+            for (Instruction &I : F.getEntryBlock())
+                if (auto *AI = dyn_cast<AllocaInst>(&I); AI && AI->isStaticAlloca() && !AI->isArrayAllocation())
+                    work.push_back(AI);
+            for (AllocaInst *AI : work) {
+                for (User *U : make_early_inc_range(AI->users()))
+                    if (auto *II = dyn_cast<IntrinsicInst>(U); II && II->isLifetimeStartOrEnd()) II->eraseFromParent();
+                Type *T = AI->getAllocatedType();
+                auto *GV = new GlobalVariable(M, T, false, GlobalValue::InternalLinkage, UndefValue::get(T),
+                                              F.getName() + "." + (AI->hasName() ? AI->getName() : "local"), nullptr,
+                                              GlobalValue::NotThreadLocal, AS_XDATA);
+                GV->setAlignment(Align(1));
+                GV->addAttribute(kAttrFrame, F.getName());
+                AI->replaceAllUsesWith(ConstantExpr::getAddrSpaceCast(GV, AI->getType()));
+                AI->eraseFromParent();
+                any = true;
+            }
+        }
+        return any ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    }
+};
+
 void registerTargetPasses(PassBuilder &PB) {
     PB.registerPipelineParsingCallback(
         [](StringRef name, ModulePassManager &MPM, ArrayRef<PassBuilder::PipelineElement>) {
@@ -944,6 +988,10 @@ void registerTargetPasses(PassBuilder &PB) {
             }
             if (name == "mcc51-runtime-copies") {
                 MPM.addPass(RuntimeCopiesPass());
+                return true;
+            }
+            if (name == "mcc51-fixed-frames") {
+                MPM.addPass(FixedFramesPass());
                 return true;
             }
             if (name == "mcc51-narrow-pointer-args") {
@@ -963,6 +1011,22 @@ void registerTargetPasses(PassBuilder &PB) {
 } // namespace
 
 bool Program::optimize(const std::string &pipeline) {
+    return runPasses(pipeline.empty() ? kDefaultPipeline : pipeline);
+}
+
+bool Program::finish(const std::string &pipeline) {
+    if (!pipeline.empty()) return true;
+    if (!runPasses(kFinalPipeline)) return false;
+    recognizeCopyLoops();
+    // The last passes can form new operations too.
+    if (lowerOps()) {
+        linkRuntime();
+        internalize(false);
+    }
+    return errors_ == 0;
+}
+
+bool Program::runPasses(const std::string &pipeline) {
     LoopAnalysisManager LAM;
     FunctionAnalysisManager FAM;
     CGSCCAnalysisManager CGAM;
@@ -975,12 +1039,11 @@ bool Program::optimize(const std::string &pipeline) {
     PB.registerLoopAnalyses(LAM);
     PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
     ModulePassManager MPM;
-    if (auto err = PB.parsePassPipeline(MPM, pipeline.empty() ? kDefaultPipeline : pipeline)) {
+    if (auto err = PB.parsePassPipeline(MPM, pipeline)) {
         errs() << "mcc51: invalid pass pipeline: " << toString(std::move(err)) << "\n";
         return false;
     }
     MPM.run(*module_, MAM);
-    if (pipeline.empty()) recognizeCopyLoops();
     return true;
 }
 

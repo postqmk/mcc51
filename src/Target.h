@@ -83,6 +83,7 @@ constexpr const char *kAttrUsing = "mcc51-using";
 constexpr const char *kAttrCritical = "mcc51-critical";
 constexpr const char *kAttrAsmRef = "mcc51-asm-ref"; // referenced from inline asm
 constexpr const char *kAttrAsmAddr = "mcc51-asm-addr"; // address taken by inline asm
+constexpr const char *kAttrFrame = "mcc51-frame";     // on a global: a local of this function
 constexpr const char *kAttrKeep = "mcc51-keep";       // --keep-function
 constexpr const char *kAttrCloneOf = "mcc51-clone-of";   // per-interrupt copy of this function
 constexpr const char *kAttrCloneFor = "mcc51-clone-for"; // ... made for this handler

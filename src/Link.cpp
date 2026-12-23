@@ -216,6 +216,7 @@ int linkMain(int argc, char **argv) {
     if (!program.verify(false)) return 1;
     if (!program.optimize(opts.pipeline)) return 1;
     if (!program.lowerLibcalls(opts.pipeline)) return 1;
+    if (!program.finish(opts.pipeline)) return 1;
     bool ok = program.verify(true);
     if (!emitIR.empty() && !writeIR(program.module(), emitIR)) return 1;
     if (!ok) return 1;

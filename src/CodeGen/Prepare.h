@@ -5,6 +5,7 @@
 
 #include <set>
 #include <string>
+#include <vector>
 
 namespace llvm {
 class Function;
@@ -21,6 +22,20 @@ std::string cloneOrigin(const std::string &name);
 // Defined functions F may call directly, or indirectly through a pointer of
 // a matching function type (any address-taken function of that type).
 llvm::SetVector<llvm::Function *> calleesOf(llvm::Module &M, llvm::Function &F);
+// The contexts that run at the same time: main with everything it reaches
+// (and what else inline assembly may call), and each interrupt handler.
+struct Contexts {
+    llvm::SetVector<llvm::Function *> mainline;
+    std::vector<llvm::Function *> handlers;
+    std::vector<llvm::SetVector<llvm::Function *>> trees; // one per handler, which comes first
+    // How many contexts reach F.
+    unsigned count(llvm::Function *F) const {
+        unsigned n = mainline.contains(F);
+        for (const auto &t : trees) n += t.contains(F);
+        return n;
+    }
+};
+Contexts contextsOf(llvm::Module &M);
 // Address taken by C or inline assembly, other than by direct calls and the
 // llvm.used lists.
 bool isAddressTaken(const llvm::Function &F);

@@ -121,17 +121,20 @@ object the pointer refers to.
   of a jump. Calling through a pointer of the wrong function type is
   undefined in C, and mcc51 does not detect it.
 - Locals live in static frames. Byte values live in R0–R7 or in IRAM slots,
-  and allocas live in XRAM. Frames overlay along the call graph. Main and
-  each interrupt handler are separate contexts and never overlay each
-  other. If the IRAM slots of all contexts do not fit below 0x80, the
-  function with the largest frame on the deepest calls of a context keeps
-  its values that live across blocks in allocas instead, and so its XRAM
-  frame. That repeats, one function at a time, until the frames fit or
-  none is left; the error then names what moved and the calls that fill
-  each context (`tests/exec/frames-xram.c`, `tests/link/frames.c`,
-  `--demote-all` for tests). Programs whose frames fit are unaffected.
-  After allocation the compiler recomputes liveness and stops with
-  an internal error if an instruction overwrites another live value
+  and allocas live in XRAM. Frames overlay along the call graph. An alloca of
+  a function that only one context runs becomes an XDATA object at a fixed
+  place in that frame (`function.local` in the map), so callees that get its
+  address can use plain XDATA accesses (`tests/exec/fixed-frames.c`). Main and
+  each interrupt handler are separate contexts and never overlay each other.
+  If the IRAM slots of all contexts do not fit below 0x80, the function with
+  the largest frame on the deepest calls of a context keeps its values that
+  live across blocks in allocas instead, and so its XRAM frame. That repeats,
+  one function at a time, until the frames fit or none is left; the error then
+  names what moved and the calls that fill each context
+  (`tests/exec/frames-xram.c`, `tests/link/frames.c`, `--demote-all` for
+  tests). Programs whose frames fit are unaffected. After allocation the
+  compiler recomputes liveness and stops with an internal error if an
+  instruction overwrites another live value
   (`tests/exec/regalloc-fault.test`).
 - A function reachable from main and from a handler is cloned per context
   (`name.isrN`). A clone without frame storage, in a bank-0 handler, is

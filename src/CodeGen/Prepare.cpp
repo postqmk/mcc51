@@ -370,6 +370,24 @@ std::string cloneOrigin(const std::string &name) {
     return name.substr(0, dot);
 }
 
+Contexts contextsOf(Module &M) {
+    Contexts ctx;
+    auto addMainline = [&](Function *R) {
+        for (Function *G : reachable(M, R)) ctx.mainline.insert(G);
+    };
+    if (Function *main = M.getFunction("main")) addMainline(main);
+    for (Function &F : M) {
+        if (F.isDeclaration()) continue;
+        if (isInterrupt(F)) {
+            ctx.handlers.push_back(&F);
+            ctx.trees.push_back(reachable(M, &F));
+        } else if (F.hasFnAttribute(kAttrAsmRef)) {
+            addMainline(&F);
+        }
+    }
+    return ctx;
+}
+
 bool prepareForCodeGen(Module &M, const std::set<std::string> &demote, bool demoteAll) {
     bool ok = true;
     for (Function &F : M)
@@ -384,24 +402,21 @@ bool prepareForCodeGen(Module &M, const std::set<std::string> &demote, bool demo
 
     // Clone functions an interrupt handler shares with the main line or with
     // another handler, so each context has its own static frames.
-    std::vector<Function *> isrs;
-    for (Function &F : M)
-        if (!F.isDeclaration() && isInterrupt(F)) isrs.push_back(&F);
-    if (!isrs.empty()) {
+    if (Contexts ctx = contextsOf(M); !ctx.handlers.empty()) {
+        // Contexts must not share locals with a fixed address (FixedFramesPass).
+        for (GlobalVariable &GV : M.globals())
+            if (GV.hasAttribute(kAttrFrame))
+                if (Function *F = M.getFunction(GV.getAttribute(kAttrFrame).getValueAsString()); F && ctx.count(F) > 1) {
+                    errs() << "mcc51: internal error: '" << F->getName()
+                           << "' has fixed locals but runs in several contexts\n";
+                    ok = false;
+                }
+        const std::vector<Function *> &isrs = ctx.handlers;
+        const auto &trees = ctx.trees;
+        const SetVector<Function *> &mainline = ctx.mainline;
         std::map<Function *, unsigned> contexts;
-        std::vector<SetVector<Function *>> trees;
-        std::vector<Function *> roots;
-        if (Function *main = M.getFunction("main")) roots.push_back(main);
-        for (Function &F : M)
-            if (!F.isDeclaration() && F.hasFnAttribute(kAttrAsmRef) && !isInterrupt(F)) roots.push_back(&F);
-        SetVector<Function *> mainline;
-        for (Function *R : roots)
-            for (Function *G : reachable(M, R)) mainline.insert(G);
-        for (Function *isr : isrs) {
-            auto tree = reachable(M, isr);
+        for (const auto &tree : trees)
             for (Function *G : tree) ++contexts[G];
-            trees.push_back(tree);
-        }
         for (size_t k = 0; k < isrs.size(); ++k) {
             ValueToValueMapTy vmap;
             std::vector<std::pair<Function *, Function *>> clones;

@@ -140,6 +140,7 @@ private:
     std::vector<bool> reserved = std::vector<bool>(kIramEnd, false);
     std::vector<GlobalVariable *> dataVars, idataVars, bitVars;
     std::vector<Promotable> promotable_;
+    std::map<llvm::Function *, unsigned> frameObjects_; // bytes of fixed locals per function
     std::map<std::string, unsigned> equates; // program-wide symbol names
     std::map<std::string, std::map<std::string, unsigned>> unitEquates; // C names, per unit
     std::vector<std::pair<unsigned, std::string>> iramInit; // address, byte expression
@@ -346,6 +347,28 @@ static bool onlyFixedAccesses(const Value *V, unsigned &accesses) {
     return true;
 }
 
+// The function whose XRAM frame holds a local with a fixed address, or null
+// if the object needs its own place: other functions may only see it through
+// pointers they get while its function runs.
+static llvm::Function *frameOwner(const GlobalVariable &GV) {
+    if (!GV.hasAttribute(kAttrFrame) || !isa<UndefValue>(GV.getInitializer())) return nullptr;
+    llvm::Function *F = GV.getParent()->getFunction(GV.getAttribute(kAttrFrame).getValueAsString());
+    if (!F || F->isDeclaration()) return nullptr;
+    std::vector<const User *> work(GV.user_begin(), GV.user_end());
+    while (!work.empty()) {
+        const User *U = work.back();
+        work.pop_back();
+        if (auto *I = dyn_cast<Instruction>(U)) {
+            if (I->getFunction() != F) return nullptr;
+        } else if (isa<ConstantExpr>(U)) {
+            work.insert(work.end(), U->user_begin(), U->user_end());
+        } else {
+            return nullptr;
+        }
+    }
+    return F;
+}
+
 bool Backend::placeGlobals() {
     bool ok = true;
     // Absolute objects are spelled by their C name (as SDCC does, and as
@@ -422,7 +445,12 @@ bool Backend::placeGlobals() {
             ok = false;
             continue;
         } else {
-            p.initialized = !GV.getInitializer()->isNullValue();
+            p.initialized = !GV.getInitializer()->isNullValue() && !isa<UndefValue>(GV.getInitializer());
+            if (llvm::Function *F = p.kind == GlobalPlace::Xram ? frameOwner(GV) : nullptr) {
+                p.frame = true;
+                p.addr = frameObjects_[F];
+                frameObjects_[F] += p.size;
+            }
             if (promotedBit) {
                 bitVars.push_back(&GV);
             } else if (p.kind == GlobalPlace::Sfr || p.kind == GlobalPlace::Bit) {
@@ -994,7 +1022,7 @@ bool Backend::layoutFrames() {
 bool Backend::checkAbsoluteXdata() {
     unsigned end = 1 + xovlSize;
     for (const auto &[GV, p] : C.globals)
-        if (p.kind == GlobalPlace::Xram && !p.absolute) end += std::max(1u, p.size);
+        if (p.kind == GlobalPlace::Xram && !p.absolute && !p.frame) end += std::max(1u, p.size);
     bool ok = true;
     for (GlobalVariable &GV : M.globals()) {
         auto it = C.globals.find(&GV);
@@ -1026,7 +1054,7 @@ bool Backend::emitUnits() {
     }
     for (GlobalVariable &GV : M.globals()) {
         auto it = C.globals.find(&GV);
-        if (it == C.globals.end() || it->second.absolute) continue;
+        if (it == C.globals.end() || it->second.absolute || it->second.frame) continue;
         GlobalPlace::Kind k = it->second.kind;
         if (k != GlobalPlace::Xram && k != GlobalPlace::Code) continue;
         note(it->second.unit);
@@ -1266,6 +1294,14 @@ bool Backend::emitProgramModule() {
             std::string sym = "__xf" + fi.MF.name;
             os << "\t.globl " << sym << "\n" << sym << "\t= __mcc51_xovl + " << hex(fi.MF.xframeBase) << "\n";
         }
+    for (GlobalVariable &GV : M.globals()) {
+        auto it = C.globals.find(&GV);
+        if (it == C.globals.end() || !it->second.frame) continue;
+        const std::string &sym = C.sym(it->second.sym);
+        llvm::Function *F = M.getFunction(GV.getAttribute(kAttrFrame).getValueAsString());
+        os << "\t.globl " << sym << "\n"
+           << sym << "\t= __mcc51_xovl + " << hex(funcs[index.at(F)].MF.xframeBase + it->second.addr) << "\n";
+    }
 
     std::string base = opts.output;
     if (StringRef(base).ends_with(".hex")) base.resize(base.size() - 4);
@@ -1441,6 +1477,11 @@ bool Backend::layout() {
     if (!prepareForCodeGen(M, opts.demote, opts.demoteAll)) return false;
     if (!placeGlobals()) return false;
     if (!selectAll()) return false;
+    // Fixed locals follow the allocas in their function's XRAM frame.
+    for (GlobalVariable &GV : M.globals())
+        if (auto it = C.globals.find(&GV); it != C.globals.end() && it->second.frame)
+            it->second.addr += funcs[index.at(frameOwner(GV))].MF.xframeSize;
+    for (auto [F, size] : frameObjects_) funcs[index.at(F)].MF.xframeSize += size;
     // Callees first: a direct call of a function already allocated changes
     // only the registers that function writes, so values in the others
     // stay in registers across it. Other calls change all of them.
