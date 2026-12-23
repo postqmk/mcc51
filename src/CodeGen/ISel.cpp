@@ -1790,8 +1790,10 @@ void Selector::selectGEP(GetElementPtrInst &I) {
     }
 }
 
-// Copies and fills of more bytes than this become a counted loop.
-constexpr uint64_t kCopyUnroll = 8;
+// Copies and fills of more bytes than this become a counted loop. A copy
+// loop with two data pointers takes 21 bytes of code between two objects,
+// less than 6 unrolled bytes; with one pointer it saves both in registers.
+constexpr uint64_t kCopyUnroll = 8, kDualCopyUnroll = 5;
 
 // A counted loop that fills XRAM at d with value, or copies to it from
 // XRAM or code at src, one byte at a time in ascending order. The pointers
@@ -1916,7 +1918,7 @@ void Selector::selectMemIntrinsic(MemIntrinsic &I) {
     }
     uint64_t n = len->getZExtValue();
     unsigned das = dstPtr->getType()->getPointerAddressSpace();
-    if (n > kCopyUnroll) {
+    if (n > (C.cpu->dualDptr && isa<MemCpyInst>(&I) ? kDualCopyUnroll : kCopyUnroll)) {
         Addr d = address(dstPtr, das);
         if (auto *MS = dyn_cast<MemSetInst>(&I)) {
             if (copyLoop(d, nullptr, n, MS->getValue())) return;
