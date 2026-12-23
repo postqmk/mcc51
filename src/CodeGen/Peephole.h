@@ -40,6 +40,16 @@ unsigned compareInPlace(mir::Function &MF);
 // Each is shorter and no slower than the arithmetic form it replaces.
 unsigned compareWithCjne(mir::Function &MF);
 
+// 16-bit +1 and -1 through A, in compiler-owned registers or frame slots,
+// with A and C dead afterwards:
+//   in place, R0-R7:   inc lo; cjne lo,#0,L; inc hi; L:        8 -> 5 bytes
+//   in place, slot:    inc lo; mov a,lo; jnz L; inc hi; L:     12 -> 8 bytes
+//   into DPTR:         mov dpl,lo; mov dph,hi; inc dptr        10 -> 5 bytes
+// Decrements in place use dec and compare with 0xff. Globals and SFRs are
+// left alone: the rewrite touches the high byte only on a carry, which
+// would change their volatile accesses.
+unsigned incDec16(mir::Function &MF);
+
 // Adjacent "mov dpl,#lo" and "mov dph,#hi", in either order, become
 // "mov dptr,#hi:lo": 3 bytes and 2 cycles less. Also for the two bytes of
 // one symbol's address. Run after parallel copies are lowered; argument

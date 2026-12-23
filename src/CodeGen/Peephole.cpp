@@ -797,6 +797,63 @@ unsigned compareWithCjne(Function &MF) {
     return changed;
 }
 
+unsigned incDec16(Function &MF) {
+    if (MF.naked) return 0;
+    int nextLabel = 0;
+    for (const Block &B : MF.blocks)
+        for (const Inst &I : B.insts)
+            if (I.op == Op::LABEL) nextLabel = std::max(nextLabel, I.a.value + 1);
+    auto isA = [](const Inst &I, Op op) { return I.op == op && I.a.isReg(A) && !I.defs; };
+    auto isImm = [](const Operand &o, int v) { return o.kind == Operand::Imm && o.value == v; };
+    // Compiler-owned: a virtual register or R0-R7, never C-visible memory.
+    auto owned = [](const Operand &o) { return o.kind == Operand::VReg || (o.kind == Operand::Reg && o.value <= R7); };
+    auto same = [&](const Operand &x, const Operand &y) {
+        return x == y || (liveIndex(MF, x) >= 0 && liveIndex(MF, x) == liveIndex(MF, y));
+    };
+    unsigned changed = 0;
+    for (size_t b = 0; b < MF.blocks.size(); ++b) {
+        auto &insts = MF.blocks[b].insts;
+        for (size_t i = 0; i + 5 < insts.size(); ++i) {
+            const Inst &L0 = insts[i], &Ad = insts[i + 1], &S0 = insts[i + 2], &L1 = insts[i + 3],
+                       &Ac = insts[i + 4], &S1 = insts[i + 5];
+            if (!isA(L0, Op::MOV) || !isA(Ad, Op::ADD) || !isA(L1, Op::MOV) || !isA(Ac, Op::ADDC) ||
+                S0.op != Op::MOV || !S0.b.isReg(A) || S0.defs || S1.op != Op::MOV || !S1.b.isReg(A) || S1.defs)
+                continue;
+            bool inc = isImm(Ad.b, 1) && isImm(Ac.b, 0), dec = isImm(Ad.b, 0xff) && isImm(Ac.b, 0xff);
+            const Operand x0 = L0.b, x1 = L1.b;
+            if ((!inc && !dec) || !owned(x0) || !owned(x1) || same(x0, x1)) continue;
+            if (!deadAfter(MF, b, i + 5, A) || !deadAfter(MF, b, i + 5, CY)) continue;
+            const llvm::Instruction *src = L0.src;
+            auto at = [&](Inst I) { I.src = src; return I; };
+            if (inc && S0.a.isReg(DPL) && S1.a.isReg(DPH)) {
+                std::vector<Inst> rep{at(Inst(Op::MOV, Operand::reg(DPL), x0)), at(Inst(Op::MOV, Operand::reg(DPH), x1)),
+                                      at(Inst(Op::INC, Operand::of(Operand::Dptr)))};
+                insts.erase(insts.begin() + long(i), insts.begin() + long(i + 6));
+                insts.insert(insts.begin() + long(i), rep.begin(), rep.end());
+                ++changed;
+                continue;
+            }
+            if (!same(x0, S0.a) || !same(x1, S1.a)) continue;
+            MovClass c = movClass(MF, x0);
+            if (c != MovClass::Rn && c != MovClass::Direct) continue;
+            Op step = inc ? Op::INC : Op::DEC;
+            Operand label{Operand::Label, 0, nextLabel++};
+            std::vector<Inst> head{Inst(step, x0)};
+            if (c == MovClass::Rn) {
+                head.push_back(Inst(Op::CJNE, x0, Operand::imm(inc ? 0 : 0xff), label));
+            } else {
+                head.push_back(Inst(Op::MOV, Operand::reg(A), x0));
+                if (inc) head.push_back(Inst(Op::JNZ, label));
+                else head.push_back(Inst(Op::CJNE, Operand::reg(A), Operand::imm(0xff), label));
+            }
+            splitAtBranch(MF, nextLabel, b, i, 6, std::move(head), {Inst(step, x1)}, {}, label);
+            ++changed;
+            break; // continue in the new blocks
+        }
+    }
+    return changed;
+}
+
 unsigned trackDptr(Function &MF) {
     if (MF.naked) return 0;
     auto isConst = [](const Operand &o) { return (o.kind == Operand::ImmSym || o.kind == Operand::Imm) && o.part == 2; };

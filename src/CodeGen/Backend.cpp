@@ -1478,6 +1478,7 @@ bool Backend::layout() {
             useIncDec(fi.MF);
             compareInPlace(fi.MF);
             compareWithCjne(fi.MF);
+            incDec16(fi.MF);
             combineDptrLoads(fi.MF);
             trackDptr(fi.MF);
             removeRedundantAccMoves(fi.MF);
