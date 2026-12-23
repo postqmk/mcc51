@@ -58,9 +58,13 @@ const char *const kDefaultPipeline =
     "instcombine<no-verify-fixpoint>)),"
     "mcc51-narrow-pointer-args,globalopt,globaldce,constmerge";
 
+// Once, after all inlining. Jump threading copies code, so it runs when it
+// can no longer change what gets inlined; sinking moves work to the one
+// path that needs it, which also shortens lives across the others.
 const char *const kFinalPipeline =
     "mcc51-fixed-frames,mcc51-narrow-pointer-args,"
-    "function(mcc51-narrow-loads,simplifycfg,instcombine<no-verify-fixpoint>,early-cse<memssa>),"
+    "function(mcc51-narrow-loads,jump-threading,correlated-propagation,simplifycfg,sink,"
+    "simplifycfg,instcombine<no-verify-fixpoint>,early-cse<memssa>),"
     "globalopt,globaldce,constmerge";
 
 std::string where(const Instruction &I) {
