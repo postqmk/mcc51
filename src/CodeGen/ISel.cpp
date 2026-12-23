@@ -1681,7 +1681,12 @@ void Selector::selectGEP(GetElementPtrInst &I) {
     Value *base = I.getPointerOperand();
     Operand d0 = dst(&I, 0), d1 = dst(&I, 1);
     std::vector<Operand> tmp;
-    addConst16(tmp, byteOf(base, 0), byteOf(base, 1), constOff.getSExtValue(), d0, d1);
+    // The address of an object joins the first index as immediates. Any
+    // other base goes to the result first.
+    PtrConst object;
+    bool immediate = !vars.empty() && isa<Constant>(base) && ptrConst(cast<Constant>(base), object);
+    if (immediate) object.offset += constOff.getSExtValue();
+    else addConst16(tmp, byteOf(base, 0), byteOf(base, 1), constOff.getSExtValue(), d0, d1);
     for (auto [v, scale] : vars) {
         // t = v * scale as 16 bits, then d += t.
         unsigned vn = sizeOf(v);
@@ -1695,11 +1700,24 @@ void Selector::selectGEP(GetElementPtrInst &I) {
             emit(Op::MOV, Operand::vreg(t), Operand::reg(A));
             v1 = Operand::vreg(t);
         }
+        // MUL AB scales a byte in 8 bytes of code, and a 16-bit index in
+        // 15. Doubling takes 6 per bit, or 6 in all for twice a byte.
+        bool byteIndex = v1.kind == Operand::Imm && v1.value == 0;
+        bool doubling = isPowerOf2_64(scale) && (scale > 255 || (!byteIndex && scale < 8));
         Operand t0, t1;
         if (scale == 1) {
             t0 = v0;
             t1 = v1;
-        } else if ((scale & (scale - 1)) == 0) {
+        } else if (scale == 2 && byteIndex) {
+            t0 = Operand::vreg(MF.newVReg());
+            t1 = Operand::vreg(MF.newVReg());
+            movA(v0);
+            emit(Op::ADD, Operand::reg(A), Operand::reg(A));
+            fromA(t0);
+            movA(Operand::imm(0));
+            emit(Op::RLC, Operand::reg(A));
+            fromA(t1);
+        } else if (doubling) {
             int a = MF.newVReg(), b = MF.newVReg();
             copy(Operand::vreg(a), v0);
             copy(Operand::vreg(b), v1);
@@ -1725,7 +1743,7 @@ void Selector::selectGEP(GetElementPtrInst &I) {
             emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
             emit(Op::MOV, Operand::vreg(a), Operand::reg(A));
             emit(Op::MOV, Operand::vreg(b), Operand::reg(B));
-            if (!(v1.kind == Operand::Imm && v1.value == 0)) {
+            if (!byteIndex) {
                 movA(v1);
                 emit(Op::MOV, Operand::reg(B), Operand::imm(int(scale)));
                 emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
@@ -1735,12 +1753,13 @@ void Selector::selectGEP(GetElementPtrInst &I) {
             t0 = Operand::vreg(a);
             t1 = Operand::vreg(b);
         }
-        movA(d0);
-        emit(Op::ADD, Operand::reg(A), t0);
+        movA(immediate ? t0 : d0);
+        emit(Op::ADD, Operand::reg(A), immediate ? ptrConstByte(object, 0) : t0);
         fromA(d0);
-        movA(d1);
-        emit(Op::ADDC, Operand::reg(A), t1);
+        movA(immediate ? t1 : d1);
+        emit(Op::ADDC, Operand::reg(A), immediate ? ptrConstByte(object, 1) : t1);
         fromA(d1);
+        immediate = false;
     }
 }
 

@@ -370,6 +370,36 @@ std::string cloneOrigin(const std::string &name) {
     return name.substr(0, dot);
 }
 
+// The optimizer writes &table[i].field as a scaled index from the table and
+// then a constant step. When only that step uses the first address, give the
+// constant to the table's address, where it costs nothing. The steps may
+// pass outside the object on the way, so the new ones are not inbounds.
+static void foldFieldOffsets(Function &F) {
+    const DataLayout &DL = F.getDataLayout();
+    std::vector<Instruction *> dead; // erased last: either one may come first in F
+    for (Instruction &I : instructions(F)) {
+        auto *field = dyn_cast<GetElementPtrInst>(&I);
+        if (!field || !field->hasAllConstantIndices()) continue;
+        auto *element = dyn_cast<GetElementPtrInst>(field->getPointerOperand());
+        if (!element || !element->hasOneUse() || !isa<Constant>(element->getPointerOperand()) ||
+            isa<ConstantPointerNull>(element->getPointerOperand()))
+            continue;
+        APInt off(DL.getIndexTypeSizeInBits(field->getType()), 0);
+        if (!field->accumulateConstantOffset(DL, off)) continue;
+        Type *I8 = Type::getInt8Ty(F.getContext());
+        Constant *base = ConstantExpr::getGetElementPtr(I8, cast<Constant>(element->getPointerOperand()),
+                                                        ConstantInt::get(F.getContext(), off));
+        std::vector<Value *> idx(element->idx_begin(), element->idx_end());
+        IRBuilder<> B(field);
+        Value *N = B.CreateGEP(element->getSourceElementType(), base, idx);
+        N->takeName(field);
+        field->replaceAllUsesWith(N);
+        dead.push_back(field);
+        dead.push_back(element);
+    }
+    for (Instruction *I : dead) I->eraseFromParent();
+}
+
 Contexts contextsOf(Module &M) {
     Contexts ctx;
     auto addMainline = [&](Function *R) {
@@ -395,6 +425,7 @@ bool prepareForCodeGen(Module &M, const std::set<std::string> &demote, bool demo
             expandIntrinsics(F);
             DirectAccesses().run(F);
             if (demoteAll || demote.count(F.getName().str())) demoteValues(F);
+            foldFieldOffsets(F);
             expandConstantExprs(F);
             ok &= widenIntegers(F);
         }
