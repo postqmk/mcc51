@@ -175,6 +175,7 @@ private:
     void compareBranch(CmpInst::Predicate pred, Value *x, Value *y, int T, int Fl, int next);
     // Carry := x <u y (borrow of x - y), comparing n bytes, optionally signed.
     void subtractCompare(Value *x, Value *y, bool isSigned);
+    std::optional<bool> addCompare(Value *x, Value *y, bool isSigned);
     bool foldableCompare(const Value *cond) const;
     // A boolean loaded from bit memory only to test it: jb/jnb at the test.
     bool fusedBitLoad(const Value *V, Operand *bit = nullptr);
@@ -1131,6 +1132,33 @@ void Selector::subtractCompare(Value *x, Value *y, bool isSigned) {
     }
 }
 
+// x < y with a constant on one side, as an addition whose carry gives the
+// answer: x < K is no carry from x + (2^n - K), and K < y is a carry from
+// y + (2^n - 1 - K). It needs no clr c and skips low zero bytes of the
+// addend. Returns whether the carry is the inverse of x < y, or nothing if
+// neither form applies. Changes A.
+std::optional<bool> Selector::addCompare(Value *x, Value *y, bool isSigned) {
+    auto *KX = dyn_cast<ConstantInt>(x), *KY = dyn_cast<ConstantInt>(y);
+    if (!KX == !KY) return std::nullopt;
+    Value *v = KY ? x : y;
+    unsigned n = sizeOf(v);
+    APInt k = (KY ? KY : KX)->getValue();
+    if (k.getBitWidth() != n * 8) return std::nullopt;
+    if (isSigned) k ^= APInt::getSignMask(n * 8); // compare with the sign bits flipped
+    APInt addend = KY ? -k : ~k;
+    if (addend.isZero()) return std::nullopt; // always false
+    bool first = true;
+    for (unsigned i = 0; i < n; ++i) {
+        int b = int(addend.extractBitsAsZExtValue(8, i * 8));
+        if (first && b == 0) continue; // no carry out
+        toA(v, i);
+        if (isSigned && i == n - 1) emit(Op::XRL, Operand::reg(A), Operand::imm(0x80));
+        emit(first ? Op::ADD : Op::ADDC, Operand::reg(A), Operand::imm(b));
+        first = false;
+    }
+    return KY != nullptr;
+}
+
 // x > -1 as x >= 0 and x <= -1 as x < 0: tests of the sign bit.
 static void preferZero(CmpInst::Predicate &pred, Value *&y) {
     if (!match(y, PatternMatch::m_AllOnes())) return;
@@ -1183,7 +1211,9 @@ void Selector::compareBranch(CmpInst::Predicate pred, Value *x, Value *y, int T,
     }
     (void)n;
     if (swap) std::swap(x, y);
-    subtractCompare(x, y, isSigned);
+    bool signTest = isSigned && match(y, PatternMatch::m_Zero());
+    if (auto inverted = signTest ? std::nullopt : addCompare(x, y, isSigned)) wantCarry ^= *inverted;
+    else subtractCompare(x, y, isSigned);
     int onCarry = wantCarry ? T : Fl, onNoCarry = wantCarry ? Fl : T;
     if (next == onNoCarry) branch(Op::JC, {}, {}, onCarry);
     else {
