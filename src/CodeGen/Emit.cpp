@@ -274,6 +274,11 @@ void FunctionEmitter::emitInst(const Inst &I) {
         return;
     }
     case Op::MOV:
+        // The same but for a byte: neither changes the carry.
+        if (a.kind == RK::A && I.b.kind == Operand::Imm && (I.b.value & 0xff) == 0) {
+            add("clr\ta", 1);
+            return;
+        }
         return emitMove(a, b);
     case Op::MOVX:
         add(m + a.text + "," + b.text, 1);
