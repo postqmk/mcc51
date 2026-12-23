@@ -902,6 +902,20 @@ unsigned trackDptr(Function &MF) {
     return changed;
 }
 
+// The labels that jumps, branches and jump tables name.
+static std::set<int> referencedLabels(const Function &MF) {
+    std::set<int> referenced;
+    for (const Block &B : MF.blocks)
+        for (const Inst &I : B.insts) {
+            if (I.op == Op::JTAB)
+                for (const Operand &o : I.srcs) referenced.insert(o.value);
+            else if (I.op != Op::LABEL)
+                for (const Operand *o : {&I.a, &I.b, &I.c})
+                    if (o->kind == Operand::Label) referenced.insert(o->value);
+        }
+    return referenced;
+}
+
 unsigned threadJumps(Function &MF, const std::function<int(const Inst &)> &size) {
     std::vector<int> blockOf;
     for (size_t b = 0; b < MF.blocks.size(); ++b) {
@@ -951,15 +965,7 @@ unsigned threadJumps(Function &MF, const std::function<int(const Inst &)> &size)
         }
     if (!changed) return 0;
     // Drop jump-only blocks that nothing reaches any more.
-    std::set<int> referenced;
-    for (const Block &B : MF.blocks)
-        for (const Inst &I : B.insts) {
-            if (I.op == Op::JTAB)
-                for (const Operand &o : I.srcs) referenced.insert(o.value);
-            else if (I.op != Op::LABEL)
-                for (const Operand *o : {&I.a, &I.b, &I.c})
-                    if (o->kind == Operand::Label) referenced.insert(o->value);
-        }
+    std::set<int> referenced = referencedLabels(MF);
     for (size_t b = 1; b < MF.blocks.size(); ++b) {
         Block &B = MF.blocks[b];
         auto first = std::find_if(B.insts.begin(), B.insts.end(), [](const Inst &I) { return I.op != Op::LABEL; });
@@ -980,6 +986,56 @@ unsigned threadJumps(Function &MF, const std::function<int(const Inst &)> &size)
         B.insts.erase(first);
     }
     return changed;
+}
+
+unsigned invertBranches(Function &MF) {
+    std::set<int> referenced = referencedLabels(MF);
+    // The code in order, as instructions and labels.
+    struct Item {
+        size_t block, index;
+        int label; // -1 for an instruction
+    };
+    std::vector<Item> code;
+    for (size_t b = 0; b < MF.blocks.size(); ++b)
+        for (size_t i = 0; i < MF.blocks[b].insts.size(); ++i) {
+            const Inst &I = MF.blocks[b].insts[i];
+            code.push_back({b, i, I.op == Op::LABEL ? int(I.a.value) : -1});
+        }
+    auto inst = [&](size_t k) -> Inst & { return MF.blocks[code[k].block].insts[code[k].index]; };
+    std::vector<size_t> dropped;
+    for (size_t k = 0; k < code.size(); ++k) {
+        if (code[k].label >= 0) continue;
+        Inst &J = inst(k);
+        Op inverse;
+        switch (J.op) {
+        case Op::JZ: inverse = Op::JNZ; break;
+        case Op::JNZ: inverse = Op::JZ; break;
+        case Op::JC: inverse = Op::JNC; break;
+        case Op::JNC: inverse = Op::JC; break;
+        case Op::JB: inverse = Op::JNB; break;
+        case Op::JNB: inverse = Op::JB; break;
+        default: continue;
+        }
+        Operand &target = J.op == Op::JB || J.op == Op::JNB ? J.b : J.a;
+        if (target.kind != Operand::Label) continue;
+        // Only the branch falling through may reach the jump.
+        size_t j = k + 1;
+        while (j < code.size() && code[j].label >= 0 && !referenced.count(code[j].label)) ++j;
+        if (j == code.size() || code[j].label >= 0) continue;
+        const Inst &Jump = inst(j);
+        if ((Jump.op != Op::SJMP && Jump.op != Op::LJMP) || Jump.a.kind != Operand::Label) continue;
+        bool over = false;
+        for (size_t l = j + 1; l < code.size() && code[l].label >= 0; ++l) over |= code[l].label == target.value;
+        if (!over) continue;
+        J.op = inverse;
+        target = Jump.a;
+        dropped.push_back(j);
+    }
+    for (auto it = dropped.rbegin(); it != dropped.rend(); ++it) {
+        auto &insts = MF.blocks[code[*it].block].insts;
+        insts.erase(insts.begin() + long(code[*it].index));
+    }
+    return unsigned(dropped.size());
 }
 
 unsigned inlineReturns(Function &MF) {

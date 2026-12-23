@@ -1589,6 +1589,7 @@ bool Backend::run() {
             if (!hot[i]) mergeTails(fi.MF, [&](const mir::Inst &I) { return instSize(C, fi.MF, I); });
             if (!handler[i]) threadJumps(fi.MF, [&](const mir::Inst &I) { return instSize(C, fi.MF, I); });
             removeRedundantAccMoves(fi.MF, AccMode::Reuse);
+            if (!handler[i]) invertBranches(fi.MF);
         }
     }
     if (!emitUnits() || C.errors) return false;

@@ -85,6 +85,11 @@ unsigned hotLoopDepth(const mir::Function &MF);
 // or anything they call, whose timing is left alone.
 unsigned threadJumps(mir::Function &MF, const std::function<int(const mir::Inst &)> &size);
 
+// Turn a conditional branch over an unconditional jump into the opposite
+// branch to the jump's target. Emission still expands a branch that does
+// not reach. Run last, and not on handlers or anything they call.
+unsigned invertBranches(mir::Function &MF);
+
 // Replace a jump to a block that only returns with the return itself.
 // Same restrictions and timing as convertTailCalls.
 unsigned inlineReturns(mir::Function &MF);
