@@ -60,7 +60,8 @@ const char *const kDefaultPipeline =
 
 const char *const kFinalPipeline =
     "mcc51-fixed-frames,mcc51-narrow-pointer-args,"
-    "function(simplifycfg,instcombine<no-verify-fixpoint>),globalopt,globaldce,constmerge";
+    "function(mcc51-narrow-loads,simplifycfg,instcombine<no-verify-fixpoint>,early-cse<memssa>),"
+    "globalopt,globaldce,constmerge";
 
 std::string where(const Instruction &I) {
     if (const DebugLoc &DL = I.getDebugLoc()) {
@@ -979,6 +980,55 @@ struct FixedFramesPass : PassInfoMixin<FixedFramesPass> {
     }
 };
 
+// Loads only the bytes of an integer that its users look at, such as the one
+// byte that holds a tested bitfield. Volatile loads stay as they are.
+struct NarrowLoadsPass : PassInfoMixin<NarrowLoadsPass> {
+    // The bits of a load that its users can depend on.
+    static APInt demandedBits(const LoadInst &L) {
+        unsigned w = L.getType()->getIntegerBitWidth();
+        APInt bits(w, 0);
+        for (const User *U : L.users()) {
+            auto *I = cast<Instruction>(U);
+            const ConstantInt *K = I->getNumOperands() > 1 ? dyn_cast<ConstantInt>(I->getOperand(1)) : nullptr;
+            if (I->getOpcode() == Instruction::And && K) bits |= K->getValue();
+            else if (I->getOpcode() == Instruction::LShr && K && K->getValue().ult(w))
+                bits |= APInt::getBitsSetFrom(w, unsigned(K->getZExtValue()));
+            else if (isa<TruncInst>(I)) bits |= APInt::getLowBitsSet(w, I->getType()->getIntegerBitWidth());
+            else return APInt::getAllOnes(w);
+        }
+        return bits;
+    }
+
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
+        bool changed = false;
+        for (Instruction &I : make_early_inc_range(instructions(F))) {
+            auto *L = dyn_cast<LoadInst>(&I);
+            if (!L || !L->isSimple() || !L->getType()->isIntegerTy()) continue;
+            unsigned w = L->getType()->getIntegerBitWidth();
+            if (w != 16 && w != 32) continue;
+            APInt bits = demandedBits(*L);
+            if (bits.isZero()) continue;
+            unsigned first = bits.countr_zero() / 8, bytes = (bits.getActiveBits() + 7) / 8 - first;
+            if (bytes == 3 || bytes * 8 == w) continue;
+            // The other bytes read as zero, which no user can tell. Flags on
+            // the users were deduced from the real value, but drop them.
+            for (User *U : L->users()) cast<Instruction>(U)->dropPoisonGeneratingFlags();
+            IRBuilder<> B(L);
+            Value *P = L->getPointerOperand();
+            if (first) P = B.CreateInBoundsPtrAdd(P, B.getInt16(first));
+            Value *V = B.CreateZExt(B.CreateAlignedLoad(B.getIntNTy(bytes * 8), P, Align(1)), L->getType());
+            if (first) V = B.CreateShl(V, first * 8);
+            L->replaceAllUsesWith(V);
+            L->eraseFromParent();
+            changed = true;
+        }
+        if (!changed) return PreservedAnalyses::all();
+        PreservedAnalyses PA;
+        PA.preserveSet<CFGAnalyses>();
+        return PA;
+    }
+};
+
 void registerTargetPasses(PassBuilder &PB) {
     PB.registerPipelineParsingCallback(
         [](StringRef name, ModulePassManager &MPM, ArrayRef<PassBuilder::PipelineElement>) {
@@ -1002,9 +1052,15 @@ void registerTargetPasses(PassBuilder &PB) {
         });
     PB.registerPipelineParsingCallback(
         [](StringRef name, FunctionPassManager &FPM, ArrayRef<PassBuilder::PipelineElement>) {
-            if (name != "mcc51-infer-address-spaces") return false;
-            FPM.addPass(InferAddressSpacesPass(AS_GENERIC));
-            return true;
+            if (name == "mcc51-infer-address-spaces") {
+                FPM.addPass(InferAddressSpacesPass(AS_GENERIC));
+                return true;
+            }
+            if (name == "mcc51-narrow-loads") {
+                FPM.addPass(NarrowLoadsPass());
+                return true;
+            }
+            return false;
         });
 }
 

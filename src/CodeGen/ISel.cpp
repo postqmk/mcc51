@@ -1098,12 +1098,16 @@ bool Selector::fusedBitLoad(const Value *V, Operand *bit) {
     return true;
 }
 
+static bool isZero(const Operand &b) { return b.kind == Operand::Imm && b.value == 0; }
+
 void Selector::subtractCompare(Value *x, Value *y, bool isSigned) {
     unsigned n = std::max(sizeOf(x), sizeOf(y));
     emit(Op::CLR, Operand::reg(CY));
     for (unsigned i = 0; i < n; ++i) {
         bool top = isSigned && i == n - 1;
         Operand yb = byteOf(y, i);
+        // 0 - 0 - borrow leaves the borrow as it is.
+        if (!top && isZero(yb) && isZero(byteOf(x, i))) continue;
         if (top) {
             if (yb.kind == Operand::Imm) {
                 yb = Operand::imm(yb.value ^ 0x80);
@@ -1127,11 +1131,12 @@ void Selector::compareBranch(CmpInst::Predicate pred, Value *x, Value *y, int T,
         bool zero = true;
         for (unsigned i = 0; i < n; ++i) {
             Operand yb = byteOf(y, i);
-            if (!(yb.kind == Operand::Imm && yb.value == 0)) zero = false;
+            if (!isZero(yb)) zero = false;
         }
         if (zero) {
             toA(x, 0);
-            for (unsigned i = 1; i < n; ++i) emit(Op::ORL, Operand::reg(A), byteOf(x, i));
+            for (unsigned i = 1; i < n; ++i)
+                if (Operand b = byteOf(x, i); !isZero(b)) emit(Op::ORL, Operand::reg(A), b);
             if (next == eq) branch(Op::JNZ, {}, {}, ne);
             else {
                 branch(Op::JZ, {}, {}, eq);
@@ -1202,12 +1207,16 @@ void Selector::selectICmp(ICmpInst &I) {
     if (pred == CmpInst::ICMP_EQ || pred == CmpInst::ICMP_NE) {
         // A := OR of byte differences; carry := A != 0.
         int t = -1;
-        for (unsigned i = 0; i < n; ++i) {
+        std::vector<unsigned> bytes;
+        for (unsigned i = 0; i < n; ++i)
+            if (!isZero(byteOf(x, i)) || !isZero(byteOf(y, i))) bytes.push_back(i);
+        if (bytes.empty()) bytes.push_back(0);
+        for (unsigned i : bytes) {
             toA(x, i);
             Operand yb = byteOf(y, i);
-            if (!(yb.kind == Operand::Imm && yb.value == 0)) emit(Op::XRL, Operand::reg(A), yb);
-            if (i > 0) emit(Op::ORL, Operand::reg(A), Operand::vreg(t));
-            if (i + 1 < n) {
+            if (!isZero(yb)) emit(Op::XRL, Operand::reg(A), yb);
+            if (i != bytes.front()) emit(Op::ORL, Operand::reg(A), Operand::vreg(t));
+            if (i != bytes.back()) {
                 if (t < 0) t = MF.newVReg();
                 emit(Op::MOV, Operand::vreg(t), Operand::reg(A));
             }
@@ -1702,7 +1711,7 @@ void Selector::selectGEP(GetElementPtrInst &I) {
         }
         // MUL AB scales a byte in 8 bytes of code, and a 16-bit index in
         // 15. Doubling takes 6 per bit, or 6 in all for twice a byte.
-        bool byteIndex = v1.kind == Operand::Imm && v1.value == 0;
+        bool byteIndex = isZero(v1);
         bool doubling = isPowerOf2_64(scale) && (scale > 255 || (!byteIndex && scale < 8));
         Operand t0, t1;
         if (scale == 1) {
