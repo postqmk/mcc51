@@ -3,7 +3,10 @@
 #include "Program.h"
 #include "Target.h"
 
+#include <llvm/Analysis/AssumptionCache.h>
+#include <llvm/Analysis/DemandedBits.h>
 #include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/Support/KnownBits.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/InlineAsm.h>
@@ -77,6 +80,9 @@ private:
     const DataLayout &DL;
     DenseMap<const Value *, std::vector<int>> vals_;
     DenseMap<const Value *, KnownBits> known_;
+    std::unique_ptr<AssumptionCache> assumptions_;
+    std::unique_ptr<DominatorTree> domTree_;
+    std::unique_ptr<DemandedBits> demanded_;
     DenseMap<const BasicBlock *, int> labelOf_;
     int nextLabel_ = 0;
     int cur_ = -1;
@@ -147,6 +153,8 @@ private:
     void selectMul(BinaryOperator &I);
     void selectDiv(BinaryOperator &I);
     void selectShift(BinaryOperator &I);
+    APInt demandedBits(Instruction &I);
+    void rotate(bool left, unsigned k);
     void selectCast(CastInst &I);
     void selectICmp(ICmpInst &I);
     void selectSelect(SelectInst &I);
@@ -707,6 +715,30 @@ void Selector::selectDiv(BinaryOperator &I) {
     fail("unsupported division");
 }
 
+// Bits of I's result that its users read. Others may hold anything.
+APInt Selector::demandedBits(Instruction &I) {
+    unsigned w = DL.getTypeSizeInBits(I.getType());
+    if (!demanded_) {
+        assumptions_ = std::make_unique<AssumptionCache>(F);
+        domTree_ = std::make_unique<DominatorTree>(F);
+        demanded_ = std::make_unique<DemandedBits>(F, *assumptions_, *domTree_);
+    }
+    APInt d = demanded_->getDemandedBits(&I);
+    if (d.getBitWidth() != w) return APInt::getAllOnes(w);
+    return d;
+}
+
+// Instructions to rotate A by k bits one way round, with swap for four.
+static unsigned rotation(unsigned k) { return k >= 4 ? 1 + k - 4 : k; }
+
+// Rotate A by k bits, the shorter way round.
+void Selector::rotate(bool left, unsigned k) {
+    k %= 8;
+    if (rotation(8 - k) < rotation(k)) left = !left, k = 8 - k;
+    if (k >= 4) emit(Op::SWAP, Operand::reg(A)), k -= 4;
+    for (; k; --k) emit(left ? Op::RL : Op::RR, Operand::reg(A));
+}
+
 void Selector::selectShift(BinaryOperator &I) {
     unsigned n = sizeOf(&I);
     Value *x = I.getOperand(0);
@@ -747,6 +779,16 @@ void Selector::selectShift(BinaryOperator &I) {
             }
         }
         unsigned bytes = s / 8, bits = s % 8;
+        // Bytes of x whose bits the result does not use are taken as zero.
+        APInt use(n * 8, 0);
+        if (opc != Instruction::AShr) {
+            APInt dem = demandedBits(I);
+            use = opc == Instruction::Shl ? dem.lshr(s) : dem.shl(s);
+        }
+        auto src = [&](unsigned i) {
+            if (opc != Instruction::AShr && use.extractBits(8, i * 8).isZero()) return Operand::imm(0);
+            return byteOf(x, i);
+        };
         // Whole-byte moves first.
         Operand sign;
         if (opc == Instruction::AShr && bytes) {
@@ -757,28 +799,79 @@ void Selector::selectShift(BinaryOperator &I) {
             emit(Op::MOV, Operand::vreg(t), Operand::reg(A));
             sign = Operand::vreg(t);
         }
+        std::vector<Operand> moved(n);
         if (opc == Instruction::Shl) {
-            for (unsigned i = n; i-- > 0;) copy(d[i], i >= bytes ? byteOf(x, i - bytes) : Operand::imm(0));
+            for (unsigned i = n; i-- > 0;) moved[i] = i >= bytes ? src(i - bytes) : Operand::imm(0);
         } else {
             for (unsigned i = 0; i < n; ++i)
-                copy(d[i], i + bytes < n ? byteOf(x, i + bytes) : (opc == Instruction::AShr ? sign : Operand::imm(0)));
+                moved[i] = i + bytes < n ? src(i + bytes) : (opc == Instruction::AShr ? sign : Operand::imm(0));
         }
+        for (unsigned i = n; i-- > 0;) copy(d[i], moved[i]);
         if (bits == 0) return;
-        // Single-byte shifts by 4 or more: rotate and mask.
-        if (n == 1 && opc != Instruction::AShr && bits >= 3) {
-            movA(d[0]);
-            unsigned rot = bits;
-            if (rot >= 4) {
-                emit(Op::SWAP, Operand::reg(A));
-                rot -= 4;
-            }
-            for (unsigned k = 0; k < rot; ++k) emit(opc == Instruction::Shl ? Op::RL : Op::RR, Operand::reg(A));
-            int mask = opc == Instruction::Shl ? (0xff << bits) & 0xff : 0xff >> bits;
-            emit(Op::ANL, Operand::reg(A), Operand::imm(mask));
-            fromA(d[0]);
+        if (opc == Instruction::AShr) {
+            for (unsigned k = 0; k < bits; ++k) oneBit(d);
             return;
         }
-        for (unsigned k = 0; k < bits; ++k) oneBit(d);
+        // Only a window of bytes needs shifting: below it (for shl) or
+        // above it (for lshr) the bytes are zero, and the result bytes past
+        // its other end are not used.
+        bool left = opc == Instruction::Shl;
+        APInt dem = demandedBits(I);
+        auto zero = [&](unsigned i) { return moved[i].kind == Operand::Imm && moved[i].value == 0; };
+        auto used = [&](unsigned i) { return !dem.extractBits(8, i * 8).isZero(); };
+        int first = -1, last = -1;
+        for (unsigned i = 0; i < n; ++i) {
+            if (left ? !zero(i) : used(i)) {
+                if (first < 0) first = int(i);
+            }
+            if (left ? used(i) : !zero(i)) last = int(i);
+        }
+        if (first < 0 || last < first) return;
+        unsigned w = unsigned(last - first + 1);
+        // Bit by bit costs about 3 bytes per byte and bit. Rotating every
+        // byte and merging neighbours with a mask costs about 6 per byte
+        // plus the rotations, whatever the count.
+        unsigned rot = std::min(rotation(bits), rotation(8 - bits));
+        unsigned stepwise = w == 1 ? 2 + 2 * bits : bits * (3 * w + (left ? 0 : 1));
+        unsigned rotated = w == 1 ? 4 + rot : 6 * w + w * rot;
+        if (stepwise <= rotated) {
+            for (unsigned k = 0; k < bits; ++k) {
+                if (!left) emit(Op::CLR, Operand::reg(CY));
+                for (unsigned j = 0; j < w; ++j) {
+                    unsigned i = left ? unsigned(first) + j : unsigned(last) - j;
+                    movA(d[i]);
+                    if (left) emit(j == 0 ? Op::ADD : Op::RLC, Operand::reg(A), j == 0 ? Operand::reg(A) : Operand{});
+                    else emit(Op::RRC, Operand::reg(A));
+                    fromA(d[i]);
+                }
+            }
+            return;
+        }
+        // Rotate each byte by the count, so that the bits of byte i and the
+        // ones it receives from its neighbour sit in place; a mask selects
+        // the bits to keep: (r_i & M) | (r_j & ~M) == ((r_i ^ r_j) & M) ^ r_j,
+        // with j the neighbour the bits come from (i - 1 for shl, i + 1 for
+        // lshr). The byte at the far end keeps only r_i & M.
+        int mask = left ? (0xff << bits) & 0xff : 0xff >> bits;
+        int step = left ? -1 : 1;                        // towards the neighbour
+        int from = left ? last : first, end = left ? first : last;
+        for (int i = end; i != from; i -= step) {        // all but the first merged byte
+            movA(d[unsigned(i)]);
+            rotate(left, bits);
+            fromA(d[unsigned(i)]);
+        }
+        for (int i = from; i != end; i += step) {
+            movA(d[unsigned(i)]);
+            if (i == from) rotate(left, bits);
+            emit(Op::XRL, Operand::reg(A), d[unsigned(i + step)]);
+            emit(Op::ANL, Operand::reg(A), Operand::imm(mask));
+            emit(Op::XRL, Operand::reg(A), d[unsigned(i + step)]);
+            fromA(d[unsigned(i)]);
+        }
+        movA(d[unsigned(end)]);
+        if (w == 1) rotate(left, bits);
+        emit(Op::ANL, Operand::reg(A), Operand::imm(mask));
+        fromA(d[unsigned(end)]);
         return;
     }
     // Variable amount: copy, then loop count times.
