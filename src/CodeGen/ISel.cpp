@@ -13,6 +13,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Operator.h>
+#include <llvm/IR/PatternMatch.h>
 #include <llvm/Support/raw_ostream.h>
 
 #include <climits>
@@ -1100,8 +1101,14 @@ bool Selector::fusedBitLoad(const Value *V, Operand *bit) {
 
 static bool isZero(const Operand &b) { return b.kind == Operand::Imm && b.value == 0; }
 
+// Sets the carry if x < y. Changes A, and B when both are signed variables.
 void Selector::subtractCompare(Value *x, Value *y, bool isSigned) {
     unsigned n = std::max(sizeOf(x), sizeOf(y));
+    if (auto *K = dyn_cast<Constant>(y); K && K->isNullValue() && isSigned) {
+        toA(x, n - 1);
+        emit(Op::RLC, Operand::reg(A));
+        return;
+    }
     emit(Op::CLR, Operand::reg(CY));
     for (unsigned i = 0; i < n; ++i) {
         bool top = isSigned && i == n - 1;
@@ -1124,7 +1131,17 @@ void Selector::subtractCompare(Value *x, Value *y, bool isSigned) {
     }
 }
 
+// x > -1 as x >= 0 and x <= -1 as x < 0: tests of the sign bit.
+static void preferZero(CmpInst::Predicate &pred, Value *&y) {
+    if (!match(y, PatternMatch::m_AllOnes())) return;
+    if (pred == CmpInst::ICMP_SGT) pred = CmpInst::ICMP_SGE;
+    else if (pred == CmpInst::ICMP_SLE) pred = CmpInst::ICMP_SLT;
+    else return;
+    y = Constant::getNullValue(y->getType());
+}
+
 void Selector::compareBranch(CmpInst::Predicate pred, Value *x, Value *y, int T, int Fl, int next) {
+    preferZero(pred, y);
     unsigned n = std::max(sizeOf(x), sizeOf(y));
     if (pred == CmpInst::ICMP_EQ || pred == CmpInst::ICMP_NE) {
         int eq = pred == CmpInst::ICMP_EQ ? T : Fl, ne = pred == CmpInst::ICMP_EQ ? Fl : T;
@@ -1203,6 +1220,7 @@ void Selector::selectICmp(ICmpInst &I) {
     // Materialize 0/1.
     Value *x = I.getOperand(0), *y = I.getOperand(1);
     CmpInst::Predicate pred = I.getPredicate();
+    preferZero(pred, y);
     unsigned n = std::max(sizeOf(x), sizeOf(y));
     if (pred == CmpInst::ICMP_EQ || pred == CmpInst::ICMP_NE) {
         // A := OR of byte differences; carry := A != 0.
