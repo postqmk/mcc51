@@ -9,6 +9,7 @@
 
 namespace llvm {
 class Function;
+class FunctionType;
 class Module;
 } // namespace llvm
 
@@ -39,4 +40,7 @@ Contexts contextsOf(llvm::Module &M);
 // Address taken by C or inline assembly, other than by direct calls and the
 // llvm.used lists.
 bool isAddressTaken(const llvm::Function &F);
+
+// Functions that may be called indirectly with this type: address taken.
+std::vector<llvm::Function *> indirectTargets(llvm::Module &M, llvm::FunctionType *FT);
 } // namespace mcc51

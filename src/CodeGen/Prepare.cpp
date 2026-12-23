@@ -106,9 +106,6 @@ bool isAddressTaken(const Function &F) {
     return false;
 }
 
-namespace {
-
-// Functions that may be called indirectly with this type: address taken.
 std::vector<Function *> indirectTargets(Module &M, FunctionType *FT) {
     std::vector<Function *> out;
     for (Function &F : M)
@@ -116,6 +113,8 @@ std::vector<Function *> indirectTargets(Module &M, FunctionType *FT) {
             out.push_back(&F);
     return out;
 }
+
+namespace {
 
 // Every function a constant initializer names.
 void functionsIn(const Constant *C, SetVector<Function *> &out) {

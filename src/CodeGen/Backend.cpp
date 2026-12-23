@@ -14,7 +14,11 @@
 
 #include <regex>
 #include <sstream>
+#include <llvm/Analysis/BlockFrequencyInfo.h>
+#include <llvm/Analysis/BranchProbabilityInfo.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Operator.h>
@@ -1603,13 +1607,87 @@ bool Backend::run() {
 
 } // namespace
 
+// How often the program accesses each of its objects, as LLVM estimates it
+// from loops and branches, carried from callers to callees. The unit is one
+// run of the program or handler that starts the calls; only the order means
+// anything.
+static std::map<std::string, double> accessFrequencies(Module &M) {
+    std::map<const BasicBlock *, double> block; // executions per call of its function
+    std::map<const llvm::Function *, std::vector<std::pair<const llvm::Function *, double>>> calls;
+    std::set<const llvm::Function *> called;
+    for (llvm::Function &F : M) {
+        if (F.isDeclaration()) continue;
+        DominatorTree DT(F);
+        LoopInfo LI(DT);
+        BranchProbabilityInfo BPI(F, LI);
+        BlockFrequencyInfo BFI(F, BPI, LI);
+        double entry = std::max(1.0, double(BFI.getEntryFreq().getFrequency()));
+        for (BasicBlock &BB : F) {
+            double freq = block[&BB] = double(BFI.getBlockFreq(&BB).getFrequency()) / entry;
+            for (Instruction &I : BB) {
+                auto *CB = dyn_cast<CallBase>(&I);
+                if (!CB || CB->isInlineAsm()) continue;
+                std::vector<llvm::Function *> targets;
+                if (llvm::Function *G = CB->getCalledFunction()) targets.push_back(G);
+                else targets = indirectTargets(M, CB->getFunctionType());
+                for (const llvm::Function *G : targets) {
+                    if (G->isDeclaration()) continue;
+                    calls[&F].push_back({G, freq / double(targets.size())});
+                    called.insert(G);
+                }
+            }
+        }
+    }
+    // Callers before callees. Pointers that share a function type can close
+    // a cycle that the program never runs; the call that does is left out.
+    std::vector<const llvm::Function *> order;
+    std::map<const llvm::Function *, int> state; // 1: being visited, 2: done
+    std::function<void(const llvm::Function *)> visit = [&](const llvm::Function *F) {
+        state[F] = 1;
+        for (auto &[G, freq] : calls[F]) {
+            if (state[G] == 1) freq = 0;
+            else if (state[G] == 0) visit(G);
+        }
+        state[F] = 2;
+        order.push_back(F);
+    };
+    std::map<const llvm::Function *, double> entries;
+    for (llvm::Function &F : M)
+        if (!F.isDeclaration() && !called.count(&F)) {
+            entries[&F] = 1;
+            visit(&F);
+        }
+    for (auto it = order.rbegin(); it != order.rend(); ++it)
+        for (auto &[G, freq] : calls[*it]) entries[G] += entries[*it] * freq;
+    std::map<std::string, double> result;
+    for (GlobalVariable &GV : M.globals()) {
+        double total = 0;
+        std::vector<const User *> users(GV.user_begin(), GV.user_end());
+        while (!users.empty()) {
+            const User *U = users.back();
+            users.pop_back();
+            if (auto *I = dyn_cast<Instruction>(U)) total += entries[I->getFunction()] * block[I->getParent()];
+            else if (isa<ConstantExpr>(U)) users.insert(users.end(), U->user_begin(), U->user_end());
+        }
+        result[GV.getName().str()] = total;
+    }
+    return result;
+}
+
+// Bytes of direct RAM for the objects accessed most often as the program
+// runs. A few carry most of the time, such as a tick count read in every
+// wait loop, while accesses that appear often in the code save the most
+// flash. More bytes than this cost flash and gained nothing on the RK87.
+constexpr unsigned kFrequentBytes = 8;
+
 // Choose the XDATA objects to place in direct RAM. A trial layout without
-// promotion gives the room the static frames leave below 0x80. Objects
-// with the most accesses per byte go first. Direct accesses need fewer
+// promotion gives the room the static frames leave below 0x80. The objects
+// that run most often go first, for a few bytes, then those with the most
+// accesses in the code per byte. Direct accesses need fewer
 // temporaries, so frames usually shrink: while a trial layout with the
 // choice leaves room, more objects are added. A failing trial drops the
 // last object added.
-static void choosePromotions(Module &M, BackendOptions &opts, const Backend &probe) {
+static void choosePromotions(Module &M, BackendOptions &opts, const Backend &probe, Module &probeModule) {
     BackendOptions trial = opts;
     trial.quiet = true;
     auto cands = probe.promotable();
@@ -1617,6 +1695,19 @@ static void choosePromotions(Module &M, BackendOptions &opts, const Backend &pro
         if (a.accesses * b.size != b.accesses * a.size) return a.accesses * b.size > b.accesses * a.size;
         return a.name < b.name;
     });
+    std::map<std::string, double> frequency = accessFrequencies(probeModule);
+    auto byFrequency = cands;
+    std::stable_sort(byFrequency.begin(), byFrequency.end(), [&](const auto &a, const auto &b) {
+        return frequency[a.name] * b.size > frequency[b.name] * a.size;
+    });
+    std::set<std::string> frequent;
+    unsigned left = kFrequentBytes;
+    for (const auto &c : byFrequency)
+        if (c.size <= left) {
+            frequent.insert(c.name);
+            left -= c.size;
+        }
+    std::stable_partition(cands.begin(), cands.end(), [&](const auto &c) { return frequent.count(c.name) != 0; });
     std::vector<std::string> chosen;
     std::set<std::string> taken;
     auto add = [&](unsigned room) {
@@ -1661,7 +1752,7 @@ static void chooseLayout(Module &M, BackendOptions &opts) {
         Backend probe(*probeModule, trial);
         if (probe.layout()) {
             opts.demote = trial.demote;
-            if (promote) choosePromotions(M, opts, probe);
+            if (promote) choosePromotions(M, opts, probe, *probeModule);
             return;
         }
         std::string next = probe.demotionCandidate(trial.demote);

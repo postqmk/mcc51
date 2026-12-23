@@ -68,8 +68,10 @@ object the pointer refers to.
 - An ordinary (XRAM) object can move to direct RAM if every access is a
   load or store at a constant offset, so that it never escapes. A
   boolean with a zero initializer goes to a free bit in 0x20–0x2F instead.
-  The linker tries layouts in order of accesses per byte and keeps the
-  largest set for which frames and the worst-case stack still fit
+  Up to 8 bytes go to the objects accessed most often as the program runs,
+  estimated from loops and calls (`tests/exec/promote-frequent.c`). The
+  linker then tries layouts in order of accesses per byte in the code and
+  keeps the largest set for which frames and the worst-case stack still fit
   (`tests/exec/promote.c`, `--no-promote-data`). Volatile objects qualify:
   the access stays a single `mov`.
 - XRAM starts at 0x0001. Address 0x0000 stays unused so that a null
