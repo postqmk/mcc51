@@ -54,6 +54,10 @@ std::string unitOf(const llvm::GlobalObject &GO);
 void checkPointerRanges(llvm::Module &M,
                         std::function<void(const std::string &loc, const std::string &msg)> report);
 
+// Give each term of a combined branch condition its own branch. Returns the
+// number of branches added.
+unsigned splitConditions(llvm::Function &F);
+
 // Multiplications by constants with at most this many set bits are
 // expanded into shifts and adds by the selector, not runtime calls.
 constexpr unsigned kSparseFactorBits = 3;

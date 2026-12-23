@@ -1023,6 +1023,8 @@ bool Program::finish(const std::string &pipeline) {
         linkRuntime();
         internalize(false);
     }
+    for (Function &F : *module_)
+        if (!F.isDeclaration()) splitConditions(F);
     return errors_ == 0;
 }
 
