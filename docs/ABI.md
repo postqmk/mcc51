@@ -145,6 +145,16 @@ that is one `mov dir,dir` (`tests/exec/volatile.c`). C does not say whether
 the latch, like every read-modify-write instruction of the chip. `P1 = P1`
 is a `mov` and reads the pins.
 
+A byte AND, OR or XOR of a direct byte (an SFR or a `__data` object)
+stored back to it, as in `USBIF1 &= ~SETUP` or `P1 |= 4`, is one `anl`,
+`orl` or `xrl` on that byte when nothing between the read and the write
+touches memory. It is still one read and one write, and on P0 to P3 it
+reads the latch. An interrupt or the hardware cannot come between the
+read and the write: a flag that the hardware sets between a separate read
+and the write of 0 that clears another flag would be lost
+(`tests/exec/direct-rmw.c`). XDATA objects and objects wider than a
+byte keep a separate read and write.
+
 ## Integer operations
 
 The backend expands the LLVM intrinsics for minima, maxima, absolute

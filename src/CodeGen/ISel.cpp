@@ -177,6 +177,8 @@ private:
     bool foldableCompare(const Value *cond) const;
     // A boolean loaded from bit memory only to test it: jb/jnb at the test.
     bool fusedBitLoad(const Value *V, Operand *bit = nullptr);
+    bool directRmw(const StoreInst *S, const LoadInst **L = nullptr, const BinaryOperator **B = nullptr);
+    bool directRmwPart(const Instruction &I);
     // A GEP of a placed object plus one byte-scaled 16-bit index, used only
     // as the address of loads and stores: they form the address in DPTR.
     struct FoldedGEP {
@@ -432,6 +434,7 @@ void Selector::select(Instruction &I) {
     // Address arithmetic folded into its loads and stores.
     if (foldedGEP(&I) || zextOnlyForFoldedGEPs(I)) return;
     if (fusedBitLoad(&I)) return;
+    if (directRmwPart(I)) return;
     if (I.use_empty() && !I.mayHaveSideEffects()) return;
     switch (I.getOpcode()) {
     case Instruction::Add:
@@ -1031,6 +1034,53 @@ bool Selector::foldableCompare(const Value *cond) const {
     return false;
 }
 
+// A byte AND, OR or XOR of a direct byte, stored back to the same byte,
+// becomes one anl, orl or xrl on it. That is still one read and one write,
+// and neither an interrupt nor the hardware can come between them: a flag
+// cleared by writing 0, set by the hardware after a separate read, would be
+// cleared again by the write.
+bool Selector::directRmw(const StoreInst *S, const LoadInst **Lout, const BinaryOperator **Bout) {
+    if (MF.naked || S->isAtomic() || !S->getValueOperand()->getType()->isIntegerTy(8)) return false;
+    auto *B = dyn_cast<BinaryOperator>(S->getValueOperand());
+    if (!B || !B->hasOneUse() || B->getParent() != S->getParent()) return false;
+    unsigned opc = B->getOpcode();
+    if (opc != Instruction::And && opc != Instruction::Or && opc != Instruction::Xor) return false;
+    const LoadInst *L = nullptr;
+    for (unsigned k = 0; k < 2 && !L; ++k)
+        if (auto *X = dyn_cast<LoadInst>(B->getOperand(k)); X && X->getPointerOperand() == S->getPointerOperand())
+            L = X;
+    if (!L || L->isAtomic() || !L->hasOneUse() || L->getParent() != S->getParent()) return false;
+    auto *K = dyn_cast<Constant>(S->getPointerOperand());
+    PtrConst pc;
+    if (!K || !ptrConst(K, pc)) return false;
+    if (pc.sym >= 0) {
+        if (!pc.gv) return false;
+        auto kind = C.globals.at(pc.gv).kind;
+        if (kind != GlobalPlace::Sfr && kind != GlobalPlace::Data) return false;
+    } else if (S->getPointerAddressSpace() != AS_SFR && S->getPointerAddressSpace() != AS_DATA) {
+        return false;
+    }
+    // The byte is read at the store instead: nothing in between may touch memory.
+    for (auto it = std::next(L->getIterator()); &*it != S; ++it)
+        if (it->mayReadOrWriteMemory()) return false;
+    if (Lout) *Lout = L;
+    if (Bout) *Bout = B;
+    return true;
+}
+
+bool Selector::directRmwPart(const Instruction &I) {
+    const Instruction *U = &I;
+    if (isa<LoadInst>(U)) {
+        if (!U->hasOneUse()) return false;
+        U = cast<Instruction>(*U->user_begin());
+    }
+    if (!isa<BinaryOperator>(U) || !U->hasOneUse()) return false;
+    auto *S = dyn_cast<StoreInst>(*U->user_begin());
+    const LoadInst *L;
+    const BinaryOperator *B;
+    return S && S->getValueOperand() == U && directRmw(S, &L, &B) && (&I == L || &I == B);
+}
+
 bool Selector::fusedBitLoad(const Value *V, Operand *bit) {
     auto *L = dyn_cast<LoadInst>(V);
     if (!L || !L->getType()->isIntegerTy(1) || !L->hasOneUse()) return false;
@@ -1587,6 +1637,18 @@ void Selector::selectStore(StoreInst &I) {
     Value *v = I.getValueOperand();
     Addr a = address(ptr, ptr->getType()->getPointerAddressSpace());
     if (failed_) return;
+    const LoadInst *L;
+    const BinaryOperator *B;
+    if (directRmw(&I, &L, &B)) {
+        Operand y = byteOf(B->getOperand(B->getOperand(0) == L ? 1 : 0), 0);
+        if (y.kind != Operand::Imm && y.kind != Operand::ImmSym) {
+            movA(y);
+            y = Operand::reg(A);
+        }
+        unsigned opc = B->getOpcode();
+        emit(opc == Instruction::And ? Op::ANL : opc == Instruction::Or ? Op::ORL : Op::XRL, a.base, y);
+        return;
+    }
     std::vector<Operand> in;
     for (unsigned i = 0; i < sizeOf(v); ++i) in.push_back(byteOf(v, i));
     storeBytes(a, in, I.isVolatile());
