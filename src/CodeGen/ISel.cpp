@@ -893,6 +893,20 @@ void Selector::selectShift(BinaryOperator &I) {
     startBlock(done);
 }
 
+// Whether a truncation to i1 can leave its byte as it is: a bool that is
+// only branched on. LLVM knows its byte is 0 or 1 (nuw), and the tests look
+// for zero. The byte must come whole from memory, a call or an argument;
+// other code may leave anything in bits that a truncation does not use.
+static bool testedWhole(const TruncInst &I) {
+    const Value *x = I.getOperand(0);
+    if (!I.hasNoUnsignedWrap() || !(isa<LoadInst>(x) || isa<CallBase>(x) || isa<Argument>(x))) return false;
+    return all_of(I.users(), [&](const User *U) {
+        if (isa<CondBrInst>(U)) return true;
+        auto *S = dyn_cast<SelectInst>(U);
+        return S && S->getCondition() == &I && S->getTrueValue() != &I && S->getFalseValue() != &I;
+    });
+}
+
 void Selector::selectCast(CastInst &I) {
     unsigned n = sizeOf(&I);
     Value *x = I.getOperand(0);
@@ -901,7 +915,7 @@ void Selector::selectCast(CastInst &I) {
     case Instruction::Trunc:
         if (I.getType()->isIntegerTy(1)) {
             toA(x, 0);
-            emit(Op::ANL, Operand::reg(A), Operand::imm(1));
+            if (!testedWhole(cast<TruncInst>(I))) emit(Op::ANL, Operand::reg(A), Operand::imm(1));
             fromA(dst(&I, 0));
             return;
         }

@@ -14,6 +14,9 @@ Clang 23 with `-triple avr` defines the C types (see `tests/frontend/types.c`):
 - Every type has alignment 1, so structs never pad. Enums take one byte when they fit.
 - Bitfields use Clang's LSB-first packing and may straddle bytes
   (`tests/frontend/bitfields.c`).
+- A `bool` takes one byte that holds 0 or 1. Other values are undefined, as
+  in Clang: code that only tests a bool reads any nonzero byte as true
+  (`tests/exec/bool-test.c`).
 - Multi-byte values are little-endian in memory and in registers. Byte 0 is
   the least significant byte.
 
