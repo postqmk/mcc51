@@ -8,8 +8,9 @@ rm -rf "$dir" && mkdir -p "$dir/src"
 git archive "$rev" | tar -x -C "$dir/src"
 for c in "$@"; do git show --no-prefix "$c" -- src runtime | git -C "$dir/src" apply -p0 -R; done
 args=()
-for v in MCC51_CLANG MCC51_SDAS MCC51_SDCC MCC51_SDLD; do
-  args+=("-D$v=$(grep -m1 "^$v:" build/CMakeCache.txt | cut -d= -f2)")
+for v in MCC51_CLANG MCC51_SDAS MCC51_SDCC MCC51_SDLD MCC51_S51; do
+  tool=$(grep -m1 "^$v:" build/CMakeCache.txt | cut -d= -f2)
+  if [ -x "$tool" ]; then args+=("-D$v=$tool"); fi
 done
 cmake -S "$dir/src" -B "$dir/build" -G Ninja "${args[@]}" >/dev/null
 ninja -C "$dir/build" | tail -1

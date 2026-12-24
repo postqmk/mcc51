@@ -12,7 +12,11 @@ obj=$(echo "$cfg" | grep -o '\.build/obj_[a-z0-9_]*' | head -1)
 mapfile -t bcs < <(echo "$cfg" | grep -o '\.build/obj_[^ ]*\.bc' | sed "s|^$obj/|$work/|")
 mapfile -t keep < <(echo "$cfg" | grep -o -- '--keep-function [A-Za-z0-9_]*')
 target=$(basename "$obj"); target=${target#obj_}
-PATH=${SDCC_BIN:-$(cd "$(dirname "$0")/../.." && pwd)/sdcc-local/bin}:$PATH \
-    "$mcc51" link ${keep[@]} "$@" -o "$work/$target.hex" "${bcs[@]}"
+# Use mcc51's normal tool lookup unless a comparison requests another install.
+if [ -n "${SDCC_BIN:-}" ]; then
+    export MCC51_SDAS=${MCC51_SDAS:-"$SDCC_BIN/sdas8051"}
+    export MCC51_SDLD=${MCC51_SDLD:-"$SDCC_BIN/sdld"}
+fi
+"$mcc51" link ${keep[@]} "$@" -o "$work/$target.hex" "${bcs[@]}"
 grep -E 'EXTERNAL RAM|ROM/EPROM' "$work/$target.mem" | tr -s ' '
 python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print('iram', d['iram'], 'xovl', d['xovl'])" "$work/$target.mcc51.json"
