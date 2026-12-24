@@ -143,6 +143,10 @@ unsigned removeRedundantAccMoves(Function &MF, AccMode mode) {
                 continue;
             }
             if (I.op == Op::CLR && I.a.isReg(A)) {
+                if (remove && s.holds({Key::Imm, 0})) {
+                    ++removed;
+                    continue;
+                }
                 s.clear();
                 s.same.push_back({Key::Imm, 0});
                 out.push_back(std::move(I));

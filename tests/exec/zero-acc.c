@@ -1,5 +1,6 @@
 // A zero byte goes to A with clr a, a byte shorter than mov a,#0, also in
-// the middle of multi-byte arithmetic: clr a leaves the carry alone.
+// the middle of multi-byte arithmetic: clr a leaves the carry alone. Bytes
+// that follow need no clr a while A is still zero.
 // RUN: rm -rf %t && mkdir -p %t
 // RUN: %run --keep %t %s | FileCheck %s
 // RUN: FileCheck %s --check-prefix=ASM < %t/u0_zero-acc.asm
@@ -29,6 +30,27 @@ NOINLINE uint32_t mixed(uint32_t x, uint8_t y) { return y - x; }
 // ASM: clr a
 // ASM-NEXT: subb a,
 
+volatile uint32_t out32;
+volatile uint32_t *volatile escape = &out32; // keeps it in XRAM
+
+// ASM-LABEL: _zero:
+// ASM: clr a
+// ASM-NOT: clr a
+// ASM: ret
+NOINLINE void zero(void) { out32 = 0; }
+
+// A changes for the second byte.
+// ASM-LABEL: _middle:
+// ASM: clr a
+// ASM-NEXT: movx @dptr,a
+// ASM: mov a,#0x55
+// ASM-NEXT: movx @dptr,a
+// ASM: clr a
+// ASM-NEXT: movx @dptr,a
+// ASM-NOT: clr a
+// ASM: ret
+NOINLINE void middle(void) { out32 = 0x5500; }
+
 int main(void) {
     static const uint16_t values[] = {0, 1, 0xff, 0x100, 0x1234, 0x8000, 0xffff};
     // CHECK: 000000000000000000 ffff000101ffffffff ff01017e01ffffff80
@@ -43,6 +65,17 @@ int main(void) {
         sim_hex32(mixed(in16, in8));
         sim_putc(' ');
     }
+    sim_putc('\n');
+    // CHECK-NEXT: ffffffff 00000000 00005500
+    out32 = 0xffffffff;
+    sim_hex32(*escape);
+    sim_putc(' ');
+    zero();
+    sim_hex32(*escape);
+    sim_putc(' ');
+    out32 = 0xffffffff;
+    middle();
+    sim_hex32(*escape);
     sim_putc('\n');
     sim_exit();
     return 0;
