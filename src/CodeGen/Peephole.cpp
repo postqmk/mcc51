@@ -663,12 +663,16 @@ unsigned useIncDec(Function &MF) {
             MovClass c = movClass(MF, x);
             if (!same || (c != MovClass::Rn && c != MovClass::Direct) || (x.kind == Operand::Reg && x.value > R7))
                 continue;
-            if (!deadAfter(MF, b, i + 2, A) || !deadAfter(MF, b, i + 2, CY)) continue;
+            if (!deadAfter(MF, b, i + 2, CY)) continue;
+            // A reload is only for what this code owns: a global may be volatile.
+            bool reload = !deadAfter(MF, b, i + 2, A);
+            if (reload && x.kind != Operand::VReg && x.kind != Operand::Reg) continue;
             Inst N(Ad.b.value == 1 ? Op::INC : Op::DEC, S.a);
             N.src = S.src;
             N.uses = L.uses | S.uses;
+            if (reload) insts[i + 1] = L;
             insts[i] = N;
-            insts.erase(insts.begin() + long(i) + 1, insts.begin() + long(i) + 3);
+            insts.erase(insts.begin() + long(i) + (reload ? 2 : 1), insts.begin() + long(i) + 3);
             ++changed;
         }
     }
@@ -985,6 +989,54 @@ unsigned threadJumps(Function &MF, const std::function<int(const Inst &)> &size)
                          last->op == Op::JMP || last->op == Op::JTAB);
         if (fallsIn) continue;
         B.insts.erase(first);
+    }
+    return changed;
+}
+
+unsigned useDjnz(Function &MF) {
+    if (MF.naked) return 0;
+    std::set<int> referenced = referencedLabels(MF);
+    // The jump of "jz out; sjmp loop; out:" after the end of block b, if
+    // nothing but the jz falling through reaches it.
+    auto jumpBack = [&](size_t b, const Operand &out) -> std::vector<Inst> * {
+        std::vector<Inst> *found = nullptr;
+        for (++b; b < MF.blocks.size(); ++b)
+            for (const Inst &I : MF.blocks[b].insts) {
+                if (I.op == Op::LABEL) {
+                    if (found && I.a == out) return found->back().op == Op::SJMP ? found : nullptr;
+                    if (!found && referenced.count(I.a.value)) return nullptr;
+                } else if (found || I.op != Op::SJMP || I.a.kind != Operand::Label) {
+                    return nullptr;
+                } else {
+                    found = &MF.blocks[b].insts;
+                }
+            }
+        return nullptr;
+    };
+    unsigned changed = 0;
+    for (size_t b = 0; b < MF.blocks.size(); ++b) {
+        auto &insts = MF.blocks[b].insts;
+        for (size_t i = 0; i + 2 < insts.size(); ++i) {
+            const Inst &D = insts[i], &L = insts[i + 1], &J = insts[i + 2];
+            if (D.op != Op::DEC || D.defs || L.op != Op::MOV || !L.a.isReg(A) || L.defs ||
+                (J.op != Op::JNZ && J.op != Op::JZ))
+                continue;
+            int x = liveIndex(MF, D.a);
+            if (x < 0 || x != liveIndex(MF, L.b) || !deadAfter(MF, b, i + 2, A)) continue;
+            Operand loop = J.a;
+            if (J.op == Op::JZ) {
+                auto *back = i + 3 == insts.size() ? jumpBack(b, J.a) : nullptr;
+                if (!back) continue;
+                loop = back->back().a;
+                back->pop_back();
+            }
+            Inst N(Op::DJNZ, D.a, loop);
+            N.src = J.src;
+            N.uses = D.uses | L.uses;
+            insts[i] = N;
+            insts.erase(insts.begin() + long(i) + 1, insts.begin() + long(i) + 3);
+            ++changed;
+        }
     }
     return changed;
 }

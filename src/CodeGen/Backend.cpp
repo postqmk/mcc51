@@ -1612,6 +1612,7 @@ bool Backend::layout() {
             removeRedundantAccMoves(fi.MF);
             foldDeadCopies(fi.MF);
             useIncDec(fi.MF);
+            useDjnz(fi.MF);
             compareInPlace(fi.MF);
             compareWithCjne(fi.MF);
             incDec16(fi.MF);

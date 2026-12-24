@@ -25,8 +25,14 @@ unsigned foldDeadCopies(mir::Function &MF);
 // "mov a,X; add a,#1; mov X,a" becomes "inc X" (and #0xff "dec X") when A
 // and C are dead afterwards: written before they are read, following
 // fall-through into the next block. Branch targets never expect a value in
-// A or C.
+// A or C. If only C is dead and X is a register or frame slot, A is loaded
+// again: "inc X; mov a,X".
 unsigned useIncDec(mir::Function &MF);
+
+// "dec X; mov a,X; jnz L" with X a register or frame slot becomes
+// "djnz X,L" when A is dead afterwards, and so does "jz" over a jump to L.
+// Run after useIncDec.
+unsigned useDjnz(mir::Function &MF);
 
 // "mov a,X; cjne a,#k,L" with X a register or @Ri becomes "cjne X,#k,L"
 // when A is dead afterwards on the fall-through path.
