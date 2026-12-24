@@ -748,6 +748,69 @@ struct RotateCopyLoopsPass : PassInfoMixin<RotateCopyLoopsPass> {
     }
 };
 
+// Moves the test of a loop to its end when the count is known and not zero,
+// so that a round takes one jump instead of two. The pipelines leave loops
+// alone because rotation copies the test, which costs flash. Here the copy
+// is known to pass and disappears, so only headers that hold nothing but the
+// test are taken. A counter that steps by one is then compared for equality
+// with its last value: one cjne, where an order needs a subtraction.
+struct RotateCountedLoopsPass : PassInfoMixin<RotateCountedLoopsPass> {
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM) {
+        auto &LI = FAM.getResult<LoopAnalysis>(F);
+        auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
+        auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+        auto &AC = FAM.getResult<AssumptionAnalysis>(F);
+        auto &TTI = FAM.getResult<TargetIRAnalysis>(F);
+        SimplifyQuery SQ(F.getDataLayout(), &DT, &AC);
+        bool changed = false;
+        for (Loop *L : LI.getLoopsInPreorder()) {
+            BasicBlock *H = L->getHeader(), *latch = L->getLoopLatch();
+            if (!latch || !isa<CondBrInst>(H->getTerminator()) || !L->isLoopExiting(H) || L->isLoopExiting(latch)) continue;
+            // How often the test passes, unless the loop ends elsewhere first.
+            auto *count = dyn_cast<SCEVConstant>(SE.getExitCount(L, H));
+            if (!count || count->getValue()->isZero()) continue;
+            if (!all_of(*H, [](const Instruction &I) {
+                    return isa<PHINode, CmpInst, CastInst>(I) || I.isTerminator() || I.isDebugOrPseudoInst();
+                }))
+                continue;
+            if (!LoopRotation(L, &LI, &TTI, &AC, &DT, &SE, nullptr, SQ, false, unsigned(-1), false)) continue;
+            changed = true;
+            SE.forgetLoop(L);
+            compareWithLast(*L, SE);
+        }
+        if (!changed) return PreservedAnalyses::all();
+        PreservedAnalyses PA;
+        PA.preserve<LoopAnalysis>();
+        PA.preserve<DominatorTreeAnalysis>();
+        return PA;
+    }
+
+private:
+    // The test at the end of L passes a known number of times, while the
+    // counter steps from its first value to the last. Any order that does so
+    // equals counter != last, if the counter does not come past last before.
+    // The number is that of the loop as it is now: LoopRotation may also have
+    // merged a body that only steps the counter into the header, and then
+    // the test still sees the counter before the step.
+    static void compareWithLast(Loop &L, ScalarEvolution &SE) {
+        BasicBlock *latch = L.getLoopLatch();
+        auto *test = latch ? dyn_cast<CondBrInst>(latch->getTerminator()) : nullptr;
+        auto *cmp = test ? dyn_cast<ICmpInst>(test->getCondition()) : nullptr;
+        if (!cmp || !cmp->hasOneUse() || cmp->isEquality() || !cmp->getOperand(0)->getType()->isIntegerTy()) return;
+        auto *counter = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(cmp->getOperand(0)));
+        if (!counter || counter->getLoop() != &L || !counter->isAffine() || !counter->getStepRecurrence(SE)->isOne()) return;
+        auto *first = dyn_cast<SCEVConstant>(counter->getStart());
+        auto *passes = dyn_cast<SCEVConstant>(SE.getExitCount(&L, latch));
+        unsigned width = counter->getType()->getIntegerBitWidth();
+        if (!first || !passes || passes->getAPInt().getActiveBits() > width) return;
+        bool stay = L.contains(test->getSuccessor(0));
+        cmp->setOperand(1, ConstantInt::get(cmp->getOperand(0)->getType(),
+                                            first->getAPInt() + passes->getAPInt().zextOrTrunc(width)));
+        cmp->setPredicate(stay ? CmpInst::ICMP_NE : CmpInst::ICMP_EQ);
+        cmp->setSameSign(false);
+    }
+};
+
 // Calls to the runtime's memcpy and memset with a constant length of more
 // than 8 bytes into XDATA, from XDATA or CODE, become intrinsics the backend
 // expands as counted loops. Runs before interprocedural passes change the runtime's
@@ -1142,13 +1205,15 @@ void Program::recognizeCopyLoops() {
     PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
     PB.registerPipelineParsingCallback(
         [](StringRef name, FunctionPassManager &FPM, ArrayRef<PassBuilder::PipelineElement>) {
-            if (name != "mcc51-rotate-copy-loops") return false;
-            FPM.addPass(RotateCopyLoopsPass());
+            if (name == "mcc51-rotate-copy-loops") FPM.addPass(RotateCopyLoopsPass());
+            else if (name == "mcc51-rotate-counted-loops") FPM.addPass(RotateCountedLoopsPass());
+            else return false;
             return true;
         });
     ModulePassManager MPM;
     cantFail(PB.parsePassPipeline(MPM, "function(loop-simplify,lcssa,mcc51-rotate-copy-loops,loop(loop-idiom,"
-                                       "loop-deletion),simplifycfg,instcombine<no-verify-fixpoint>)"));
+                                       "loop-deletion),simplifycfg,instcombine<no-verify-fixpoint>,"
+                                       "loop-simplify,lcssa,mcc51-rotate-counted-loops,simplifycfg)"));
     MPM.run(M, MAM);
     for (Function *F : freestanding) F->addFnAttr("no-builtins");
     // Keep what the backend expands well: a few bytes unrolled, or a
