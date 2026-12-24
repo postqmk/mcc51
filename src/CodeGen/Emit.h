@@ -19,4 +19,7 @@ std::string emitFunctionBody(Context &C, const mir::Function &MF, std::set<int> 
 // Bytes of one straight-line instruction of MF, before relaxation: calls
 // and long jumps count in their long form.
 int instSize(Context &C, const mir::Function &MF, const mir::Inst &I);
+// The assembly of one straight-line instruction of MF, in its long form.
+// Empty for a move to itself, which emits nothing.
+std::string instText(Context &C, const mir::Function &MF, const mir::Inst &I);
 } // namespace mcc51

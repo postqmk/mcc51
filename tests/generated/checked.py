@@ -34,7 +34,8 @@ def all_cases(op, r):
 
 
 GROUPS = [f"{op}-{r}-{k + 1}" for op in OPS for r in TYPES for k in range((len(all_cases(op, r)) + CHUNK - 1) // CHUNK)]
-MODES = {"release": [], "reduced": ["--pipeline", "globaldce"], "nopeep": ["--no-peephole"], "demoted": ["--demote-all"]}
+MODES = {"release": [], "reduced": ["--pipeline", "globaldce"], "nopeep": ["--no-peephole"], "demoted": ["--demote-all"],
+         "outlined": ["--outline-all"]}
 _r = random.Random(64)
 VALUES = [0, 1, 2, (1 << 64) - 1, (1 << 63) - 1, 1 << 63, (1 << 32) - 1, 1 << 32, 1 << 31, 0x7fff,
           (1 << 64) - (1 << 31), _r.getrandbits(64), _r.getrandbits(40)]

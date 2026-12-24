@@ -24,6 +24,7 @@ import progen  # noqa: E402
 from run import SH68F90_CONFIG, simulate  # noqa: E402
 
 MODES = {"release": [], "reduced": ["--pipeline", "globaldce"], "nopeep": ["--no-peephole"], "demoted": ["--demote-all"],
+         "no-outline": ["--no-outline"], "outlined": ["--outline-all"],
          "sh68f90": ["-mcpu=sh68f90"]}
 LIMIT = 100000000  # cycles. Most programs need about 100,000, slow ones with a busy timer 50 million.
 FULL = re.compile(r"past the end of internal RAM|past the direct RAM limit|do not fit|does not fit|Insufficient ROM")

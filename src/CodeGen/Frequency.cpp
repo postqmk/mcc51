@@ -142,6 +142,7 @@ RunFrequencies estimateFrequencies(Module &M) {
         BlockFrequencyInfo BFI(F, BPI, LI);
         std::map<const BasicBlock *, double> blocks = blockFrequencies(F, DT, LI, BFI, searches);
         for (BasicBlock &BB : F) {
+            R.loops[&BB] = LI.getLoopDepth(&BB);
             double freq = R.block[&BB] = blocks[&BB];
             for (Instruction &I : BB) {
                 auto *CB = dyn_cast<CallBase>(&I);
@@ -155,6 +156,15 @@ RunFrequencies estimateFrequencies(Module &M) {
                     called.insert(G);
                 }
             }
+        }
+        if (F.getName() == "main") {
+            // The endless loop, or else the outermost loop that runs most.
+            double endless = 0, most = 0;
+            for (const Loop *L : LI) {
+                double header = R.block[L->getHeader()];
+                (L->hasNoExitBlocks() ? endless : most) = std::max(L->hasNoExitBlocks() ? endless : most, header);
+            }
+            if (endless > 0 || most > 0) R.pass = endless > 0 ? endless : most;
         }
     }
     // Callers before callees. Pointers that share a function type can close

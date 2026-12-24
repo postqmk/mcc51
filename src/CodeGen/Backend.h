@@ -20,6 +20,9 @@ struct BackendOptions {
     bool verbose = false;
     bool peephole = true; // post-allocation clean-ups (Peephole.h)
     bool pagedJumps = true; // acall/ajmp where the linked layout allows
+    // Share repeated instructions between functions where that is worth the
+    // time (Outline.h). outlineAll does so whatever the time, for tests.
+    bool outline = true, outlineAll = false;
     // Place XDATA objects whose address never escapes in free direct RAM.
     bool promoteData = true;
     std::set<std::string> promote; // the objects so placed; chosen when empty

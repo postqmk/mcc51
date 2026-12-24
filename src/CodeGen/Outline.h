@@ -1,0 +1,32 @@
+// Shared fragments: runs of instructions that several functions repeat are
+// emitted once and called.
+#pragma once
+
+#include "CodeGen/Context.h"
+
+#include <functional>
+#include <vector>
+
+namespace mcc51 {
+
+struct Fragment {
+    mir::Function MF;
+    int sym = -1;
+    int after = -1;     // the function with the most sites; the fragment is placed behind it
+    unsigned sites = 0;
+    int saved = 0;      // bytes, with every site a 3-byte call
+};
+
+// Move repeated instructions of the given functions into fragments, and
+// call those instead. Null entries are left alone. movable tells which
+// instructions may run from another place, with the return address of the
+// fragment's call on the stack; labels and branches never do.
+//
+// A call and return take time, so a site must save bytes in proportion to
+// how often it runs (mir::Block::runs). Run on final code, after frames are
+// laid out: instructions are equal if their assembly is. With anyTime, only
+// bytes count.
+std::vector<Fragment> outlineFragments(Context &C, const std::vector<mir::Function *> &funcs,
+                                       const std::function<bool(const mir::Inst &)> &movable, bool anyTime = false);
+
+} // namespace mcc51

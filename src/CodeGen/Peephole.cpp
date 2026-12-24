@@ -458,6 +458,7 @@ unsigned mergeTails(Function &MF, const std::function<int(const Inst &)> &size) 
         Block &K = MF.blocks[keep];
         Block T;
         T.label = nextLabel++;
+        T.runs = K.runs + MF.blocks[drop].runs;
         T.insts.push_back(Inst(Op::LABEL, Operand{Operand::Label, 0, T.label}));
         T.insts.insert(T.insts.end(), K.insts.end() - long(tail), K.insts.end());
         K.insts.erase(K.insts.end() - long(tail), K.insts.end());

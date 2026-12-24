@@ -4,8 +4,10 @@
 // page boundary or on one, chosen at run time, and is checked with a byte
 // of sentinel on each side. Overlapping and volatile loops keep their
 // order. The checks do not depend on where the arrays are placed.
-// RUN: rm -rf %t && mkdir -p %t
-// RUN: %run --keep %t %s | FileCheck %s
+// RUN: rm -rf %t && mkdir -p %t/shared
+// RUN: %run --keep %t --link=--no-outline %s | FileCheck %s
+// RUN: %run --keep %t/shared %s | FileCheck %s
+// RUN: FileCheck %s --check-prefix=SHARED < %t/shared/u0_copy-loops.asm
 // RUN: FileCheck %s --check-prefix=ASM < %t/u0_copy-loops.asm
 // RUN: FileCheck %s --check-prefix=CALLS --implicit-check-not=_memcpy --implicit-check-not=_memset < %t/u0_copy-loops.asm
 // RUN: %run -O0 %s | FileCheck %s
@@ -27,6 +29,16 @@
 // ASM: movx @dptr,a
 // ASM-NEXT: inc dptr
 // ASM-NEXT: djnz
+//
+// Shared fragments may set the copy up, but leave the loop alone.
+// SHARED: _copy306$1:
+// SHARED-NOT: call
+// SHARED: djnz
+// SHARED-NEXT: djnz
+// SHARED: _set256$1:
+// SHARED-NEXT: movx @dptr,a
+// SHARED-NEXT: inc dptr
+// SHARED-NEXT: djnz
 //
 // Runtime calls of more than 8 bytes become loops in place.
 // CALLS: _main:

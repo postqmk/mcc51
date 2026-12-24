@@ -22,7 +22,8 @@ sys.path.insert(0, os.path.join(HERE, "../exec"))
 from run import simulate  # noqa: E402
 
 WIDTHS = [1, 2, 3, 5, 7, 8, 9, 12, 15, 16, 17, 20, 24, 25, 31, 32, 33, 40, 63, 64]
-MODES = {"release": [], "reduced": ["--pipeline", "globaldce"], "nopeep": ["--no-peephole"], "demoted": ["--demote-all"]}
+MODES = {"release": [], "reduced": ["--pipeline", "globaldce"], "nopeep": ["--no-peephole"], "demoted": ["--demote-all"],
+         "outlined": ["--outline-all"]}
 
 HARNESS = """#include "sim.h"
 volatile uint64_t a, b;

@@ -68,6 +68,13 @@ public:
         for (const Line &l : lines_) n += l.size;
         return n;
     }
+    std::string text(const Inst &I) {
+        lines_.clear();
+        emitInst(I);
+        std::string s;
+        for (const Line &l : lines_) s += l.text + "\n";
+        return s;
+    }
 
 private:
     Context &C;
@@ -477,6 +484,12 @@ int instSize(Context &C, const mir::Function &MF, const mir::Inst &I) {
     std::set<int> syms;
     FunctionEmitter E(C, MF, syms);
     return E.size(I);
+}
+
+std::string instText(Context &C, const mir::Function &MF, const mir::Inst &I) {
+    std::set<int> syms;
+    FunctionEmitter E(C, MF, syms);
+    return E.text(I);
 }
 
 } // namespace mcc51

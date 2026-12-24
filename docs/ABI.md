@@ -105,6 +105,16 @@ object the pointer refers to.
   page stays long: sdld checks the page of the instruction itself there
   and misses the error (`tests/exec/page-edge.test`). Inline assembly has
   to avoid that case itself.
+- Instructions that several functions repeat are emitted once, as a
+  fragment `__mcc51_of<N>`, and called (`tests/exec/outline.c`,
+  `--no-outline`). A fragment is no function: it uses the registers and
+  frame of the code that calls it, and a return address on the stack may
+  point into one. The worst-case stack counts them; if it would no longer
+  fit, code stays in place (`tests/exec/outline-stack.test`). Handlers and
+  everything they call, critical and naked functions, inline assembly and
+  accesses to SFRs other than ACC, B and DPTR are never moved
+  (`tests/exec/outline-excluded.c`). Code that runs often stays in place
+  unless sharing it saves much (`tests/exec/outline-hot.c`).
 - Dense switches jump through a table in CODE that follows the dispatch
   code (`tests/exec/jumptable.c`).
 - Static functions may take narrowed pointers: a generic pointer

@@ -109,6 +109,7 @@ struct Block {
     std::vector<Inst> insts;
     std::vector<int> succs, preds; // block indices
     unsigned loopDepth = 0;
+    double runs = 0; // estimated runs per pass of the event loop, set for the final passes
 };
 
 // Location of a virtual register after allocation.

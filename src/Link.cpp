@@ -30,7 +30,8 @@ int usage() {
     errs() << "usage: mcc51 link [--code-size N] [--xram-size N] [--pipeline P] [--emit-ir F]\n"
               "                  [--stop-after link|ir] [--keep-function NAME]... [--inline-function NAME]...\n"
               "                  [--inline-threshold N]\n"
-              "                  [--no-peephole] [--no-promote-data] [--no-paged-jumps] [--demote-all] [-v]\n"
+              "                  [--no-peephole] [--no-outline] [--no-promote-data]\n"
+              "                  [--no-paged-jumps] [--demote-all] [--outline-all] [-v]\n"
               "                  [-mcpu=8051|sh68f90] [-mno-xpage]\n"
               "                  unit.bc... -o firmware.hex\n";
     return 2;
@@ -131,6 +132,7 @@ int linkMain(int argc, char **argv) {
     std::string sdld = toolPath("sdld", "MCC51_SDLD", MCC51_SDLD);
     std::string inlineThreshold = std::to_string(kDefaultInlineThreshold);
     bool peephole = true, promoteData = true, pagedJumps = true, demoteAll = false;
+    bool outline = true, outlineAll = false;
     CpuProfile cpu = kCpuProfiles[0]; // -mcpu
     bool disableXpage = false;
     unsigned long codeSize = 0xc000, xramSize = 0x1000;
@@ -173,6 +175,10 @@ int linkMain(int argc, char **argv) {
             peephole = false;
         } else if (a == "--no-paged-jumps") {
             pagedJumps = false;
+        } else if (a == "--no-outline") {
+            outline = false;
+        } else if (a == "--outline-all") {
+            outlineAll = true;
         } else if (a == "--no-promote-data") {
             promoteData = false;
         } else if (a == "--demote-all") {
@@ -235,6 +241,8 @@ int linkMain(int argc, char **argv) {
     bopts.verbose = opts.verbose;
     bopts.peephole = peephole;
     bopts.pagedJumps = pagedJumps;
+    bopts.outline = outline;
+    bopts.outlineAll = outlineAll;
     bopts.promoteData = promoteData;
     bopts.demoteAll = demoteAll;
     bopts.cpu = &cpu;

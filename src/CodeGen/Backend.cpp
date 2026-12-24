@@ -6,6 +6,7 @@
 #include "CodeGen/Emit.h"
 #include "CodeGen/Frequency.h"
 #include "CodeGen/ISel.h"
+#include "CodeGen/Outline.h"
 #include "CodeGen/Peephole.h"
 #include "CodeGen/Prepare.h"
 #include "CodeGen/RegAlloc.h"
@@ -30,6 +31,7 @@
 #include <algorithm>
 #include <functional>
 #include <cctype>
+#include <limits>
 #include <map>
 #include <set>
 #include <tuple>
@@ -146,6 +148,7 @@ private:
     std::map<std::string, std::map<std::string, unsigned>> unitEquates; // C names, per unit
     std::vector<std::pair<unsigned, std::string>> iramInit; // address, byte expression
     unsigned frameBase = 0, frameEnd = 0, stackStart = 0, stackNeed = 0, xovlSize = 0;
+    std::vector<Fragment> fragments;
     // For each context whose frames did not fit: its deepest calls, from the
     // root, with the bytes of each frame.
     std::vector<std::vector<std::pair<int, unsigned>>> overflow_;
@@ -177,6 +180,9 @@ private:
     int assembleAndLink(bool pageErrorsOk = false);
     bool relaxPagedSites();
     std::vector<bool> hotFunctions();
+    void estimateRuns();
+    bool movable(const Inst &I) const;
+    void outline(const std::vector<bool> &handler);
 
 public:
     BackendResult result() const {
@@ -1011,13 +1017,31 @@ bool Backend::layoutFrames() {
 // Worst-case stack: the main line plus every handler nested once.
 unsigned Backend::worstStack() {
     std::vector<int> order = topoOrder();
+    std::map<int, int> bySym;
+    for (size_t i = 0; i < funcs.size(); ++i) bySym[C.intern(funcs[i].MF.name)] = int(i);
+    std::map<int, const Fragment *> fragment;
+    for (const Fragment &f : fragments) fragment[f.sym] = &f;
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         FuncInfo &fi = funcs[*it];
-        unsigned callDepth = 0;
+        unsigned callees = 0;
+        for (int c : fi.callees) callees = std::max(callees, funcs[c].depth);
+        unsigned callDepth = fi.callees.empty() ? 0 : 2 + callees;
         for (auto &B : fi.MF.blocks)
-            for (auto &I : B.insts)
-                if (I.op == Op::LCALL) callDepth = std::max(callDepth, 2u);
-        for (int c : fi.callees) callDepth = std::max(callDepth, 2 + funcs[c].depth);
+            for (auto &I : B.insts) {
+                if (I.op != Op::LCALL) continue;
+                callDepth = std::max(callDepth, 2u);
+                // Calls from a fragment run on top of its return address.
+                if (auto it = fragment.find(I.a.sym); it != fragment.end())
+                    for (const Inst &J : it->second->MF.blocks.front().insts) {
+                        // The last one may be a jump, which adds nothing.
+                        if ((J.op != Op::LCALL && J.op != Op::LJMP) || J.a.kind != Operand::Func) continue;
+                        auto g = bySym.find(J.a.sym);
+                        // Of the runtime helpers, only the one for pointers calls back.
+                        unsigned below = g != bySym.end() ? funcs[g->second].depth
+                                         : C.sym(J.a.sym) == "__mcc51_icall" ? callees : 0;
+                        callDepth = std::max(callDepth, (J.op == Op::LCALL ? 4 : 2) + below);
+                    }
+            }
         fi.depth = fi.ownStack + callDepth;
     }
     unsigned need = 2; // call to main
@@ -1048,6 +1072,10 @@ bool Backend::emitUnits() {
     bool ok = true;
     asmFiles.clear();
     siteLines.clear();
+    // Fragments follow the functions, by index.
+    std::vector<mir::Function *> code;
+    for (FuncInfo &fi : funcs) code.push_back(&fi.MF);
+    for (Fragment &f : fragments) code.push_back(&f.MF);
     std::map<std::string, std::vector<int>> unitFuncs;
     std::map<std::string, std::vector<GlobalVariable *>> unitVars;
     std::vector<std::string> unitOrder;
@@ -1059,6 +1087,8 @@ bool Backend::emitUnits() {
         if (u.empty()) u = programUnit();
         note(u);
         unitFuncs[u].push_back(int(i));
+        for (size_t k = 0; k < fragments.size(); ++k)
+            if (fragments[k].after == int(i)) unitFuncs[u].push_back(int(funcs.size() + k));
     }
     for (GlobalVariable &GV : M.globals()) {
         auto it = C.globals.find(&GV);
@@ -1078,7 +1108,7 @@ bool Backend::emitUnits() {
         int textLines = 1;
         os << "\t.area CSEG (CODE)\n";
         for (int f : unitFuncs[unit]) {
-            mir::Function &MF = funcs[f].MF;
+            mir::Function &MF = *code[size_t(f)];
             globls.push_back(MF.name);
             std::vector<EmitSite> fs;
             std::string body = emitFunctionBody(C, MF, syms, &fs);
@@ -1573,8 +1603,112 @@ std::vector<bool> Backend::hotFunctions() {
     return hot;
 }
 
+// Estimate how often each machine block runs, from the IR its instructions
+// came from. A block without any takes the highest estimate around it.
+// The loops that selection makes, for copies and shifts, are not in the IR.
+// They are there to be fast, so they count as running all the time.
+void Backend::estimateRuns() {
+    const RunFrequencies runs = estimateFrequencies(M);
+    for (FuncInfo &fi : funcs) {
+        computeCFG(fi.MF);
+        std::vector<mir::Block *> unknown;
+        for (mir::Block &B : fi.MF.blocks) {
+            B.runs = -1;
+            for (const Inst &I : B.insts) {
+                if (!I.src) continue;
+                const BasicBlock *BB = I.src->getParent();
+                B.runs = std::max(B.runs, runs.of(*BB) / runs.pass);
+                auto depth = runs.loops.find(BB);
+                if (depth != runs.loops.end() && B.loopDepth > depth->second)
+                    B.runs = std::numeric_limits<double>::infinity();
+            }
+            if (B.runs < 0) unknown.push_back(&B);
+        }
+        for (mir::Block *B : unknown)
+            for (const auto *near : {&B->preds, &B->succs})
+                for (int n : *near) B->runs = std::max(B->runs, fi.MF.blocks[size_t(n)].runs);
+        for (mir::Block *B : unknown)
+            if (B->runs < 0) B->runs = runs.of(fi.F->getEntryBlock()) / runs.pass;
+    }
+}
+
+// Whether a fragment may hold I. Accesses to device registers stay where
+// they are: some, such as flash unlock sequences, count on what surrounds
+// them. A, B and DPTR are ordinary registers here.
+bool Backend::movable(const Inst &I) const {
+    switch (I.op) {
+    case Op::LABEL: case Op::ASM: case Op::TEXT: case Op::PCOPY: case Op::JTAB: case Op::JZ: case Op::JNZ:
+    case Op::JC: case Op::JNC: case Op::JB: case Op::JNB: case Op::CJNE: case Op::DJNZ: case Op::SJMP:
+    case Op::LJMP: case Op::JMP: case Op::RET: case Op::RETI: case Op::PUSH: case Op::POP: case Op::NOP:
+        return false;
+    case Op::LCALL:
+        // Naked code may look at the stack.
+        if (I.a.kind != Operand::Func) return false;
+        for (const FuncInfo &fi : funcs)
+            if (fi.MF.naked && fi.MF.name == C.sym(I.a.sym)) return false;
+        return true;
+    default:
+        break;
+    }
+    auto plain = [](unsigned addr) {
+        return addr < 0x80 || addr == 0xe0 || addr == 0xf0 || addr == 0x82 || addr == 0x83;
+    };
+    for (const Operand *o : {&I.a, &I.b, &I.c}) {
+        if (o->kind == Operand::Dir && !plain(unsigned(o->value))) return false;
+        if (o->kind == Operand::Bit && o->value >= 0x80 && !plain(unsigned(o->value) & 0xf8)) return false;
+        if (o->kind != Operand::Sym && o->kind != Operand::BitSym) continue;
+        if (StringRef(C.sym(o->sym)).starts_with("__oa")) continue; // stack-passed arguments
+        const GlobalPlace *p = nullptr;
+        for (const auto &[GV, q] : C.globals)
+            if (q.sym == o->sym) p = &q;
+        if (!p || p->kind == GlobalPlace::Sfr) return false;
+        if (p->kind == GlobalPlace::Bit && p->absolute && p->addr >= 0x80) return false;
+    }
+    return true;
+}
+
+// Share repeated code, except in handlers and what they call, whose timing
+// is left alone, and in critical functions, which hold interrupts off.
+void Backend::outline(const std::vector<bool> &handler) {
+    std::vector<mir::Function> before;
+    for (const FuncInfo &fi : funcs) before.push_back(fi.MF);
+    std::vector<bool> barred(funcs.size());
+    for (size_t i = 0; i < funcs.size(); ++i)
+        barred[i] = handler[i] || funcs[i].MF.naked || funcs[i].MF.critical;
+    for (;;) {
+        std::vector<mir::Function *> from;
+        for (size_t i = 0; i < funcs.size(); ++i) from.push_back(barred[i] ? nullptr : &funcs[i].MF);
+        fragments = outlineFragments(C, from, [&](const Inst &I) { return movable(I); }, opts.outlineAll);
+        unsigned need = worstStack();
+        if (stackStart + need <= kIramEnd) {
+            stackNeed = need;
+            break;
+        }
+        // Too deep: leave out the functions on the deepest calls and start again.
+        for (size_t i = 0; i < funcs.size(); ++i) funcs[i].MF = before[i];
+        fragments.clear();
+        bool any = false;
+        for (int f = mainIdx; f >= 0;) {
+            any |= !barred[f];
+            barred[f] = true;
+            int next = -1;
+            for (int c : funcs[f].callees)
+                if (next < 0 || funcs[c].depth > funcs[next].depth) next = c;
+            f = next;
+        }
+        if (!any) {
+            stackNeed = worstStack();
+            return;
+        }
+    }
+    if (opts.verbose)
+        for (const Fragment &f : fragments)
+            errs() << "mcc51: " << f.MF.name << " shared by " << f.sites << " places, saves " << f.saved << " bytes\n";
+}
+
 bool Backend::run() {
     if (!layout() || !checkAbsoluteXdata()) return false;
+    estimateRuns();
     if (opts.peephole) {
         std::vector<bool> hot = hotFunctions();
         // Code that runs for a handler keeps its timing; elsewhere, threading
@@ -1599,6 +1733,7 @@ bool Backend::run() {
             removeRedundantAccMoves(fi.MF, AccMode::Reuse);
             if (!handler[i]) invertBranches(fi.MF);
         }
+        if (opts.outline) outline(handler);
     }
     if (!emitUnits() || C.errors) return false;
     if (!emitProgramModule()) return false;

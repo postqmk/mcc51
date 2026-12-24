@@ -70,6 +70,7 @@ add_executable(mcc51
   src/CodeGen/Emit.cpp
   src/CodeGen/Frequency.cpp
   src/CodeGen/ISel.cpp
+  src/CodeGen/Outline.cpp
   src/CodeGen/Peephole.cpp
   src/CodeGen/Prepare.cpp
   src/CodeGen/RegAlloc.cpp
