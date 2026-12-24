@@ -411,6 +411,15 @@ has to save more bytes to qualify (`tests/exec/outline-hot.c`). Interrupt
 handlers and accesses to device registers stay in place
 (`tests/exec/outline-excluded.c`). `--no-outline` turns this off.
 
+Several callers of one function can share argument setup even on a hot
+path. The compiler compares the final instructions backwards from each
+call and tail jump. It places the sequence saving the most bytes just
+before the callee, with labels where more callers join it. For instance,
+one caller can pass a fixed object's address implicitly, another can
+supply DPTR, and both can share the loads of a 32-bit argument. A
+third caller can still pass a literal in registers. Each path takes a
+single call or jump (`tests/exec/call-entry.c`).
+
 ### Short calls and jumps
 
 `acall` and `ajmp` are a byte shorter than `lcall` and `ljmp`, but reach only

@@ -137,6 +137,13 @@ object the pointer refers to.
   with `no_outline` it is never moved, also where the function is inlined
   (`tests/exec/outline-hints.c`). Counts from a simulator can replace the
   estimate ([PROFILE.md](PROFILE.md)).
+- Direct calls and tail jumps may target a private label such as
+  `_f$args11` just before `_f`. These labels finish preparing the argument
+  registers and fall through to the normal entry. They add no return
+  address and use the caller's register and frame assignments. The usual
+  symbol and function pointer always enter after this code. These labels
+  follow the same exclusions as shared fragments and are disabled by
+  `--no-outline` (`tests/exec/call-entry.c`).
 - Dense switches jump through a table in CODE that follows the dispatch
   code (`tests/exec/jumptable.c`). Its entries are all of one kind:
   `sjmp`, `ljmp` or addresses, depending on how far the cases are and how

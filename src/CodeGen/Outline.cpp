@@ -51,10 +51,118 @@ struct Worse {
     }
 };
 
+// Look backwards from each direct call. Equal instruction sequences can
+// become another entry just before the callee, falling into its body.
+// Each site still executes exactly one call (or tail jump). Do this
+// before ordinary outlining, which would charge another call and return.
+static std::vector<Fragment> shareEntries(Context &C, const std::vector<Function *> &funcs,
+                                          const std::function<bool(const Inst &)> &movable) {
+    struct Site {
+        Function *caller;
+        Block *block;
+        size_t first, call;
+    };
+    // Each node represents one instruction followed by its parent's
+    // sequence. A path from a node to the root fits before the function.
+    struct Node {
+        size_t parent = 0;
+        int bytes = 0, saved = 0;
+        std::vector<Site> sites;
+    };
+    struct Tree {
+        std::vector<Node> nodes{1};
+        std::map<std::pair<size_t, std::string>, size_t> children;
+    };
+    std::map<int, size_t> bySym;
+    for (size_t f = 0; f < funcs.size(); ++f)
+        if (funcs[f]) bySym[C.intern(funcs[f]->name)] = f;
+    std::vector<Tree> trees(funcs.size());
+    for (Function *MF : funcs) {
+        if (!MF) continue;
+        for (auto &B : MF->blocks) {
+            auto &v = B.insts;
+            for (size_t i = 0; i < v.size(); ++i) {
+                const Inst &call = v[i];
+                if ((call.op != Op::LCALL && call.op != Op::LJMP) || call.a.kind != Operand::Func || !call.uses)
+                    continue;
+                auto it = bySym.find(call.a.sym);
+                if (it == bySym.end()) continue;
+                Inst check = call;
+                check.op = Op::LCALL;
+                if (!movable(check)) continue;
+                auto &tree = trees[it->second];
+                size_t parent = 0;
+                // Bound the search even in very long straight-line blocks.
+                for (size_t j = i; j > 0 && i - j < 24;) {
+                    const Inst &I = v[--j];
+                    // Only prepare registers. Keep stores and calls in place.
+                    if (I.op == Op::LCALL || !movable(I) ||
+                        !(I.a.isVReg() || I.a.kind == Operand::Reg || I.a.kind == Operand::Dptr)) break;
+                    std::string op = instText(C, *MF, I);
+                    if (op.empty()) continue;
+                    auto [child, fresh] = tree.children.emplace(std::make_pair(parent, op), tree.nodes.size());
+                    if (fresh) tree.nodes.push_back({parent, instSize(C, *MF, I), 0, {}});
+                    parent = child->second;
+                    tree.nodes[parent].sites.push_back({MF, &B, j, i});
+                }
+            }
+        }
+    }
+
+    std::vector<Fragment> entries;
+    std::vector<std::pair<Site, int>> edits;
+    for (size_t f = 0; f < trees.size(); ++f) {
+        auto &nodes = trees[f].nodes;
+        size_t best = 0;
+        for (size_t i = 1; i < nodes.size(); ++i) {
+            Node &n = nodes[i];
+            n.saved = nodes[n.parent].saved + n.bytes * (int(n.sites.size()) - 1);
+            if (n.saved > nodes[best].saved) best = i;
+        }
+        if (nodes[best].saved < 2) continue;
+        // Walk from the longest match to the shortest. Place a new
+        // label only where additional callers join the sequence.
+        std::set<const Inst *> redirected;
+        for (size_t i = best; i;) {
+            auto &E = entries.emplace_back();
+            E.before = int(f);
+            E.MF.name = funcs[f]->name + "$args" + std::to_string(i);
+            E.sym = C.intern(E.MF.name);
+            auto &n = nodes[i];
+            const Site &s = n.sites.front();
+            E.MF.locs = s.caller->locs;
+            E.MF.numVRegs = s.caller->numVRegs;
+            E.MF.slotBase = s.caller->slotBase;
+            E.MF.bank = s.caller->bank;
+            auto &code = E.MF.blocks.emplace_back().insts;
+            do {
+                const Site &part = nodes[i].sites.front();
+                code.push_back(part.block->insts[part.first]);
+                i = nodes[i].parent;
+            } while (i && nodes[i].sites.size() == n.sites.size());
+            E.saved = n.saved - nodes[i].saved;
+            for (auto site : n.sites)
+                if (redirected.insert(&site.block->insts[site.call]).second) {
+                    edits.push_back({site, E.sym});
+                    ++E.sites;
+                }
+        }
+    }
+    // A match cannot cross another call. Apply from right to left.
+    std::sort(edits.begin(), edits.end(), [](const auto &a, const auto &b) { return a.first.call > b.first.call; });
+    for (auto &[s, sym] : edits) {
+        auto &v = s.block->insts;
+        v[s.call].a.sym = sym;
+        v.erase(v.begin() + s.first, v.begin() + s.call);
+    }
+    return entries;
+}
+
 } // namespace
 
 std::vector<Fragment> outlineFragments(Context &C, const std::vector<Function *> &funcs,
                                        const std::function<bool(const Inst &)> &movable, bool anyTime) {
+    auto entries = shareEntries(C, funcs, movable);
     // Every instruction of the program as a number. Those that must stay
     // get a number of their own, so no repeat contains them.
     std::vector<Token> tokens;
@@ -200,6 +308,7 @@ std::vector<Fragment> outlineFragments(Context &C, const std::vector<Function *>
         it->second->saved += kCallBytes;
         insts.pop_back();
     }
+    for (auto &entry : entries) out.push_back(std::move(entry));
     return out;
 }
 

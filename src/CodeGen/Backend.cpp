@@ -1159,7 +1159,11 @@ unsigned Backend::worstStack() {
     std::map<int, int> bySym;
     for (size_t i = 0; i < funcs.size(); ++i) bySym[C.intern(funcs[i].MF.name)] = int(i);
     std::map<int, const Fragment *> fragment;
-    for (const Fragment &f : fragments) fragment[f.sym] = &f;
+    // Alternate entries fall into the callee without another call.
+    for (const Fragment &f : fragments) {
+        if (f.before >= 0) bySym[f.sym] = f.before;
+        else fragment[f.sym] = &f;
+    }
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         FuncInfo &fi = funcs[*it];
         unsigned callees = 0;
@@ -1258,6 +1262,8 @@ bool Backend::emitUnits() {
     for (size_t i = 0; i < funcs.size(); ++i) {
         std::string u = unitOf(*funcs[i].F);
         if (u.empty()) u = programUnit();
+        for (size_t k = 0; k < fragments.size(); ++k)
+            if (fragments[k].before == int(i)) unitFuncs[u].push_back(int(funcs.size() + k));
         unitFuncs[u].push_back(int(i));
         for (bool runInto : {true, false}) // that one directly behind
             for (size_t k = 0; k < fragments.size(); ++k)

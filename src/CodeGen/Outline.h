@@ -12,6 +12,7 @@ namespace mcc51 {
 struct Fragment {
     mir::Function MF;
     int sym = -1;
+    int before = -1;    // alternate entry falling into this function, or
     int after = -1;     // the function it is placed behind: the one with the most sites, or
     bool runInto = false; // one that runs into it instead of jumping
     unsigned sites = 0;
