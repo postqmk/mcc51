@@ -211,6 +211,9 @@ std::vector<std::string> dialectArgs() {
         "-fshort-enums",
         "-fno-common",
         "-Wno-gcc-compat",
+        // int has 16 bits here, so ported code may shift by its width or more.
+        // The result is undefined and the optimizer deletes what uses it.
+        "-Werror=shift-count-overflow",
         "-nostdsysteminc",
         "-nobuiltininc",
         "-internal-isystem", runtimeInclude,

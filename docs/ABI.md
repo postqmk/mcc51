@@ -11,6 +11,11 @@ Clang 23 with `-triple avr` defines the C types (see `tests/frontend/types.c`):
 
 - char is unsigned 8-bit. short and int are 16-bit, long is 32-bit and long long is 64-bit.
 - Pointers, size_t and ptrdiff_t are 16-bit. Floating point is rejected.
+- A constant shift by the width of the type or more is an error
+  (`tests/frontend/shift-count.c`). With a 16-bit int, `x << 16` is
+  undefined; write `(unsigned long)x << 16`. `-Wno-error=shift-count-overflow`
+  makes it a warning again. A count that is too large only at run time stays
+  undefined.
 - Every type has alignment 1, so structs never pad. Enums take one byte when they fit.
 - Bitfields use Clang's LSB-first packing and may straddle bytes
   (`tests/frontend/bitfields.c`).
