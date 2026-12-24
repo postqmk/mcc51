@@ -237,6 +237,12 @@ compiler picks the shorter of two ways: shift bit by bit through the carry,
 or rotate each byte and merge neighbours with a mask
 (`tests/exec/shift-const.c`).
 
+When a program builds a mask `1u << n` with a variable count in five or
+more places, it shares a 24-byte table in CODE. The low and high bytes
+of a 16-bit mask use the same eight powers of two, with eight zeros on
+either side. Each byte needed takes one `movc` instead of a shift loop
+(`tests/exec/mask-table.c`).
+
 ### Array indexes
 
 - An index is added to the address of an object in DPTR, right at the access

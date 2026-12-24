@@ -205,6 +205,9 @@ must fit 64 bits, which they do when the operands come from 64-bit types,
 and anything else is reported (`tests/exec/overflow-wide.c`,
 `tests/generated/checked.py`). Multiplication of 64-bit integers becomes
 32-bit multiplications, fewer when known bits show narrower factors.
+A program that builds one-bit masks with a variable count in many places
+looks them up in a shared CODE table, `__mcc51_masks`
+(`tests/exec/mask-table.c`).
 Division and remainder call runtime helpers, as at 16 and 32 bits.
 When known bits show that both operands of a division or remainder fit
 in 8 bits, at any width, it is one `DIV AB` instead. Unsigned operands

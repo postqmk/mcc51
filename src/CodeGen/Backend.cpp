@@ -1491,6 +1491,8 @@ bool Backend::emitProgramModule() {
 	xch	a,dph
 	ret
 )";
+        } else if (h == "__mcc51_masks") {
+            os << "\t.byte 0,0,0,0,0,0,0,0\n\t.byte 1,2,4,8,16,32,64,128\n\t.byte 0,0,0,0,0,0,0,0\n";
         } else if (h == "__mcc51_icall") {
             os << "\tclr\ta\n\tjmp\t@a+dptr\n";
         } else {

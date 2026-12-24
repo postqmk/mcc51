@@ -9,6 +9,7 @@
 #include <llvm/IR/Module.h>
 
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -50,6 +51,7 @@ public:
     int funcSym(const llvm::Function *F) { return intern(asmName(*F)); }
 
     // Runtime helpers used by generated code (emitted into the program module).
+    std::optional<bool> useMaskTable;
     std::set<std::string> helpers;
     int helper(const std::string &name) {
         helpers.insert(name);

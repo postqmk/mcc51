@@ -750,6 +750,22 @@ void Selector::rotate(bool left, unsigned k) {
     for (; k; --k) emit(left ? Op::RL : Op::RR, Operand::reg(A));
 }
 
+static bool variableMask(const Instruction &I) {
+    return I.getOpcode() == Instruction::Shl && (I.getType()->isIntegerTy(8) || I.getType()->isIntegerTy(16)) &&
+           match(I.getOperand(0), PatternMatch::m_One()) && !isa<ConstantInt>(I.getOperand(1));
+}
+
+// A byte shift loop takes about 11 bytes, a lookup 6. Five sites
+// cover the 24 bytes of CODE even if none needs the high byte.
+static bool useMaskTable(Module &M) {
+    unsigned count = 0;
+    for (auto &F : M)
+        for (auto &BB : F)
+            for (auto &I : BB)
+                if (variableMask(I) && ++count >= 5) return true;
+    return false;
+}
+
 void Selector::selectShift(BinaryOperator &I) {
     unsigned n = sizeOf(&I);
     Value *x = I.getOperand(0);
@@ -884,6 +900,27 @@ void Selector::selectShift(BinaryOperator &I) {
         emit(Op::ANL, Operand::reg(A), Operand::imm(mask));
         fromA(d[unsigned(end)]);
         return;
+    }
+    if (variableMask(I)) {
+        if (!C.useMaskTable) C.useMaskTable = useMaskTable(C.M);
+        if (*C.useMaskTable) {
+            // The two 16-entry tables overlap. At count 8 the high
+            // byte starts at 1 just as the low byte becomes zero.
+            int table = C.helper("__mcc51_masks");
+            APInt used = demandedBits(I);
+            for (unsigned i = 0; i < n; ++i) {
+                if (byteOf(&I, i).isImm()) continue;
+                if (used.extractBits(8, i * 8).isZero()) {
+                    copy(d[i], Operand::imm(0));
+                    continue;
+                }
+                emit(Op::MOV, Operand::of(Operand::Dptr), Operand::immSym(table, i ? 0 : 8, 2));
+                toA(I.getOperand(1), 0);
+                emit(Op::MOVC, Operand::reg(A), Operand::of(Operand::AtADptr));
+                fromA(d[i]);
+            }
+            return;
+        }
     }
     // Variable amount: copy, then loop count times.
     for (unsigned i = 0; i < n; ++i) copy(d[i], byteOf(x, i));
