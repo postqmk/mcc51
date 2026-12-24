@@ -11,6 +11,7 @@
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/ADT/DepthFirstIterator.h>
 #include <llvm/IR/ProfDataUtils.h>
 
 #include <algorithm>
@@ -139,7 +140,7 @@ std::map<const BasicBlock *, double> blockFrequencies(Function &F, DominatorTree
 
 } // namespace
 
-RunFrequencies estimateFrequencies(Module &M, const Sources &sources) {
+RunFrequencies estimateFrequencies(Module &M, const Sources &sources, const Profile *profile) {
     RunFrequencies R;
     std::map<const Function *, std::vector<std::pair<const Function *, double>>> calls;
     std::set<const Function *> called;
@@ -169,12 +170,16 @@ RunFrequencies estimateFrequencies(Module &M, const Sources &sources) {
         }
         if (F.getName() == "main") {
             // The endless loop, or else the outermost loop that runs most.
-            double endless = 0, most = 0;
+            R.passBlock = &F.getEntryBlock();
+            bool endless = false;
             for (const Loop *L : LI) {
                 double header = R.block[L->getHeader()];
-                (L->hasNoExitBlocks() ? endless : most) = std::max(L->hasNoExitBlocks() ? endless : most, header);
+                if (header <= 0 || (endless && !L->hasNoExitBlocks())) continue;
+                if (endless == L->hasNoExitBlocks() && R.passBlock != &F.getEntryBlock() && header <= R.pass) continue;
+                endless = L->hasNoExitBlocks();
+                R.pass = header;
+                R.passBlock = L->getHeader();
             }
-            if (endless > 0 || most > 0) R.pass = endless > 0 ? endless : most;
         }
     }
     // Callers before callees. Pointers that share a function type can close
@@ -197,6 +202,29 @@ RunFrequencies estimateFrequencies(Module &M, const Sources &sources) {
         }
     for (auto it = order.rbegin(); it != order.rend(); ++it)
         for (auto &[G, freq] : calls[*it]) R.entries[G] += R.entries[*it] * freq;
+    if (profile) {
+        const auto names = nameBlocks(M, sources);
+        for (Function &F : M) {
+            if (F.isDeclaration()) continue;
+            DominatorTree DT(F);
+            for (DomTreeNode *N : depth_first(&DT)) {
+                const BasicBlock *BB = N->getBlock();
+                auto name = names.find(BB);
+                if (auto runs = name == names.end() ? std::nullopt : profile->runs(name->second)) {
+                    R.known[BB] = *runs;
+                } else if (BB == R.passBlock) {
+                    // Once per pass, whatever leads to it: the counts leave out startup.
+                    R.known[BB] = 1;
+                } else if (const DomTreeNode *D = N->getIDom()) {
+                    // The estimate, scaled as for the block all paths lead through.
+                    auto above = R.known.find(D->getBlock());
+                    double estimate = R.block[D->getBlock()];
+                    if (above != R.known.end())
+                        R.known[BB] = above->second * (estimate > 0 ? R.block[BB] / estimate : 1);
+                }
+            }
+        }
+    }
     for (Function &F : M)
         for (BasicBlock &BB : F) {
             // Judged by its last instruction with a position.

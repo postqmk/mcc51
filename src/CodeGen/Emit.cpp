@@ -60,7 +60,7 @@ std::string hex4(int v) {
 class FunctionEmitter {
 public:
     FunctionEmitter(Context &C, const mir::Function &MF, std::set<int> &syms) : C(C), MF(MF), syms_(syms) {}
-    std::string run(std::vector<EmitSite> *sites);
+    std::string run(std::vector<EmitSite> *sites, BlockLines *blocks);
     int size(const Inst &I) {
         lines_.clear();
         emitInst(I);
@@ -368,9 +368,13 @@ void FunctionEmitter::emitInst(const Inst &I) {
     }
 }
 
-std::string FunctionEmitter::run(std::vector<EmitSite> *sites) {
+std::string FunctionEmitter::run(std::vector<EmitSite> *sites, BlockLines *blocks) {
+    std::map<size_t, const llvm::BasicBlock *> from; // by line
     for (const Block &B : MF.blocks)
-        for (const Inst &I : B.insts) emitInst(I);
+        for (const Inst &I : B.insts) {
+            if (blocks && I.src) from[lines_.size()] = I.src->getParent();
+            emitInst(I);
+        }
 
     // Drop jumps to the immediately following label.
     for (size_t i = 0; i < lines_.size(); ++i) {
@@ -435,6 +439,7 @@ std::string FunctionEmitter::run(std::vector<EmitSite> *sites) {
             continue;
         }
         if (l.target == -2) continue;
+        if (auto it = from.find(li); it != from.end() && l.size > 0) blocks->try_emplace(it->second, here());
         if (l.target >= 0) {
             if (!l.longForm) {
                 if (l.op == Op::SJMP) os << "\tsjmp\t" << lab(l.target) << "\n";
@@ -475,9 +480,9 @@ std::string FunctionEmitter::run(std::vector<EmitSite> *sites) {
 } // namespace
 
 std::string emitFunctionBody(Context &C, const mir::Function &MF, std::set<int> &symsUsed,
-                             std::vector<EmitSite> *sites) {
+                             std::vector<EmitSite> *sites, BlockLines *blocks) {
     FunctionEmitter E(C, MF, symsUsed);
-    return E.run(sites);
+    return E.run(sites, blocks);
 }
 
 int instSize(Context &C, const mir::Function &MF, const mir::Inst &I) {

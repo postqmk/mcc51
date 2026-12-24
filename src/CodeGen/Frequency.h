@@ -1,6 +1,7 @@
 // How often the program runs its code, estimated from loops and branches.
 #pragma once
 
+#include "Profile.h"
 #include "Sources.h"
 
 #include <llvm/IR/BasicBlock.h>
@@ -18,6 +19,7 @@ struct RunFrequencies {
     // that never ends, or else its outermost loop that runs most. 1 when
     // main has no loop.
     double pass = 1;
+    const llvm::BasicBlock *passBlock = nullptr; // runs once per pass
 
     // Runs per pass that are known otherwise.
     std::map<const llvm::BasicBlock *, double> known;
@@ -33,7 +35,8 @@ struct RunFrequencies {
 
 // LLVM's estimate for each function, carried from callers to callees. Code
 // of functions marked cold counts as never run, that of functions marked hot
-// as run on every pass or more often.
-RunFrequencies estimateFrequencies(llvm::Module &M, const Sources &sources);
+// as run on every pass or more often. Rates in the profile replace the
+// estimate; code it lacks is judged relative to the code that leads there.
+RunFrequencies estimateFrequencies(llvm::Module &M, const Sources &sources, const Profile *profile);
 
 } // namespace mcc51

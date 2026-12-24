@@ -3,6 +3,7 @@
 //   mcc51 -c [cpp options] file.c -o file.bc     compile one unit to bitcode
 //   mcc51 -E [cpp options] file.c [-o file.i]    adapted preprocessed text
 //   mcc51 link [options] a.bc b.bc ... -o fw.hex  whole-program build
+#include "Profile.h"
 #include "Config.h"
 #include "Frontend.h"
 #include "Link.h"
@@ -101,5 +102,6 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (cmd == "link") return linkMain(argc - 1, argv + 1);
+    if (cmd == "profile") return mcc51::profileMain(argc - 1, argv + 1);
     return compileMain(argc, argv);
 }

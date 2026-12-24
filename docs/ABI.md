@@ -120,7 +120,8 @@ object the pointer refers to.
   a branch goes which way. Code of a function with `__attribute__((cold))`
   counts as never run, with `hot` as run on every pass of main's loop, and
   with `no_outline` it is never moved, also where the function is inlined
-  (`tests/exec/outline-hints.c`).
+  (`tests/exec/outline-hints.c`). Counts from a simulator can replace the
+  estimate ([PROFILE.md](PROFILE.md)).
 - Dense switches jump through a table in CODE that follows the dispatch
   code (`tests/exec/jumptable.c`).
 - Static functions may take narrowed pointers: a generic pointer

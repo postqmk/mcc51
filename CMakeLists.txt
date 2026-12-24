@@ -63,6 +63,7 @@ add_executable(mcc51
   src/Link.cpp
   src/Paths.cpp
   src/PointerRange.cpp
+  src/Profile.cpp
   src/Program.cpp
   src/Sources.cpp
   src/SplitConditions.cpp
@@ -156,7 +157,7 @@ if(MCC51_BUNDLE_TOOLS)
   install(PROGRAMS ${MCC51_BUNDLE_TOOLS}/sdas8051 ${MCC51_BUNDLE_TOOLS}/sdld
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/mcc51/bin)
 endif()
-install(FILES LICENSE README.md docs/ABI.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(FILES LICENSE README.md docs/ABI.md docs/PROFILE.md DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(DIRECTORY examples/ DESTINATION ${CMAKE_INSTALL_DATADIR}/mcc51/examples)
 
 # Source distribution from the committed tree; see .gitattributes.

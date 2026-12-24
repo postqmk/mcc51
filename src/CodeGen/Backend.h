@@ -3,6 +3,7 @@
 
 #include <llvm/IR/Module.h>
 
+#include "Profile.h"
 #include "Sources.h"
 #include "Target.h"
 
@@ -35,6 +36,10 @@ struct BackendOptions {
     bool quiet = false;            // trial runs: count errors without printing
     const CpuProfile *cpu = &kCpuProfiles[0];
     const Sources *sources = nullptr; // for hot, cold and no_outline
+    const Profile *profile = nullptr; // measured run frequencies, if any
+    // Write where each named block is (Profile.h). Blocks are then neither
+    // merged nor shared, so that a count belongs to one block.
+    std::string profileMap;
 };
 
 // What was assembled and handed to sdld, program module first.

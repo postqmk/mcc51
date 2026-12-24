@@ -95,6 +95,9 @@ convention and startup are described in [docs/ABI.md](docs/ABI.md). It is
 not binary-compatible with SDCC, and objects from the two compilers cannot
 be mixed.
 
+mcc51 spends flash where time matters and saves it elsewhere. Counts from a
+simulator tell it which is which: see [docs/PROFILE.md](docs/PROFILE.md).
+
 ## Limitations
 
 mcc51 reports these instead of compiling them:

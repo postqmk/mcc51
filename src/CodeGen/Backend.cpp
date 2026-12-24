@@ -155,6 +155,10 @@ private:
     std::vector<std::string> asmFiles;
     // Per unit assembly file: 1-based line of each call or long jump site.
     std::map<std::string, std::map<int, std::pair<std::string, int>>> siteLines;
+    // The same for the first instruction of each IR block, for the profile map.
+    std::map<std::string, std::map<int, const BasicBlock *>> blockLines;
+    const BasicBlock *passBlock = nullptr;
+    bool writeProfileMap();
     std::vector<LinkedModule> linked;
     std::string programAsm;
     std::string programUnit() const {
@@ -1077,6 +1081,7 @@ bool Backend::emitUnits() {
     bool ok = true;
     asmFiles.clear();
     siteLines.clear();
+    blockLines.clear();
     // Fragments follow the functions, by index.
     std::vector<mir::Function *> code;
     for (FuncInfo &fi : funcs) code.push_back(&fi.MF);
@@ -1112,13 +1117,16 @@ bool Backend::emitUnits() {
         std::set<int> syms;
         std::vector<std::string> globls;
         std::vector<std::pair<int, std::pair<std::string, int>>> sites; // line in text, from 0
+        std::vector<std::pair<int, const BasicBlock *>> starts;
         int textLines = 1;
         os << "\t.area CSEG (CODE)\n";
         for (int f : unitFuncs[unit]) {
             mir::Function &MF = *code[size_t(f)];
             globls.push_back(MF.name);
             std::vector<EmitSite> fs;
-            std::string body = emitFunctionBody(C, MF, syms, &fs);
+            BlockLines blocks;
+            std::string body = emitFunctionBody(C, MF, syms, &fs, opts.profileMap.empty() ? nullptr : &blocks);
+            for (auto [BB, line] : blocks) starts.push_back({textLines + 1 + line, BB});
             for (const EmitSite &s : fs) sites.push_back({textLines + 1 + s.line, {MF.name, s.key}});
             os << MF.name << ":\n" << body;
             textLines += 1 + int(std::count(body.begin(), body.end(), '\n'));
@@ -1175,6 +1183,7 @@ bool Backend::emitUnits() {
         std::string path = unit + ".asm";
         int headerLines = int(std::count(header.begin(), header.end(), '\n'));
         for (auto &[line, key] : sites) siteLines[path][headerLines + line + 1] = key;
+        for (auto [line, BB] : starts) blockLines[path][headerLines + line + 1] = BB;
         sys::fs::create_directories(sys::path::parent_path(path));
         if (!writeFile(path, header + text + data)) return false;
         asmFiles.push_back(path);
@@ -1445,6 +1454,48 @@ int Backend::assembleAndLink(bool pageErrorsOk) {
     return 0;
 }
 
+// An instruction in a listing sdld relocated: address, bytes and line.
+static const std::regex row(R"(^\s+([0-9A-F]{4,8})\s+((?:[0-9A-F]{2}\s)+)\s*\[\s*\d+\]\s+(\d+)\s)");
+
+// The functions with their hashes, the block to count passes of main's loop
+// by, and where each block with a name starts.
+bool Backend::writeProfileMap() {
+    std::string text;
+    raw_string_ostream os(text);
+    std::map<std::string, std::set<std::string>> hashes;
+    for (const auto &[id, S] : opts.sources->all()) hashes[S.name].insert(S.hash);
+    for (const auto &[name, all] : hashes)
+        for (const std::string &hash : all) os << "function " << name << " " << hash << "\n";
+    std::map<const BasicBlock *, std::string> at;
+    for (const auto &[path, lines] : blockLines) {
+        auto buf = MemoryBuffer::getFile(path.substr(0, path.size() - 4) + ".rst");
+        if (!buf) {
+            errs() << "mcc51: cannot read the listing of " << path << "\n";
+            return false;
+        }
+        for (StringRef rest = (*buf)->getBuffer(), line; !rest.empty();) {
+            std::tie(line, rest) = rest.split('\n');
+            std::cmatch m;
+            if (!std::regex_search(line.begin(), line.end(), m, row)) continue;
+            if (auto it = lines.find(std::stoi(m[3].str())); it != lines.end()) at.try_emplace(it->second, m[1].str());
+        }
+    }
+    // A header without code of its own goes on to one block.
+    const BasicBlock *pass = passBlock;
+    std::set<const BasicBlock *> seen;
+    while (pass && !at.count(pass)) pass = seen.insert(pass).second ? pass->getSingleSuccessor() : nullptr;
+    if (!pass) {
+        errs() << "mcc51: --profile-map: no code to count passes of main by\n";
+        return false;
+    }
+    os << "pass " << at[pass] << "\n";
+    std::map<std::string, std::string> named; // for a fixed order
+    for (const auto &[BB, name] : nameBlocks(M, *opts.sources))
+        if (at.count(BB)) named[name] = at[BB];
+    for (const auto &[name, address] : named) os << "block " << address << " " << name << "\n";
+    return writeFile(opts.profileMap, text);
+}
+
 // Calls and long jumps whose target shares the 2 KiB page of the next
 // instruction can use acall and ajmp, a byte shorter. Only the linker knows
 // final addresses, so link with long forms, read each site's address and
@@ -1453,7 +1504,6 @@ int Backend::assembleAndLink(bool pageErrorsOk) {
 // grows the code and may push other sites out, so repeat; sites are added
 // only in the first rounds, which makes the set shrink afterwards.
 bool Backend::relaxPagedSites() {
-    static const std::regex row(R"(^\s+([0-9A-F]{4,8})\s+((?:[0-9A-F]{2}\s)+)\s*\[\s*\d+\]\s+(\d+)\s)");
     int last = 0; // the long-form link before the first round was clean
     for (int round = 1;; ++round) {
         std::set<std::pair<std::string, int>> grow, bad;
@@ -1615,7 +1665,8 @@ std::vector<bool> Backend::hotFunctions() {
 // The loops that selection makes, for copies and shifts, are not in the IR.
 // They are there to be fast, so they count as running all the time.
 void Backend::estimateRuns() {
-    const RunFrequencies runs = estimateFrequencies(M, *opts.sources);
+    const RunFrequencies runs = estimateFrequencies(M, *opts.sources, opts.profile);
+    passBlock = runs.passBlock;
     for (FuncInfo &fi : funcs) {
         computeCFG(fi.MF);
         std::vector<mir::Block *> unknown;
@@ -1736,12 +1787,12 @@ bool Backend::run() {
             FuncInfo &fi = funcs[i];
             convertTailCalls(fi.MF);
             inlineReturns(fi.MF);
-            if (!hot[i]) mergeTails(fi.MF, [&](const mir::Inst &I) { return instSize(C, fi.MF, I); });
-            if (!handler[i]) threadJumps(fi.MF, [&](const mir::Inst &I) { return instSize(C, fi.MF, I); });
+            if (!hot[i] && opts.profileMap.empty()) mergeTails(fi.MF, [&](const mir::Inst &I) { return instSize(C, fi.MF, I); });
+            if (!handler[i] && opts.profileMap.empty()) threadJumps(fi.MF, [&](const mir::Inst &I) { return instSize(C, fi.MF, I); });
             removeRedundantAccMoves(fi.MF, AccMode::Reuse);
             if (!handler[i]) invertBranches(fi.MF);
         }
-        if (opts.outline) outline(handler);
+        if (opts.outline && opts.profileMap.empty()) outline(handler);
     }
     if (!emitUnits() || C.errors) return false;
     if (!emitProgramModule()) return false;
@@ -1749,15 +1800,16 @@ bool Backend::run() {
         errs() << "mcc51: frames " << hex(frameBase, 2) << "-" << hex(frameEnd, 2) << ", stack from "
                << hex(stackStart, 2) << " needs " << stackNeed << ", xovl " << xovlSize << "\n";
     if (assembleAndLink() != 0) return false;
-    return !opts.pagedJumps || relaxPagedSites();
+    if (opts.pagedJumps && !relaxPagedSites()) return false;
+    return opts.profileMap.empty() || writeProfileMap();
 }
 
 } // namespace
 
 // How often the program accesses each of its objects; only the order means
 // anything.
-static std::map<std::string, double> accessFrequencies(Module &M, const Sources &sources) {
-    const RunFrequencies runs = estimateFrequencies(M, sources);
+static std::map<std::string, double> accessFrequencies(Module &M, const BackendOptions &opts) {
+    const RunFrequencies runs = estimateFrequencies(M, *opts.sources, opts.profile);
     std::map<std::string, double> result;
     for (GlobalVariable &GV : M.globals()) {
         double total = 0;
@@ -1798,7 +1850,7 @@ static void choosePromotions(Module &M, BackendOptions &opts, const Backend &pro
         if (a.accesses * b.size != b.accesses * a.size) return a.accesses * b.size > b.accesses * a.size;
         return a.name < b.name;
     });
-    std::map<std::string, double> frequency = accessFrequencies(probeModule, *opts.sources);
+    std::map<std::string, double> frequency = accessFrequencies(probeModule, opts);
     auto byFrequency = cands;
     std::stable_sort(byFrequency.begin(), byFrequency.end(), [&](const auto &a, const auto &b) {
         return frequency[a.name] * b.size > frequency[b.name] * a.size;

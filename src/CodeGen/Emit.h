@@ -14,8 +14,10 @@ namespace mcc51 {
 struct EmitSite {
     int key, line;
 };
+// The line of the first instruction of each IR block that has any.
+using BlockLines = std::map<const llvm::BasicBlock *, int>;
 std::string emitFunctionBody(Context &C, const mir::Function &MF, std::set<int> &symsUsed,
-                             std::vector<EmitSite> *sites = nullptr);
+                             std::vector<EmitSite> *sites = nullptr, BlockLines *blocks = nullptr);
 // Bytes of one straight-line instruction of MF, before relaxation: calls
 // and long jumps count in their long form.
 int instSize(Context &C, const mir::Function &MF, const mir::Inst &I);

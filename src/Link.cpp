@@ -32,6 +32,7 @@ int usage() {
               "                  [--inline-threshold N]\n"
               "                  [--no-peephole] [--no-outline] [--no-promote-data]\n"
               "                  [--no-paged-jumps] [--demote-all] [--outline-all] [-v]\n"
+              "                  [--profile F] [--profile-map F]\n"
               "                  [-mcpu=8051|sh68f90] [-mno-xpage]\n"
               "                  unit.bc... -o firmware.hex\n";
     return 2;
@@ -127,7 +128,7 @@ int linkMain(int argc, char **argv) {
         return 1;
     }
     opts.runtimeDir = runtimeBitcodeDir();
-    std::string output, emitIR, stopAfter;
+    std::string output, emitIR, stopAfter, profilePath, profileMap;
     std::string sdas = toolPath("sdas8051", "MCC51_SDAS", MCC51_SDAS);
     std::string sdld = toolPath("sdld", "MCC51_SDLD", MCC51_SDLD);
     std::string inlineThreshold = std::to_string(kDefaultInlineThreshold);
@@ -179,6 +180,10 @@ int linkMain(int argc, char **argv) {
             outline = false;
         } else if (a == "--outline-all") {
             outlineAll = true;
+        } else if (a == "--profile") {
+            if (!value(profilePath)) return usage();
+        } else if (a == "--profile-map") {
+            if (!value(profileMap)) return usage();
         } else if (a == "--no-promote-data") {
             promoteData = false;
         } else if (a == "--demote-all") {
@@ -212,7 +217,15 @@ int linkMain(int argc, char **argv) {
     Program program(ctx);
     if (disableXpage) cpu.xpage = false;
     program.setCpu(&cpu);
+    Profile profile;
+    if (!profilePath.empty() && !profile.read(profilePath)) return 1;
     if (!program.load(opts)) return 1;
+    if (std::vector<std::string> changed = profile.dropChanged(program.sources()); !changed.empty()) {
+        errs() << "mcc51: note: " << profilePath << " is older than " << changed.size()
+               << (changed.size() == 1 ? " function" : " functions");
+        for (size_t i = 0; i < changed.size() && (i < 8 || opts.verbose); ++i) errs() << (i ? ", " : ": ") << changed[i];
+        errs() << (changed.size() > 8 && !opts.verbose ? ", ...\n" : "\n");
+    }
     program.internalize();
     program.prepare();
     if (stopAfter == "link") {
@@ -247,6 +260,8 @@ int linkMain(int argc, char **argv) {
     bopts.demoteAll = demoteAll;
     bopts.cpu = &cpu;
     bopts.sources = &program.sources();
+    bopts.profile = profilePath.empty() ? nullptr : &profile;
+    bopts.profileMap = profileMap;
     BackendResult result;
     if (!generateProgram(program.module(), bopts, &result)) return 1;
     removeStaleModules(program, result);
