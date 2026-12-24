@@ -85,7 +85,9 @@ object the pointer refers to.
 - XRAM starts at 0x0001. Address 0x0000 stays unused so that a null
   `__xdata` pointer never aliases an object. The areas are XSEG (zeroed),
   XISEG (initialized from XINIT) and XOVL (frame overlay). A link fails if
-  an `__at` object overlaps them (`tests/link/xram-overlap.c`).
+  an `__at` object overlaps them (`tests/link/xram-overlap.c`). Generated
+  code relies on the addresses in XSEG and XISEG, so inline assembly may not
+  add to either; the link fails if it does (`tests/link/asm-xseg.c`).
 - CODE is `HOME` (vectors and startup) at 0, then `CSEG`, `CONST` and
   `XINIT`. The application may use up to 0xC000 bytes.
 

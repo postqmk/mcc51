@@ -22,8 +22,13 @@ struct GlobalPlace {
     bool generic = false;     // addressed through generic (AS0) pointers
     bool initialized = false; // has a nonzero initializer
     bool frame = false;       // in its function's XRAM frame, at offset addr
-    uint32_t addr = 0;        // absolute address, or IRAM address once allocated
+    uint32_t addr = 0;        // absolute address, or that in XRAM or, once allocated, IRAM
     unsigned size = 0;
+    // An XRAM object of 2 to 256 bytes that does not cross a multiple of 256:
+    // all its bytes have the same high address byte.
+    bool onePage() const {
+        return kind == Xram && !frame && size > 1 && addr / 256 == (addr + size - 1) / 256;
+    }
     int sym = -1;
     std::string unit;
 };

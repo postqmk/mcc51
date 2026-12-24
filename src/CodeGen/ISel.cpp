@@ -56,6 +56,7 @@ struct Addr {
     bool byteIndex = false;
     Operand table;
     int tableOffset = 0;
+    int pageSym = -1; // XramPtr with symIndex: an object within one page (GlobalPlace::onePage)
     bool genericXram = false; // XramPtr from a generic pointer: high byte needs +0x40
 };
 
@@ -1380,6 +1381,7 @@ Addr Selector::address(Value *ptr, unsigned as) {
         a.mode = place.kind == GlobalPlace::Code ? Addr::CodePtr : Addr::XramPtr;
         a.symIndex = true;
         a.base = Operand::immSym(fg.base.sym, int(fg.base.offset), 0);
+        if (place.onePage()) a.pageSym = fg.base.sym;
         a.lo = byteOf(fg.index, 0);
         a.hi = fg.zext ? Operand::imm(0) : byteOf(fg.index, 1);
         if (fg.zext) {
@@ -1443,6 +1445,11 @@ void Selector::setDptr(Addr &a) {
         movA(a.lo);
         emit(Op::ADD, Operand::reg(A), lo);
         emit(Op::MOV, Operand::reg(DPL), Operand::reg(A));
+        if (a.pageSym >= 0) {
+            // An access stays inside its object, and so in its page.
+            emit(Op::MOV, Operand::reg(DPH), Operand::immSym(a.pageSym, 0, 1));
+            return;
+        }
         if (a.hi.kind == Operand::Imm && a.hi.value == 0) emit(Op::CLR, Operand::reg(A));
         else movA(a.hi);
         emit(Op::ADDC, Operand::reg(A), hi);

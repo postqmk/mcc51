@@ -153,6 +153,7 @@ private:
     // root, with the bytes of each frame.
     std::vector<std::vector<std::pair<int, unsigned>>> overflow_;
     std::vector<std::string> asmFiles;
+    std::vector<std::string> unitOrder; // of the assembly files
     // Per unit assembly file: 1-based line of each call or long jump site.
     std::map<std::string, std::map<int, std::pair<std::string, int>>> siteLines;
     // The same for the first instruction of each IR block, for the profile map.
@@ -168,6 +169,8 @@ private:
     }
 
     bool placeGlobals();
+    void layoutXram();
+    bool checkXram();
     bool selectAll();
     void mergeFramelessClones();
     bool buildCallGraph();
@@ -495,7 +498,70 @@ bool Backend::placeGlobals() {
                     unitEquates[unit][cname] = unsigned(CI->getZExtValue());
             }
         }
+    layoutXram();
     return ok;
+}
+
+// The addresses the linker will give XRAM objects, which selection uses:
+// XSEG from 0x0001 and XISEG behind it, each in the order of the units, and
+// within a unit in that of the module. emitUnits follows the same order.
+void Backend::layoutXram() {
+    unitOrder.clear();
+    std::map<std::string, std::vector<GlobalPlace *>> objects;
+    std::set<std::string> seen;
+    auto note = [&](const std::string &u) {
+        if (seen.insert(u).second) unitOrder.push_back(u);
+    };
+    for (llvm::Function &F : M)
+        if (!F.isDeclaration()) note(unitOf(F).empty() ? programUnit() : unitOf(F));
+    for (GlobalVariable &GV : M.globals()) {
+        auto it = C.globals.find(&GV);
+        if (it == C.globals.end() || it->second.absolute || it->second.frame) continue;
+        GlobalPlace &p = it->second;
+        if (p.kind != GlobalPlace::Xram && p.kind != GlobalPlace::Code) continue;
+        note(p.unit);
+        if (p.kind == GlobalPlace::Xram) objects[p.unit].push_back(&p);
+    }
+    unsigned at = 1;
+    for (bool initialized : {false, true})
+        for (const std::string &u : unitOrder)
+            for (GlobalPlace *p : objects[u])
+                if (p->initialized == initialized) {
+                    p->addr = at;
+                    at += std::max(1u, p->size);
+                }
+}
+
+// Whether the linker put every XRAM object where layoutXram expects it.
+// Inline assembly that adds to XSEG or XISEG would move them.
+bool Backend::checkXram() {
+    std::map<std::string, unsigned> expected;
+    for (const auto &[GV, p] : C.globals)
+        if (p.kind == GlobalPlace::Xram && !p.absolute && !p.frame) expected[C.sym(p.sym)] = p.addr;
+    for (const std::string &path : asmFiles) {
+        auto buf = MemoryBuffer::getFile(StringRef(path).drop_back(4) + ".rst");
+        if (!buf) {
+            errs() << "mcc51: cannot read the listing of " << path << "\n";
+            return false;
+        }
+        SmallVector<StringRef> rows;
+        (*buf)->getBuffer().split(rows, '\n');
+        for (StringRef r : rows) {
+            // address, line number and label
+            r = r.trim();
+            if (!r.consume_back(":")) continue;
+            auto it = expected.find(r.substr(r.find_last_of(" \t") + 1).str());
+            unsigned at;
+            if (it == expected.end() || r.substr(0, r.find(' ')).getAsInteger(16, at)) continue;
+            if (at != it->second) {
+                C.error("mcc51", "'" + it->first + "' is at XDATA " + hex(at) + " instead of " + hex(it->second) +
+                                     "; inline assembly may not add to XSEG or XISEG");
+                return false;
+            }
+            expected.erase(it);
+        }
+    }
+    return true;
 }
 
 bool Backend::selectAll() {
@@ -1098,14 +1164,9 @@ bool Backend::emitUnits() {
     for (Fragment &f : fragments) code.push_back(&f.MF);
     std::map<std::string, std::vector<int>> unitFuncs;
     std::map<std::string, std::vector<GlobalVariable *>> unitVars;
-    std::vector<std::string> unitOrder;
-    auto note = [&](const std::string &u) {
-        if (!unitFuncs.count(u) && !unitVars.count(u)) unitOrder.push_back(u);
-    };
     for (size_t i = 0; i < funcs.size(); ++i) {
         std::string u = unitOf(*funcs[i].F);
         if (u.empty()) u = programUnit();
-        note(u);
         unitFuncs[u].push_back(int(i));
         for (bool runInto : {true, false}) // that one directly behind
             for (size_t k = 0; k < fragments.size(); ++k)
@@ -1117,11 +1178,11 @@ bool Backend::emitUnits() {
         if (it == C.globals.end() || it->second.absolute || it->second.frame) continue;
         GlobalPlace::Kind k = it->second.kind;
         if (k != GlobalPlace::Xram && k != GlobalPlace::Code) continue;
-        note(it->second.unit);
         unitVars[it->second.unit].push_back(&GV);
     }
 
     for (const std::string &unit : unitOrder) {
+        if (!unitFuncs.count(unit) && !unitVars.count(unit)) continue;
         std::string text, data;
         raw_string_ostream os(text), ds(data);
         std::set<int> syms;
@@ -1813,6 +1874,7 @@ bool Backend::run() {
                << hex(stackStart, 2) << " needs " << stackNeed << ", xovl " << xovlSize << "\n";
     if (assembleAndLink() != 0) return false;
     if (opts.pagedJumps && !relaxPagedSites()) return false;
+    if (!checkXram()) return false;
     return opts.profileMap.empty() || writeProfileMap();
 }
 

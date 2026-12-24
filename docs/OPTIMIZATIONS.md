@@ -242,6 +242,8 @@ or rotate each byte and merge neighbours with a mask
 - A byte of a constant table is read with `movc a,@a+dptr` and the index in
   A, if the index or the size of the table fits in a byte
   (`tests/exec/table-index.c`).
+- The high address byte is a constant for an XRAM array that lies within one
+  256-byte page (`tests/exec/page-array.c`).
 - An index is scaled by doubling or with `mul ab`, whichever is shorter
   (`tests/exec/index-scale.c`).
 
