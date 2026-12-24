@@ -1,7 +1,7 @@
 // With -mcpu=sh68f90, copies keep the destination in DPTR1, selected by
 // INSCON.DPS only around each store. A timer interrupt every 97 cycles
 // outlasts its period, so main advances one instruction per interrupt
-// and every instruction of the copy loop is interrupted, inside the DPS
+// and every instruction of the copy and comparison loops is interrupted, inside the DPS
 // window too. The handler uses DPTR and copies with DPTR1 itself: it saves
 // and clears INSCON before anything else, and saves DPL1 and DPH1. The
 // default profile and SDCC print the same.
@@ -66,6 +66,17 @@ NOINLINE void copy(__xdata uint8_t *restrict d, const __xdata uint8_t *restrict 
     for (uint16_t i = 0; i < 300; ++i) d[i] = s[i];
 }
 
+// ASM-LABEL: _matches:
+// ASM: inc 0x86
+// ASM-NEXT: movx a,@dptr
+// ASM-NEXT: inc dptr
+// ASM-NEXT: dec 0x86
+NOINLINE uint8_t matches(void) {
+    for (uint8_t i = 0; i < 32; ++i)
+        if (src[i] != dst[i]) return 0;
+    return 1;
+}
+
 uint16_t sum(const __xdata uint8_t *p, uint16_t n) {
     uint16_t s = 0;
     for (uint16_t i = 0; i < n; ++i) s = (uint16_t)(s * 31u + p[i]);
@@ -86,6 +97,7 @@ void main(void) {
         sim_hex16(sum(dst, sizeof dst));
         sim_putc(' ');
     }
+    uint8_t ok = matches();
     TR0 = 0;
     EA = 0;
     sim_hex16(sum(isr_dst, sizeof isr_dst));
@@ -93,5 +105,7 @@ void main(void) {
     sim_putc(ticks > 1000 ? 'y' : 'n');
     sim_putc('\n');
     // CHECK: 335a 335a b484 y
+    sim_hex8(ok);
+    // CHECK-NEXT: 01
     sim_exit();
 }

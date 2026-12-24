@@ -3,8 +3,10 @@
 #include "Program.h"
 #include "Target.h"
 
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/DemandedBits.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/Support/KnownBits.h>
@@ -165,6 +167,18 @@ private:
     void selectCast(CastInst &I);
     void selectICmp(ICmpInst &I);
     void selectSelect(SelectInst &I);
+    struct Stream {
+        const BasicBlock *latch;
+        PtrConst primary, secondary;
+        Operand counter;
+        unsigned trips = 0;
+    };
+    DenseMap<const BasicBlock *, Stream> streams_;
+    enum class Pointer { Primary, Secondary };
+    DenseMap<const Instruction *, Pointer> streamed_;
+    DenseMap<const CondBrInst *, BasicBlock *> backedges_;
+    DenseSet<const Instruction *> omitted_;
+    void findStreams();
     Instruction *pagedStream(LoadInst &first);
     void selectLoad(LoadInst &I);
     void selectStore(StoreInst &I);
@@ -384,6 +398,7 @@ bool Selector::run() {
             }
     MF.xframeSize = xoff;
 
+    if (!MF.naked && F.size() > 1) findStreams();
     for (BasicBlock &BB : F) labelOf_[&BB] = newLabel();
 
     for (BasicBlock &BB : F) {
@@ -422,7 +437,7 @@ bool Selector::run() {
                     continue;
                 }
             }
-            if (isa<PHINode>(&I)) continue; // copies are placed in predecessors
+            if (isa<PHINode>(&I) || omitted_.count(&I)) continue;
             select(I);
             if (failed_) return false;
         }
@@ -731,7 +746,7 @@ APInt Selector::demandedBits(Instruction &I) {
     unsigned w = DL.getTypeSizeInBits(I.getType());
     if (!demanded_) {
         assumptions_ = std::make_unique<AssumptionCache>(F);
-        domTree_ = std::make_unique<DominatorTree>(F);
+        if (!domTree_) domTree_ = std::make_unique<DominatorTree>(F);
         demanded_ = std::make_unique<DemandedBits>(F, *assumptions_, *domTree_);
     }
     APInt d = demanded_->getDemandedBits(&I);
@@ -1773,7 +1788,110 @@ Instruction *Selector::pagedStream(LoadInst &first) {
     return next;
 }
 
+// Carry one or two XRAM addresses around a loop instead of recomputing
+// base + index on every access. The header reads each stream once per
+// iteration. Keep the last pointer on its element until the latch, so
+// conditional stores can write it back. No calls or other DPTR users.
+void Selector::findStreams() {
+    domTree_ = std::make_unique<DominatorTree>(F);
+    LoopInfo LI(*domTree_);
+    for (Loop *L : LI.getLoopsInPreorder()) {
+        auto *head = L->getHeader(), *tail = L->getLoopLatch();
+        if (!tail || !L->isInnermost()) continue;
+        auto *br = dyn_cast<CondBrInst>(tail->getTerminator());
+        auto *cmp = br ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
+        if (!cmp || cmp->getParent() != tail || br->getSuccessor(0) == br->getSuccessor(1)) continue;
+        auto *bound = dyn_cast<ConstantInt>(cmp->getOperand(1));
+        if (!bound || !bound->getType()->isIntegerTy(8)) continue;
+        // The next byte index must leave the loop before it wraps.
+        auto pred = br->getSuccessor(0) == head ? cmp->getPredicate() : cmp->getInversePredicate();
+        unsigned trips = unsigned(bound->getZExtValue());
+        if (pred == ICmpInst::ICMP_ULE) ++trips;
+        else if (pred != ICmpInst::ICMP_NE && pred != ICmpInst::ICMP_ULT) continue;
+        // Two pointers cost nine bytes to set up. Avoid tiny loops.
+        if (trips < 5 || trips > 255) continue;
+        Value *next = cmp->getOperand(0);
+        auto *relay = dyn_cast<PHINode>(next);
+        // Rotation can leave a one-input phi on the edge after an early exit.
+        if (relay) {
+            if (relay->getParent() != tail || relay->getNumIncomingValues() != 1) continue;
+            next = relay->getIncomingValue(0);
+        }
+        Value *index;
+        if (!match(next, PatternMatch::m_Add(PatternMatch::m_Value(index), PatternMatch::m_One()))) continue;
+        auto *iv = dyn_cast<PHINode>(index);
+        if (!iv || iv->getParent() != head || iv->getNumIncomingValues() != 2 ||
+            iv->getIncomingValueForBlock(tail) != cmp->getOperand(0) ||
+            !match(iv->getIncomingValue(1 - iv->getBasicBlockIndex(tail)), PatternMatch::m_Zero())) continue;
+        SmallVector<LoadInst *, 2> reads;
+        SmallVector<StoreInst *, 2> writes;
+        bool ok = true;
+        for (auto *bb : L->blocks())
+            for (Instruction &I : *bb) {
+                if (auto *r = dyn_cast<LoadInst>(&I)) {
+                    if (bb != head || r->isAtomic() || !I.getType()->isIntegerTy(8)) ok = false;
+                    reads.push_back(r);
+                } else if (auto *w = dyn_cast<StoreInst>(&I)) {
+                    if (w->isAtomic() || !w->getValueOperand()->getType()->isIntegerTy(8)) ok = false;
+                    writes.push_back(w);
+                } else if (!isa<PHINode, ICmpInst, ZExtInst, TruncInst, GetElementPtrInst, CondBrInst, UncondBrInst>(I) &&
+                           I.getOpcode() != Instruction::Add && I.getOpcode() != Instruction::Sub &&
+                           I.getOpcode() != Instruction::And && I.getOpcode() != Instruction::Or &&
+                           I.getOpcode() != Instruction::Xor)
+                    ok = false;
+            }
+        if (!ok || reads.empty() || reads.size() > (C.cpu->dualDptr ? 2u : 1u)) continue;
+        Stream S{tail, {}, {}, {}};
+        for (auto *r : reads) {
+            FoldedGEP g;
+            if (r->getPointerAddressSpace() != AS_XDATA || !foldedGEP(r->getPointerOperand(), &g) ||
+                g.index != iv || C.globals.at(g.base.gv).kind != GlobalPlace::Xram) {
+                ok = false;
+                break;
+            }
+            (r == reads.back() ? S.primary : S.secondary) = g.base;
+        }
+        for (auto *w : writes)
+            if (w->getPointerOperand() != reads.back()->getPointerOperand()) ok = false;
+        if (!ok) continue;
+        // If only the addresses need the index, count down instead.
+        // An early exit may also use the comparison or the index itself.
+        auto addressOnly = [&](User *u) {
+            if (u == next) return true;
+            auto *z = dyn_cast<ZExtInst>(u);
+            if (!z || !zextOnlyForFoldedGEPs(*z)) return false;
+            for (User *g : z->users())
+                for (User *a : g->users())
+                    if (!L->contains(cast<Instruction>(a))) return false;
+            return true;
+        };
+        if (cmp->hasOneUse() && (!relay || next->hasOneUse()) && cmp->getOperand(0)->hasNUses(2) &&
+            llvm::all_of(iv->users(), addressOnly)) {
+            S.counter = Operand::vreg(MF.newVReg());
+            S.trips = trips;
+            omitted_.insert(iv);
+            if (relay) omitted_.insert(relay);
+            omitted_.insert(cast<Instruction>(next));
+        }
+        streams_[head] = S;
+        for (auto *r : reads) streamed_[r] = r == reads.back() ? Pointer::Primary : Pointer::Secondary;
+        for (auto *w : writes) streamed_[w] = Pointer::Primary;
+        backedges_[br] = head;
+    }
+}
+
 void Selector::selectLoad(LoadInst &I) {
+    if (auto it = streamed_.find(&I); it != streamed_.end()) {
+        Operand inscon = Operand::dir(kSfrInscon);
+        if (it->second == Pointer::Secondary) emit(Op::INC, inscon);
+        emit(Op::MOVX, Operand::reg(A), Operand::of(Operand::IndDptr));
+        if (it->second == Pointer::Secondary) {
+            emit(Op::INC, Operand::of(Operand::Dptr));
+            emit(Op::DEC, inscon);
+        }
+        fromA(dst(&I, 0));
+        return;
+    }
     Value *ptr = I.getPointerOperand();
     Addr a = address(ptr, ptr->getType()->getPointerAddressSpace());
     if (failed_) return;
@@ -1783,6 +1901,11 @@ void Selector::selectLoad(LoadInst &I) {
 }
 
 void Selector::selectStore(StoreInst &I) {
+    if (streamed_.count(&I)) {
+        toA(I.getValueOperand(), 0);
+        emit(Op::MOVX, Operand::of(Operand::IndDptr), Operand::reg(A));
+        return;
+    }
     Value *ptr = I.getPointerOperand();
     Value *v = I.getValueOperand();
     Addr a = address(ptr, ptr->getType()->getPointerAddressSpace());
@@ -2182,10 +2305,19 @@ void Selector::selectCall(CallInst &I) {
 }
 
 void Selector::phiCopies(const BasicBlock *from, const BasicBlock *to) {
+    if (auto it = streams_.find(to); it != streams_.end() && from != it->second.latch) {
+        const auto &[tail, p, q, counter, trips] = it->second;
+        if (trips) emit(Op::MOV, counter, Operand::imm(int(trips)));
+        if (q.sym >= 0) {
+            emit(Op::MOV, Operand::dir(kSfrDpl1), Operand::immSym(q.sym, int(q.offset), 0));
+            emit(Op::MOV, Operand::dir(kSfrDph1), Operand::immSym(q.sym, int(q.offset), 1));
+        }
+        emit(Op::MOV, Operand::of(Operand::Dptr), Operand::immSym(p.sym, int(p.offset), 2));
+    }
     Inst P(Op::PCOPY);
     P.src = srcInst_;
     for (const PHINode &phi : to->phis()) {
-        if (phi.use_empty()) continue;
+        if (phi.use_empty() || omitted_.count(&phi)) continue;
         Value *in = phi.getIncomingValueForBlock(from);
         unsigned n = sizeOf(&phi);
         for (unsigned i = 0; i < n; ++i) {
@@ -2248,7 +2380,15 @@ void Selector::selectTerminator(Instruction &I) {
         int Lt = tPhi ? newLabel() : target(T);
         int Lf = fPhi ? newLabel() : target(Fl);
         int fallthrough = fPhi ? Lf : (tPhi ? Lt : next);
-        condBranch(Br->getCondition(), Lt, Lf, fallthrough);
+        BasicBlock *head = backedges_.lookup(Br);
+        if (head) emit(Op::INC, Operand::of(Operand::Dptr));
+        if (head && streams_[head].trips) {
+            branch(Op::DJNZ, streams_[head].counter, {}, head == T ? Lt : Lf);
+            int exit = head == T ? Lf : Lt;
+            if (exit != fallthrough) jump(exit);
+        } else {
+            condBranch(Br->getCondition(), Lt, Lf, fallthrough);
+        }
         // Edge blocks follow in the order the fallthrough expects.
         auto edge = [&](int label, BasicBlock *succ) {
             startBlock(label);

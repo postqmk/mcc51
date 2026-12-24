@@ -246,17 +246,18 @@ names it. Unknown names are rejected. `src/Target.h` holds the profiles.
 
 Under `sh68f90`:
 
-- **INSCON is 0** wherever interrupts may occur, except inside a copy loop,
-  which sets `DPS` only around each store (`inc 0x86`, `movx @dptr,a`,
-  `inc dptr`, `dec 0x86`). The startup code clears it, whatever started the
-  application left there.
+- **INSCON is 0** wherever interrupts may occur, except inside a copy or
+  two-array scan. The compiler sets `DPS` with `inc 0x86`, does one
+  `movx` through DPTR1, advances it with `inc dptr`, then clears `DPS`
+  with `dec 0x86`. The access is a store in a copy and the first load
+  in a scan. Startup clears INSCON before calling C code.
 - **Direct accesses** to DPL, DPH, DPL1 and DPH1 happen only while `DPS` is
   clear. The manual does not say which pointer 0x82 and 0x83 reach while it
   is set.
 - **Handlers** that use DPTR, `MUL` or `DIV`, themselves or through calls,
   push INSCON and clear it before any other save, and pop it last, if any
   code in the program writes INSCON. Handlers that write DPL1 or DPH1 save
-  them. The interrupted copy resumes intact (`tests/exec/dual-dptr.c`).
+  them. The interrupted loop resumes intact (`tests/exec/dual-dptr.c`).
 - **Assembly** keeps INSCON at 0 wherever interrupts may occur and leaves
   DPL1 and DPH1 alone. Naked handlers get no saves: one that uses DPTR
   must clear INSCON itself.

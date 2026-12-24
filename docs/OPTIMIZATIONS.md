@@ -165,7 +165,16 @@ with a single `cjne` (`tests/exec/counted-loops.c`).
 
 For an inner loop with a known trip count of at least eight and two or more
 indexed XRAM byte loads, LLVM can move a loop-invariant choice outside the
-loop. It can then make separate loops for the two paths.
+loop. It can then make separate loops for the two paths. The selector can
+keep a pointer in DPTR on a path that no longer contains a call.
+
+When a byte index starts at zero and steps by one for 5 to 255 iterations,
+DPTR can walk an XRAM array. Each iteration reads one byte at the top and
+can write it back conditionally before `inc dptr`. Early exits still work.
+If only the addresses need the index, a downward counter and `djnz`
+replace the increment and comparison. Calls and unrelated memory accesses
+keep the ordinary indexed code. The [second data pointer](#second-data-pointer)
+lets the same loop walk two arrays (`tests/exec/stream-loop.c`).
 
 ### Split conditions
 
@@ -420,6 +429,11 @@ what interrupt handlers and assembly have to respect.
 Copy loops keep the source in DPTR and the destination in DPTR1, instead of
 reloading one pointer twice per byte. This pays from 6 bytes on
 (`tests/exec/dual-dptr.c`). The startup code copies the same way.
+
+In [array scans](#array-scans) with two XRAM byte loads, DPTR1 reads the
+first byte and advances immediately. DPTR reads the second and stays on
+that byte for any write back. This preserves the order of volatile
+accesses even across a page boundary.
 
 ### Paged peripheral stores
 
