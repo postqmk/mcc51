@@ -1,0 +1,385 @@
+# Optimizations
+
+What mcc51 does to make a program small and fast, in the order it happens.
+Most of it exists because the MCS-51 has one accumulator, no flags for
+comparisons, a slow way into external RAM (XRAM) and very little fast RAM.
+
+All of it happens in `mcc51 link`, on the whole program at once. `mcc51 -c`
+only parses C, so it ignores `-O` options. There are no optimization levels.
+Where flash and speed conflict, flash wins, except in code that runs often.
+
+Each entry names a test that shows the effect, where there is one. What
+generated code may rely on is in [ABI.md](ABI.md).
+
+## Contents
+
+- [Whole program](#whole-program)
+  - [LLVM's passes](#llvms-passes)
+  - [Unused code and data](#unused-code-and-data)
+  - [Inlining](#inlining)
+  - [Jump threading and sinking](#jump-threading-and-sinking)
+- [Pointers and memory accesses](#pointers-and-memory-accesses)
+  - [Known address spaces](#known-address-spaces)
+  - [Narrow pointer parameters](#narrow-pointer-parameters)
+  - [No null test for objects](#no-null-test-for-objects)
+  - [Fixed addresses for locals](#fixed-addresses-for-locals)
+  - [Narrow loads](#narrow-loads)
+  - [Accesses to table fields](#accesses-to-table-fields)
+- [Loops, copies and conditions](#loops-copies-and-conditions)
+  - [Copy loops](#copy-loops)
+  - [Counted loops](#counted-loops)
+  - [Split conditions](#split-conditions)
+- [Where data lives](#where-data-lives)
+  - [Overlaid frames](#overlaid-frames)
+  - [One copy for each interrupt](#one-copy-for-each-interrupt)
+  - [Direct RAM for busy objects](#direct-ram-for-busy-objects)
+  - [Flags in bit memory](#flags-in-bit-memory)
+  - [Fallback to XRAM](#fallback-to-xram)
+- [Instruction selection](#instruction-selection)
+  - [Known and unused bytes](#known-and-unused-bytes)
+  - [Comparisons](#comparisons)
+  - [Multiplication](#multiplication)
+  - [Division](#division)
+  - [Shifts](#shifts)
+  - [Array indexes](#array-indexes)
+  - [Switches](#switches)
+  - [Direct bit operations](#direct-bit-operations)
+- [Registers and calls](#registers-and-calls)
+  - [Merged copies](#merged-copies)
+  - [Registers kept across calls](#registers-kept-across-calls)
+  - [Tail calls](#tail-calls)
+  - [Minimal interrupt saves](#minimal-interrupt-saves)
+- [Peephole optimizations](#peephole-optimizations)
+  - [Redundant moves](#redundant-moves)
+  - [Increment and decrement](#increment-and-decrement)
+  - [Compare and branch](#compare-and-branch)
+  - [Data pointer](#data-pointer)
+- [Code layout](#code-layout)
+  - [Branches](#branches)
+  - [Shared endings](#shared-endings)
+  - [Shared fragments](#shared-fragments)
+  - [Short calls and jumps](#short-calls-and-jumps)
+- [SH68F90 extensions](#sh68f90-extensions)
+  - [Second data pointer](#second-data-pointer)
+  - [Paged peripheral stores](#paged-peripheral-stores)
+- [How often code runs](#how-often-code-runs)
+- [See the effect](#see-the-effect)
+
+## Whole program
+
+### LLVM's passes
+
+LLVM cleans up the linked program first: constant propagation, common
+subexpressions, dead code and stores, loop-invariant code motion, unused
+arguments and results, and merging of equal constants. `kDefaultPipeline`
+and `kFinalPipeline` in `src/Program.cpp` list the passes. Loop unrolling
+and vectorization are absent, because they trade flash for speed.
+
+### Unused code and data
+
+Everything that `main`, an interrupt handler or inline assembly does not
+reach is removed, across all source files. Runtime functions are linked only
+when the program needs them (`tests/link/runtime.c`).
+
+### Inlining
+
+A function is inlined when that removes its body, so mostly when it has one
+caller. Copies in several places cost more flash than the calls they save.
+`--inline-function` inlines a function everywhere, for hot paths in source
+that cannot be changed (`tests/link/inline-function.c`). `--keep-function`
+and `--inline-threshold` adjust the rest.
+
+### Jump threading and sinking
+
+After all inlining, a test whose result is known on the way in is skipped,
+and work that only one path needs moves to that path
+(`tests/exec/thread-sink.c`).
+
+## Pointers and memory accesses
+
+A generic pointer can refer to CODE or XRAM, so each access through one is a
+runtime call that finds out which. These passes make that rare.
+
+### Known address spaces
+
+Every object has a fixed space: CODE if it is constant, XRAM otherwise. That
+knowledge follows pointers through the program, and accesses then use `movc`
+or `movx` directly (`tests/exec/pointers.c`). This includes volatile
+accesses, which LLVM's own pass skips (`tests/exec/pointers-known.c`).
+
+### Narrow pointer parameters
+
+A static function whose callers all pass pointers to one space takes a
+pointer to that space instead. The same goes for results, and for chains of
+functions (`tests/exec/narrow.c`, `tests/exec/narrow-chain.c`).
+
+### No null test for objects
+
+Converting a pointer to a generic one has to keep null as null. The address
+of an object is never null, so it is converted without a test
+(`tests/exec/pointers-known.c`).
+
+### Fixed addresses for locals
+
+A local whose address is taken gets a fixed XRAM address if only `main` or
+only one handler runs its function. Its address is then a constant, and
+functions that receive it can use plain XRAM accesses
+(`tests/exec/fixed-frames.c`).
+
+### Narrow loads
+
+A 16- or 32-bit load reads only the bytes that are used, such as the one that
+holds a tested bitfield (`tests/exec/narrow-loads.c`).
+
+### Accesses to table fields
+
+In `table[i].field`, the offset of the field is added to the address of the
+table at link time instead of at run time.
+
+## Loops, copies and conditions
+
+### Copy loops
+
+Loops that copy or fill more than 8 elements, and `memcpy` and `memset` with
+a constant length above 8, become a compact counted loop
+(`tests/exec/copy-loops.c`). Shorter copies are unrolled
+(`tests/exec/copy-short.c`). See also [Second data
+pointer](#second-data-pointer).
+
+### Counted loops
+
+A loop with a known number of rounds tests its exit at the end, which saves a
+jump in every round. A counter that steps by one is compared for equality,
+with a single `cjne` (`tests/exec/counted-loops.c`).
+
+### Split conditions
+
+`if (a && b)` tests one term after the other and stops at the first that
+decides. LLVM would compute both and combine them, which is cheap on a
+processor with flags but not here (`tests/exec/split-conditions.c`).
+
+## Where data lives
+
+### Overlaid frames
+
+Locals have fixed addresses instead of stack slots. Functions that are never
+active at the same time share those addresses, in both internal RAM and XRAM.
+`main` and each handler have frames of their own.
+
+### One copy for each interrupt
+
+A function used by both `main` and a handler is compiled once for each,
+because its locals have fixed addresses. If the copy needs no locals in
+memory, it is dropped again and both use the original
+(`tests/link/isr-share.c`).
+
+### Direct RAM for busy objects
+
+Global variables are in XRAM by default. The internal RAM that frames and the
+stack leave free goes to objects that are only accessed directly. The first
+8 bytes go to those used most often at run time, the rest to those with most
+accesses in the code, which saves most flash (`tests/exec/promote.c`,
+`tests/exec/promote-frequent.c`, `--no-promote-data`).
+
+### Flags in bit memory
+
+A byte that starts at 0 and only ever holds 0 or 1 becomes a single bit,
+which is set, cleared and tested in one instruction
+(`tests/exec/flags.c`). There are 128 bits. If a program has more flags, the
+most used ones get them (`tests/exec/bits-full.c`).
+
+### Fallback to XRAM
+
+If the frames do not fit in internal RAM, the functions with the largest
+frames keep values in XRAM instead. This costs speed, but the program links.
+Programs that fit are not affected (`tests/exec/frames-xram.c`).
+
+## Instruction selection
+
+### Known and unused bytes
+
+A byte whose value is known, such as the upper half of a widened number, is a
+constant and needs no register (`tests/exec/knownbytes.c`). Shifts leave out
+bytes that nobody reads.
+
+### Comparisons
+
+- A branch tests the compared bytes directly, without a 0 or 1 in between.
+- An ordered comparison with a constant adds the constant's complement and
+  tests the carry, which can skip low bytes (`tests/exec/cmp-const.c`).
+- `x < 0` and its relatives look at the top byte only
+  (`tests/exec/sign-test.c`).
+- A `bool` that is only tested is not masked first
+  (`tests/exec/bool-test.c`).
+
+### Multiplication
+
+- A 16-bit product leaves out partial products that are known to be zero
+  (`tests/exec/mul16.c`).
+- A 32-bit product by a constant becomes shifts and additions if that takes
+  at most four steps, and a runtime call otherwise
+  (`tests/exec/mul-const.c`).
+- A 64-bit product is built from 32-bit ones, fewer if the factors are known
+  to be small.
+
+### Division
+
+A division or remainder whose operands fit in 8 bits is one `div ab`, also
+for signed operands and for the `char` values that C widens to `int`
+(`tests/exec/div8.c`).
+
+### Shifts
+
+A constant shift moves whole bytes first. For the remaining bits, the
+compiler picks the shorter of two ways: shift bit by bit through the carry,
+or rotate each byte and merge neighbours with a mask
+(`tests/exec/shift-const.c`).
+
+### Array indexes
+
+- An index is added to the address of an object in DPTR, right at the access
+  (`tests/exec/index.c`).
+- An index is scaled by doubling or with `mul ab`, whichever is shorter
+  (`tests/exec/index-scale.c`).
+
+### Switches
+
+Cases that share their upper bytes compare those once. The low byte is then
+either tested case by case with a running difference, or used in a jump
+table, whichever is estimated to be smaller (`tests/exec/switch.c`,
+`tests/exec/jumptable.c`).
+
+### Direct bit operations
+
+`P1 |= 4` on a special function register or a `__data` byte is one `orl`. The
+same goes for AND and XOR. Besides being shorter, an interrupt cannot come
+between the read and the write (`tests/exec/direct-rmw.c`).
+
+## Registers and calls
+
+### Merged copies
+
+A value and its copy share one register or byte of RAM where they can, so
+that a loop counter is not copied back in every round. If the frames then do
+not fit in internal RAM, this is turned off (`tests/exec/merge-copies.c`,
+`tests/link/merge-frames.c`).
+
+### Registers kept across calls
+
+Functions are compiled before their callers. A caller therefore knows which
+registers a call really changes and keeps values in the others
+(`tests/exec/call-masks.c`).
+
+### Tail calls
+
+A call followed by a return becomes a jump, which saves the `ret` and two
+bytes of stack (`tests/exec/tailcall.c`). A jump to a `ret` becomes a `ret`.
+
+### Minimal interrupt saves
+
+A handler saves only the registers that it and its callees change. One that
+changes nothing is a single `reti` (`tests/exec/isr-saves.c`).
+
+## Peephole optimizations
+
+These rewrite short instruction sequences once registers are assigned.
+`--no-peephole` turns them off, together with [Tail calls](#tail-calls),
+[Branches](#branches), [Shared endings](#shared-endings) and [Shared
+fragments](#shared-fragments).
+
+### Redundant moves
+
+- A move is dropped if its destination already holds the value. That includes
+  `clr a` when A is already 0 (`tests/exec/zero-acc.c`).
+- A move to a register that is not read again is dropped. Two moves through
+  such a register become one.
+- `add a,acc` becomes the shorter `add a,rN` if a register holds the same
+  value (`tests/exec/acc-reuse.c`).
+
+### Increment and decrement
+
+- Adding or subtracting 1 in place becomes `inc` or `dec`
+  (`tests/exec/incdec.c`).
+- 16-bit values step in place as well, or with `inc dptr`
+  (`tests/exec/incdec16.c`).
+- Decrement and branch becomes `djnz`.
+
+### Compare and branch
+
+- A test of one bit becomes `jb` or `jnb` (`tests/exec/bit-jumps.c`).
+- `cjne` compares a register in place instead of loading it into A first.
+- The result of comparing a byte with a constant is made with `cjne` where
+  that is shorter (`tests/exec/cmp-cjne.c`).
+
+### Data pointer
+
+- Two moves that load the halves of DPTR become one `mov dptr,#`
+  (`tests/exec/dptr-pair.c`).
+- A load of the address that DPTR already holds is dropped. A load of the
+  next address becomes `inc dptr`.
+
+## Code layout
+
+### Branches
+
+- A branch to a jump goes straight to where the jump leads
+  (`tests/exec/thread-jumps.c`).
+- A branch around a jump becomes the opposite branch
+  (`tests/exec/invert-branches.c`).
+
+### Shared endings
+
+Paths of one function that end in the same instructions share one copy of
+them, except in loops and other code that runs often
+(`tests/exec/shared-tails.c`).
+
+### Shared fragments
+
+Instructions that several functions repeat are moved to one place and called,
+or jumped to at the end of a function (`tests/exec/outline.c`,
+`tests/exec/outline-tail.c`). Each call takes time, so code that runs often
+has to save more bytes to qualify (`tests/exec/outline-hot.c`). Interrupt
+handlers and accesses to device registers stay in place
+(`tests/exec/outline-excluded.c`). `--no-outline` turns this off.
+
+### Short calls and jumps
+
+`acall` and `ajmp` are a byte shorter than `lcall` and `ljmp`, but reach only
+the same 2 KiB page. mcc51 links the program, sees which targets are in
+reach, and links again until the result is stable (`tests/exec/paged.c`,
+`--no-paged-jumps`).
+
+## SH68F90 extensions
+
+These need `-mcpu=sh68f90`. [CPU profiles](ABI.md#cpu-profiles) describes
+what interrupt handlers and assembly have to respect.
+
+### Second data pointer
+
+Copy loops keep the source in DPTR and the destination in DPTR1, instead of
+reloading one pointer twice per byte. This pays from 6 bytes on
+(`tests/exec/dual-dptr.c`).
+
+### Paged peripheral stores
+
+A run of four or more volatile bytes to consecutive peripheral registers uses
+`movx @Ri`, with the page in XPAGE, while DPTR walks the source
+(`tests/exec/xpage.c`, `-mno-xpage`).
+
+## How often code runs
+
+[Direct RAM for busy objects](#direct-ram-for-busy-objects) and [Shared
+fragments](#shared-fragments) depend on how often code runs. mcc51 estimates
+that from loops, branches and calls. `__builtin_expect` and the attributes
+`hot` and `cold` correct the estimate, and `no_outline` keeps a function's
+code in place (`tests/exec/outline-hints.c`).
+
+Counts from a simulator can replace the estimate. See
+[PROFILE.md](PROFILE.md).
+
+## See the effect
+
+- `mcc51 link -v` lists the objects moved to direct RAM and the shared
+  fragments with the bytes they save.
+- `--emit-ir FILE` writes the program as LLVM IR after the IR passes.
+- The options named above turn single optimizations off for comparison.

@@ -97,6 +97,7 @@ be mixed.
 
 mcc51 spends flash where time matters and saves it elsewhere. Counts from a
 simulator tell it which is which: see [docs/PROFILE.md](docs/PROFILE.md).
+[docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md) describes every optimization.
 
 ## Limitations
 
