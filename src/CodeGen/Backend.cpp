@@ -168,6 +168,7 @@ private:
     void computeRegUse();
     void insertFrameCode();
     bool layoutFrames();
+    unsigned worstStack();
     bool checkAbsoluteXdata();
     bool emitUnits();
     bool emitProgramModule();
@@ -998,7 +999,18 @@ bool Backend::layoutFrames() {
     for (unsigned a = 0; a < kIramEnd; ++a)
         if (reserved[a]) stackStart = a + 1;
 
-    // Worst-case stack: the main line plus every handler nested once.
+    stackNeed = worstStack();
+    if (stackStart + stackNeed > kIramEnd) {
+        C.error("mcc51", "stack needs up to " + std::to_string(stackNeed) + " bytes from " + hex(stackStart, 2) +
+                             ", past the end of internal RAM");
+        ok = false;
+    }
+    return ok;
+}
+
+// Worst-case stack: the main line plus every handler nested once.
+unsigned Backend::worstStack() {
+    std::vector<int> order = topoOrder();
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         FuncInfo &fi = funcs[*it];
         unsigned callDepth = 0;
@@ -1008,14 +1020,9 @@ bool Backend::layoutFrames() {
         for (int c : fi.callees) callDepth = std::max(callDepth, 2 + funcs[c].depth);
         fi.depth = fi.ownStack + callDepth;
     }
-    stackNeed = 2; // call to main
-    for (int r : roots) stackNeed += funcs[r].depth + (funcs[r].MF.interrupt ? 2 : 0);
-    if (stackStart + stackNeed > kIramEnd) {
-        C.error("mcc51", "stack needs up to " + std::to_string(stackNeed) + " bytes from " + hex(stackStart, 2) +
-                             ", past the end of internal RAM");
-        ok = false;
-    }
-    return ok;
+    unsigned need = 2; // call to main
+    for (int r : roots) need += funcs[r].depth + (funcs[r].MF.interrupt ? 2 : 0);
+    return need;
 }
 
 // XSEG, XISEG and XOVL follow each other from 0x0001. An __at object that
