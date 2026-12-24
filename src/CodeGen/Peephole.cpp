@@ -907,15 +907,45 @@ unsigned trackDptr(Function &MF) {
         else o.value = (o.value + 1) & 0xffff;
         return o;
     };
+    auto half = [&](const Inst &I, Phys p) {
+        return I.op == Op::MOV && I.a.isReg(p) && !I.defs ? liveIndex(MF, I.b) : -1;
+    };
+    const unsigned places = 8 + unsigned(MF.numSlots);
     unsigned changed = 0;
     for (Block &B : MF.blocks) {
         std::optional<Operand> cur;
+        std::optional<std::pair<int, int>> from; // the places DPTR was loaded from
         auto &insts = B.insts;
         for (size_t i = 0; i < insts.size(); ++i) {
             Inst &I = insts[i];
             if (I.op == Op::LABEL) {
                 cur.reset();
+                from.reset();
                 continue;
+            }
+            if (int lo = half(I, DPL), hi = i + 1 < insts.size() ? half(insts[i + 1], DPH) : -1; lo >= 0 && hi >= 0) {
+                if (from == std::pair{lo, hi}) {
+                    insts.erase(insts.begin() + long(i), insts.begin() + long(i) + 2);
+                    --i;
+                    ++changed;
+                    continue;
+                }
+                from = {lo, hi};
+                cur.reset();
+                ++i;
+                continue;
+            }
+            if (from) {
+                UseDef u = useDef(MF, I, places);
+                // Writes by address may reach a register or slot.
+                auto byAddress = [](const Operand &o) {
+                    return o.kind == Operand::Dir || o.kind == Operand::Sym || o.kind == Operand::Bit ||
+                           o.kind == Operand::BitSym || o.kind == Operand::IndR0 || o.kind == Operand::IndR1;
+                };
+                Roles ro = roles(I);
+                if (u.all || u.def.test(unsigned(from->first)) || u.def.test(unsigned(from->second)) ||
+                    (ro.aDef && byAddress(I.a)) || (ro.bDef && byAddress(I.b)))
+                    from.reset();
             }
             if (I.op == Op::MOV && I.a.kind == Operand::Dptr && !I.defs && isConst(I.b)) {
                 Operand v = I.b;
@@ -932,16 +962,21 @@ unsigned trackDptr(Function &MF) {
                     ++changed;
                 }
                 cur = v;
+                from.reset();
                 continue;
             }
             if (I.op == Op::INC && I.a.kind == Operand::Dptr && !I.defs) {
+                from.reset();
                 if (cur) cur = next(*cur);
                 continue;
             }
             // Reads through @dptr, @a+dptr and conditional branches keep it.
             bool reads = (I.op == Op::MOVX || I.op == Op::MOVC) && !I.defs && !I.a.isReg(DPL) && !I.a.isReg(DPH);
-            if (!reads && touchesDptr(I) && !isBranchOp(I.op)) cur.reset();
-            if (I.op == Op::SJMP || I.op == Op::LJMP || I.op == Op::JMP || I.op == Op::JTAB) cur.reset();
+            if ((!reads && touchesDptr(I) && !isBranchOp(I.op)) || I.op == Op::SJMP || I.op == Op::LJMP ||
+                I.op == Op::JMP || I.op == Op::JTAB) {
+                cur.reset();
+                from.reset();
+            }
         }
     }
     return changed;

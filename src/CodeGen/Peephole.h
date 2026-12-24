@@ -68,7 +68,9 @@ unsigned incDec16(mir::Function &MF);
 unsigned combineDptrLoads(mir::Function &MF);
 
 // Within a block, a "mov dptr,#E" that reloads DPTR's known value is
-// dropped, and one that loads the next address becomes "inc dptr".
+// dropped, and one that loads the next address becomes "inc dptr". So is a
+// "mov dpl,X; mov dph,Y" from registers or frame slots that DPTR was loaded
+// from before, if neither they nor DPTR changed since.
 unsigned trackDptr(mir::Function &MF);
 
 // Turn a call whose return is the function's own (nothing but labels and

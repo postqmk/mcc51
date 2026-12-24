@@ -320,8 +320,9 @@ fragments](#shared-fragments).
 
 - Two moves that load the halves of DPTR become one `mov dptr,#`
   (`tests/exec/dptr-pair.c`).
-- A load of the address that DPTR already holds is dropped. A load of the
-  next address becomes `inc dptr`.
+- A load of the address that DPTR already holds is dropped, also if it comes
+  from the same registers as before (`tests/exec/pointer-reload.c`). A load
+  of the next address becomes `inc dptr`.
 
 ## Code layout
 
