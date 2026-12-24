@@ -1,20 +1,133 @@
 #include "CodeGen/Frequency.h"
 #include "CodeGen/Prepare.h"
 
+#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/Analysis/BlockFrequencyInfo.h>
 #include <llvm/Analysis/BranchProbabilityInfo.h>
+#include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/LoopInfo.h>
+#include <llvm/Analysis/PostDominators.h>
+#include <llvm/Analysis/ScalarEvolution.h>
+#include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Instructions.h>
 
 #include <algorithm>
 #include <functional>
+#include <map>
 #include <set>
 #include <vector>
 
 using namespace llvm;
 
 namespace mcc51 {
+
+namespace {
+
+// A guard in a loop, the block it leads to, and how often it does.
+struct Search {
+    const BasicBlock *guard, *hit;
+    double chance;
+};
+
+// LLVM gives a loop about 32 rounds and most branches even odds. Three
+// things are known better from the shape of the code:
+// - the rounds of a loop that counts to a constant;
+// - a guard in a loop is a search: what some rounds skip is found at most
+//   once in all of them, and half of the time not at all. With even odds,
+//   work guarded in two nested loops would run hundreds of times;
+// - branches one after the other that share a way out are the terms of one
+//   condition, which goes either way as often. Per term, code behind a few
+//   of them would look rare.
+std::vector<Search> refineProbabilities(Function &F, DominatorTree &DT, LoopInfo &LI, BranchProbabilityInfo &BPI) {
+    std::vector<Search> searches;
+    TargetLibraryInfoImpl TLII(F.getParent()->getTargetTriple());
+    TargetLibraryInfo TLI(TLII);
+    AssumptionCache AC(F);
+    ScalarEvolution SE(F, TLI, AC, DT, LI);
+    PostDominatorTree PDT(F);
+    constexpr unsigned kUnknownRounds = 32;
+
+    // Take the way to Out from BB once in n times.
+    auto set = [&](BasicBlock &BB, const BasicBlock *Out, unsigned n) {
+        BranchProbability p(1, std::max(2u, n));
+        SmallVector<BranchProbability, 2> probs{p, p.getCompl()};
+        if (BB.getTerminator()->getSuccessor(1) == Out) std::swap(probs[0], probs[1]);
+        BPI.setEdgeProbability(&BB, probs);
+    };
+    // Where a two-way branch goes if not to Out, or null.
+    auto other = [](BasicBlock &BB, const BasicBlock *Out) -> BasicBlock * {
+        auto *T = BB.getTerminator();
+        if (T->getNumSuccessors() != 2 || T->getSuccessor(0) == T->getSuccessor(1)) return nullptr;
+        return T->getSuccessor(0) == Out ? T->getSuccessor(1) : T->getSuccessor(1) == Out ? T->getSuccessor(0) : nullptr;
+    };
+    auto nextTerm = [&](BasicBlock &BB, const BasicBlock *Out) -> BasicBlock * {
+        BasicBlock *N = other(BB, Out);
+        return N && N->getSinglePredecessor() == &BB && other(*N, Out) && LI.getLoopFor(N) == LI.getLoopFor(&BB)
+                   ? N : nullptr;
+    };
+    for (BasicBlock &BB : F)
+        for (BasicBlock *Out : successors(&BB)) {
+            if (!other(BB, Out)) continue;
+            BasicBlock *P = BB.getSinglePredecessor();
+            if (P && nextTerm(*P, Out) == &BB) continue; // not the first term
+            std::vector<BasicBlock *> terms{&BB};
+            while (BasicBlock *N = nextTerm(*terms.back(), Out)) terms.push_back(N);
+            if (terms.size() < 2) continue;
+            for (size_t i = 0; i < terms.size(); ++i) set(*terms[i], Out, unsigned(2 * terms.size() - i));
+        }
+    for (BasicBlock &BB : F) {
+        Loop *L = LI.getLoopFor(&BB);
+        auto *T = BB.getTerminator();
+        if (!L || T->getNumSuccessors() != 2 || !other(BB, T->getSuccessor(0))) continue;
+        BasicBlock *S0 = T->getSuccessor(0), *S1 = T->getSuccessor(1);
+        unsigned rounds = SE.getSmallConstantTripCount(L);
+        if (L->contains(S0) != L->contains(S1)) {
+            if (rounds && L->getExitingBlock() == &BB) set(BB, L->contains(S0) ? S1 : S0, rounds);
+            continue;
+        }
+        // The event loop has no last round to find anything in.
+        if (!L->contains(S0) || L->hasNoExitBlocks()) continue;
+        bool skips0 = PDT.dominates(S0, &BB), skips1 = PDT.dominates(S1, &BB);
+        if (skips0 == skips1) continue;
+        unsigned n = 2 * (rounds ? rounds : kUnknownRounds);
+        set(BB, skips0 ? S1 : S0, n);
+        searches.push_back({&BB, skips0 ? S1 : S0, 1.0 / n});
+    }
+    return searches;
+}
+
+// A branch without anything known about it is a guess, and a dozen in a row
+// make what follows look as if it hardly ever ran. For a loop its rounds
+// multiply that error. So take no loop to be entered less than kLeast as often
+// as the loop or function around it runs, unless a search leads there.
+std::map<const BasicBlock *, double> blockFrequencies(Function &F, DominatorTree &DT, LoopInfo &LI,
+                                                      BlockFrequencyInfo &BFI, const std::vector<Search> &searches) {
+    constexpr double kLeast = 1.0 / 8;
+    auto raw = [&](const BasicBlock *BB) { return std::max(1.0, double(BFI.getBlockFreq(BB).getFrequency())); };
+    std::map<const BasicBlock *, double> out;
+    for (BasicBlock *BB : ReversePostOrderTraversal<Function *>(&F)) {
+        const Loop *L = LI.getLoopFor(BB);
+        const BasicBlock *top = L ? L->getHeader() : &F.getEntryBlock();
+        if (BB != top) {
+            out[BB] = out[top] * raw(BB) / raw(top);
+            continue;
+        }
+        const BasicBlock *before = L ? L->getLoopPredecessor() : nullptr;
+        if (!before) { // the entry, or a loop with several ways in
+            out[BB] = raw(BB) / raw(&F.getEntryBlock());
+            continue;
+        }
+        const Loop *around = L->getParentLoop();
+        double least = kLeast * out[around ? around->getHeader() : &F.getEntryBlock()];
+        for (const Search &s : searches)
+            if (around && around->contains(s.guard) && DT.dominates(BasicBlockEdge(s.guard, s.hit), BB)) least *= s.chance;
+        out[BB] = std::max(out[before], least) * raw(BB) / raw(before);
+    }
+    return out;
+}
+
+} // namespace
 
 RunFrequencies estimateFrequencies(Module &M) {
     RunFrequencies R;
@@ -25,10 +138,11 @@ RunFrequencies estimateFrequencies(Module &M) {
         DominatorTree DT(F);
         LoopInfo LI(DT);
         BranchProbabilityInfo BPI(F, LI);
+        std::vector<Search> searches = refineProbabilities(F, DT, LI, BPI);
         BlockFrequencyInfo BFI(F, BPI, LI);
-        double entry = std::max(1.0, double(BFI.getEntryFreq().getFrequency()));
+        std::map<const BasicBlock *, double> blocks = blockFrequencies(F, DT, LI, BFI, searches);
         for (BasicBlock &BB : F) {
-            double freq = R.block[&BB] = double(BFI.getBlockFreq(&BB).getFrequency()) / entry;
+            double freq = R.block[&BB] = blocks[&BB];
             for (Instruction &I : BB) {
                 auto *CB = dyn_cast<CallBase>(&I);
                 if (!CB || CB->isInlineAsm()) continue;
