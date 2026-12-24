@@ -91,6 +91,8 @@ private:
         bool verbatim = false; // text printed as is (inline assembly, frame code)
         int label = -1;
         bool longForm = false;
+        const Inst *table = nullptr; // JTAB, for trying two-byte sjmp entries
+        int tableId = 0;
         int via = -1; // branch to the jump at the end of this line
         bool shared = false; // another branch uses our jump
         int shortSize = 0;
@@ -255,6 +257,8 @@ void FunctionEmitter::emitInst(const Inst &I) {
         std::string t = MF.name + "$jt" + std::to_string(jumpTables_++);
         Line l;
         l.verbatim = true;
+        l.table = &I;
+        l.tableId = jumpTables_ - 1;
         size_t n = I.srcs.size();
         if (I.a.value == 3) {
             l.text = "\tmov\tb,#0x03\n\tmul\tab\n\tmov\tdptr,#" + t + "\n\tjmp\t@a+dptr\n" + t + ":\n";
@@ -375,10 +379,12 @@ void FunctionEmitter::emitInst(const Inst &I) {
 // Keep the original offsets throughout, also for the next page-link pass
 // which will recompute them with that pass's acall and ajmp choices.
 void FunctionEmitter::shortenBranches() {
+    std::map<int, long> labels;
     std::map<long, int> jumps; // address of an unconditional jump -> line
     long pc = 0;
     for (size_t i = 0; i < lines_.size(); ++i) {
         const Line &l = lines_[i];
+        if (l.isLabel) labels[l.label] = pc;
         pc += l.size;
         if (l.longForm || (l.op == Op::SJMP && l.target >= 0))
             jumps[pc - (l.longForm && !l.paged ? 3 : 2)] = int(i);
@@ -387,7 +393,23 @@ void FunctionEmitter::shortenBranches() {
     for (Line &l : lines_) {
         long end = pc + l.shortSize;
         pc += l.size;
-        if (!MF.interrupt && l.longForm && !l.shared && l.op != Op::SJMP) {
+        if (l.table) {
+            // Try a table ending at its old end. Removing extra bytes
+            // before it only shortens backward displacements.
+            const auto &targets = l.table->srcs;
+            long next = pc - 2 * long(targets.size());
+            bool fits = true;
+            for (const Operand &o : targets) {
+                next += 2;
+                long disp = labels.at(o.value) - next;
+                if (disp < -128 || disp > 127) fits = false;
+            }
+            if (!fits) continue;
+            std::string t = MF.name + "$jt" + std::to_string(l.tableId);
+            l.text = "\tmov\tdptr,#" + t + "\n\trl\ta\n\tjmp\t@a+dptr\n" + t + ":\n";
+            for (const Operand &o : targets) l.text += "\tsjmp\t" + MF.name + "$" + std::to_string(o.value) + "\n";
+            l.size = 5 + 2 * int(targets.size());
+        } else if (!MF.interrupt && l.longForm && !l.shared && l.op != Op::SJMP) {
             // Jump straight to another branch's final jump. Pin that
             // jump so that it cannot itself become a short branch.
             for (auto it = jumps.lower_bound(end - 128); it != jumps.end() && it->first <= end + 127; ++it) {

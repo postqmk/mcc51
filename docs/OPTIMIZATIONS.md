@@ -260,7 +260,11 @@ either side. Each byte needed takes one `movc` instead of a shift loop
 Cases that share their upper bytes compare those once. The low byte is then
 either tested case by case with a running difference, or used in a jump
 table, whichever is estimated to be smaller (`tests/exec/switch.c`,
-`tests/exec/jumptable.c`).
+`tests/exec/jumptable.c`). When every case is within reach of its entry,
+the whole table uses two-byte `sjmp` instructions. Doubling the index then
+takes one `rl a`. A single distant case keeps the whole table in its
+original form, with either long jumps or addresses
+(`tests/exec/far-table.c`).
 
 ### Direct bit operations
 

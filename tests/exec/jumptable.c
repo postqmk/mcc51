@@ -1,12 +1,15 @@
-// Dense switches jump through tables: short ones with ljmp entries, long
-// ones with address entries. Covered: a nonzero low bound, holes that
-// reach the default, values below and above the range, a 16-bit switch
-// whose cases share an upper byte, a case target that takes a phi value,
-// and a default that cannot be reached. Every input is swept and folded
+// Dense switches use sjmp tables when every case is in reach. Without
+// relaxation, test both ljmp entries and address entries. Cases include
+// a nonzero low bound, holes that reach the default, values below and
+// above the range, a 16-bit switch whose cases share an upper byte,
+// a case target that takes a phi value and a default that cannot be
+// reached. Every input is swept and folded
 // into a checksum, alongside a few direct values.
 // RUN: rm -rf %t && mkdir -p %t
 // RUN: %run --keep %t %s | FileCheck %s
-// RUN: FileCheck %s --check-prefix=ASM < %t/u0_jumptable.asm
+// RUN: FileCheck %s --check-prefix=NEAR < %t/u0_jumptable.asm
+// RUN: %run --keep %t/full --link=--no-peephole %s | FileCheck %s
+// RUN: FileCheck %s --check-prefix=ASM < %t/full/u0_jumptable.asm
 // RUN: %run -O0 %s | FileCheck %s
 // RUN: %run-sdcc %s | FileCheck %s
 #include "sim.h"
@@ -22,6 +25,12 @@
 volatile uint8_t vsel;
 
 // Nine values from 3 to 12, one hole (8): ljmp entries.
+// NEAR-LABEL: _short_table:
+// NEAR: mov dptr,#_short_table$jt0
+// NEAR-NEXT: rl a
+// NEAR-NEXT: jmp @a+dptr
+// NEAR-NEXT: _short_table$jt0:
+// NEAR-COUNT-10: sjmp _short_table$
 // ASM-LABEL: _short_table:
 // ASM: mul ab
 // ASM: jmp @a+dptr
@@ -43,6 +52,12 @@ static NOINLINE uint8_t short_table(uint8_t v) {
 
 // Twenty values from 0x40 to 0x55 with holes at 0x45 and 0x50: address
 // entries.
+// NEAR-LABEL: _long_table:
+// NEAR: mov dptr,#_long_table$jt0
+// NEAR-NEXT: rl a
+// NEAR-NEXT: jmp @a+dptr
+// NEAR-NEXT: _long_table$jt0:
+// NEAR-COUNT-22: sjmp _long_table$
 // ASM-LABEL: _long_table:
 // ASM: movc a,@a+dptr
 // ASM: movc a,@a+dptr
@@ -75,6 +90,8 @@ static NOINLINE uint8_t long_table(uint8_t v) {
 }
 
 // A 16-bit switch whose cases all have upper byte 0x7e, plus one outlier.
+// NEAR-LABEL: _wide_table:
+// NEAR: jmp @a+dptr
 // ASM-LABEL: _wide_table:
 // ASM: jmp @a+dptr
 static NOINLINE uint8_t wide_table(uint16_t v) {
@@ -93,6 +110,8 @@ static NOINLINE uint8_t wide_table(uint16_t v) {
 }
 
 // Shared targets and a phi: r arrives with different values per edge.
+// NEAR-LABEL: _phi_table:
+// NEAR: jmp @a+dptr
 // ASM-LABEL: _phi_table:
 // ASM: jmp @a+dptr
 static NOINLINE uint8_t phi_table(uint8_t v, uint8_t w) {
@@ -111,6 +130,8 @@ static NOINLINE uint8_t phi_table(uint8_t v, uint8_t w) {
 }
 
 // The caller only passes 0..5, and the default is unreachable.
+// NEAR-LABEL: _covered:
+// NEAR: jmp @a+dptr
 // ASM-LABEL: _covered:
 // ASM: jmp @a+dptr
 static NOINLINE uint8_t covered(uint8_t v) {

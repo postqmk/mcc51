@@ -134,7 +134,9 @@ object the pointer refers to.
   (`tests/exec/outline-hints.c`). Counts from a simulator can replace the
   estimate ([PROFILE.md](PROFILE.md)).
 - Dense switches jump through a table in CODE that follows the dispatch
-  code (`tests/exec/jumptable.c`).
+  code (`tests/exec/jumptable.c`). Its entries are all of one kind:
+  `sjmp`, `ljmp` or addresses, depending on how far the cases are and how
+  many there are (`tests/exec/far-table.c`).
 - Static functions may take narrowed pointers: a generic pointer
   parameter or result whose every value comes from one space is passed in
   that space's representation (`tests/exec/narrow.c`).
