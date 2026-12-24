@@ -59,9 +59,11 @@ void checkPointerRanges(llvm::Module &M,
 // number of branches added.
 unsigned splitConditions(llvm::Function &F);
 
-// Multiplications by constants with at most this many set bits are
-// expanded into shifts and adds by the selector, not runtime calls.
-constexpr unsigned kSparseFactorBits = 3;
+// A product of more than 16 bits by a constant that takes at most this many
+// steps, shifts by one bit and additions, is expanded by the selector. A
+// step takes 3 bytes of code for each byte of the product. More steps are
+// longer than a call to the runtime with its arguments.
+constexpr unsigned kSparseFactorSteps = 4;
 bool isSparseFactor(const llvm::Value *V);
 
 // One bitcode module linked into the program, for the build stamp.

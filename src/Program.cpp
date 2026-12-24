@@ -484,7 +484,15 @@ bool Program::linkRuntime() {
 // narrowDivision) and multiplication wider than 16 bits.
 bool isSparseFactor(const Value *V) {
     auto *CI = dyn_cast<ConstantInt>(V);
-    return CI && CI->getValue().popcount() <= kSparseFactorBits;
+    if (!CI) return false;
+    // Whole bytes are moved, not shifted.
+    unsigned steps = 0, last = 0, terms = 0;
+    for (unsigned b = 0; b < CI->getBitWidth(); ++b)
+        if (CI->getValue()[b]) {
+            steps += (b - last) % 8 + (terms++ ? 1 : 0);
+            last = b;
+        }
+    return steps <= kSparseFactorSteps;
 }
 
 // A division or remainder whose operands fit in 8 bits, as one DIV AB:
