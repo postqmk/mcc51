@@ -4,6 +4,7 @@
 #include "AsmText.h"
 #include "CodeGen/Context.h"
 #include "CodeGen/Emit.h"
+#include "CodeGen/Frequency.h"
 #include "CodeGen/ISel.h"
 #include "CodeGen/Peephole.h"
 #include "CodeGen/Prepare.h"
@@ -14,11 +15,7 @@
 
 #include <regex>
 #include <sstream>
-#include <llvm/Analysis/BlockFrequencyInfo.h>
-#include <llvm/Analysis/BranchProbabilityInfo.h>
-#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/Constants.h>
-#include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Operator.h>
@@ -1607,58 +1604,10 @@ bool Backend::run() {
 
 } // namespace
 
-// How often the program accesses each of its objects, as LLVM estimates it
-// from loops and branches, carried from callers to callees. The unit is one
-// run of the program or handler that starts the calls; only the order means
+// How often the program accesses each of its objects; only the order means
 // anything.
 static std::map<std::string, double> accessFrequencies(Module &M) {
-    std::map<const BasicBlock *, double> block; // executions per call of its function
-    std::map<const llvm::Function *, std::vector<std::pair<const llvm::Function *, double>>> calls;
-    std::set<const llvm::Function *> called;
-    for (llvm::Function &F : M) {
-        if (F.isDeclaration()) continue;
-        DominatorTree DT(F);
-        LoopInfo LI(DT);
-        BranchProbabilityInfo BPI(F, LI);
-        BlockFrequencyInfo BFI(F, BPI, LI);
-        double entry = std::max(1.0, double(BFI.getEntryFreq().getFrequency()));
-        for (BasicBlock &BB : F) {
-            double freq = block[&BB] = double(BFI.getBlockFreq(&BB).getFrequency()) / entry;
-            for (Instruction &I : BB) {
-                auto *CB = dyn_cast<CallBase>(&I);
-                if (!CB || CB->isInlineAsm()) continue;
-                std::vector<llvm::Function *> targets;
-                if (llvm::Function *G = CB->getCalledFunction()) targets.push_back(G);
-                else targets = indirectTargets(M, CB->getFunctionType());
-                for (const llvm::Function *G : targets) {
-                    if (G->isDeclaration()) continue;
-                    calls[&F].push_back({G, freq / double(targets.size())});
-                    called.insert(G);
-                }
-            }
-        }
-    }
-    // Callers before callees. Pointers that share a function type can close
-    // a cycle that the program never runs; the call that does is left out.
-    std::vector<const llvm::Function *> order;
-    std::map<const llvm::Function *, int> state; // 1: being visited, 2: done
-    std::function<void(const llvm::Function *)> visit = [&](const llvm::Function *F) {
-        state[F] = 1;
-        for (auto &[G, freq] : calls[F]) {
-            if (state[G] == 1) freq = 0;
-            else if (state[G] == 0) visit(G);
-        }
-        state[F] = 2;
-        order.push_back(F);
-    };
-    std::map<const llvm::Function *, double> entries;
-    for (llvm::Function &F : M)
-        if (!F.isDeclaration() && !called.count(&F)) {
-            entries[&F] = 1;
-            visit(&F);
-        }
-    for (auto it = order.rbegin(); it != order.rend(); ++it)
-        for (auto &[G, freq] : calls[*it]) entries[G] += entries[*it] * freq;
+    const RunFrequencies runs = estimateFrequencies(M);
     std::map<std::string, double> result;
     for (GlobalVariable &GV : M.globals()) {
         double total = 0;
@@ -1666,7 +1615,7 @@ static std::map<std::string, double> accessFrequencies(Module &M) {
         while (!users.empty()) {
             const User *U = users.back();
             users.pop_back();
-            if (auto *I = dyn_cast<Instruction>(U)) total += entries[I->getFunction()] * block[I->getParent()];
+            if (auto *I = dyn_cast<Instruction>(U)) total += runs.of(*I->getParent());
             else if (isa<ConstantExpr>(U)) users.insert(users.end(), U->user_begin(), U->user_end());
         }
         result[GV.getName().str()] = total;

@@ -68,6 +68,7 @@ add_executable(mcc51
   src/CodeGen/Backend.cpp
   src/CodeGen/Context.cpp
   src/CodeGen/Emit.cpp
+  src/CodeGen/Frequency.cpp
   src/CodeGen/ISel.cpp
   src/CodeGen/Peephole.cpp
   src/CodeGen/Prepare.cpp
