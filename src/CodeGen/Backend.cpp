@@ -1613,6 +1613,7 @@ bool Backend::layout() {
             foldDeadCopies(fi.MF);
             useIncDec(fi.MF);
             useDjnz(fi.MF);
+            useBitJumps(fi.MF);
             compareInPlace(fi.MF);
             compareWithCjne(fi.MF);
             incDec16(fi.MF);

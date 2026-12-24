@@ -34,6 +34,11 @@ unsigned useIncDec(mir::Function &MF);
 // Run after useIncDec.
 unsigned useDjnz(mir::Function &MF);
 
+// "anl a,#k; jz L" with one bit set in k becomes "jnb acc.n,L", and
+// "mov c,bit; clr a; rlc a; jz L" becomes "jnb bit,L", when A and C are dead
+// afterwards; jnz gives jb.
+unsigned useBitJumps(mir::Function &MF);
+
 // "mov a,X; cjne a,#k,L" with X a register or @Ri becomes "cjne X,#k,L"
 // when A is dead afterwards on the fall-through path.
 unsigned compareInPlace(mir::Function &MF);

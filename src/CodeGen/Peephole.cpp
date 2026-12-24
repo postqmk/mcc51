@@ -7,6 +7,7 @@
 #include <set>
 #include <optional>
 #include <llvm/ADT/BitVector.h>
+#include <llvm/Support/MathExtras.h>
 
 #include <algorithm>
 #include <vector>
@@ -597,6 +598,9 @@ bool readsPhys(const Inst &I, Phys p) {
         case Op::MOVC: return true; // @a+dptr or @a+pc
         default: break;
         }
+        // A bit of A, by its address: mov c,acc.7 and jb acc.n.
+        for (const Operand *o : {&I.a, &I.b})
+            if (o->kind == Operand::Bit && (o->value & 0xf8) == 0xe0) return true;
         // MOV/MOVX sources such as @dptr do not read A; a write from A does.
         if (I.b.isReg(A) && !ro.bDef) return true;
     }
@@ -674,6 +678,38 @@ unsigned useIncDec(Function &MF) {
             insts[i] = N;
             insts.erase(insts.begin() + long(i) + (reload ? 2 : 1), insts.begin() + long(i) + 3);
             ++changed;
+        }
+    }
+    return changed;
+}
+
+unsigned useBitJumps(Function &MF) {
+    if (MF.naked) return 0;
+    unsigned changed = 0;
+    for (size_t b = 0; b < MF.blocks.size(); ++b) {
+        auto &insts = MF.blocks[b].insts;
+        // Replace count instructions from i, the last a jz or jnz.
+        auto replace = [&](size_t i, size_t count, const Operand &tested) {
+            const Inst &J = insts[i + count - 1];
+            Inst N(J.op == Op::JZ ? Op::JNB : Op::JB, tested, J.a);
+            N.src = J.src;
+            for (size_t k = i; k < i + count; ++k) N.uses |= insts[k].uses;
+            insts[i] = N;
+            insts.erase(insts.begin() + long(i) + 1, insts.begin() + long(i + count));
+            ++changed;
+        };
+        auto tests = [&](size_t i) { return i < insts.size() && (insts[i].op == Op::JZ || insts[i].op == Op::JNZ); };
+        for (size_t i = 0; i + 1 < insts.size(); ++i) {
+            const Inst &I = insts[i];
+            if (I.defs) continue;
+            if (I.op == Op::ANL && I.a.isReg(A) && I.b.kind == Operand::Imm && I.b.part != 2 && tests(i + 1) &&
+                llvm::isPowerOf2_32(unsigned(I.b.value & 0xff)) && deadAfter(MF, b, i + 1, A)) {
+                replace(i, 2, Operand::bitAddr(0xe0 + int(llvm::Log2_32(unsigned(I.b.value & 0xff)))));
+            } else if (I.op == Op::MOV && I.a.isReg(CY) && (I.b.kind == Operand::Bit || I.b.kind == Operand::BitSym) &&
+                       tests(i + 3) && insts[i + 1].op == Op::CLR && insts[i + 1].a.isReg(A) &&
+                       insts[i + 2].op == Op::RLC && deadAfter(MF, b, i + 3, A) && deadAfter(MF, b, i + 3, CY)) {
+                replace(i, 4, Operand(I.b));
+            }
         }
     }
     return changed;
