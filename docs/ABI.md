@@ -28,8 +28,8 @@ Clang 23 with `-triple avr` defines the C types (see `tests/frontend/types.c`):
 | functions | 1 | CODE | 16-bit code address |
 | `__xdata` | 20 | XRAM | 16-bit |
 | `__code` | 21 | CODE | 16-bit |
-| `__idata` | 22 | IRAM, indirect | 8-bit |
-| `__data` | 23 | IRAM below 0x80, direct | 8-bit |
+| `__idata` | 22 | IRAM, indirect | 16-bit, high byte unused |
+| `__data` | 23 | IRAM below 0x80, direct | 16-bit, high byte unused |
 | `__sfr` | 24 | SFR, needs `__at` | none |
 | `__sbit`, `__bit` | 25 | bit space, needs `__at` | none |
 | `__pdata` | 26 | rejected | none |
