@@ -36,6 +36,7 @@
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/IPO/Internalize.h>
 #include <llvm/Transforms/Scalar/InferAddressSpaces.h>
+#include <llvm/Transforms/Scalar/LoopUnrollPass.h>
 #include <llvm/Transforms/Scalar/SimpleLoopUnswitch.h>
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/LoopRotationUtils.h>
@@ -68,7 +69,8 @@ const char *const kFinalPipeline =
     "simplifycfg,instcombine<no-verify-fixpoint>,early-cse<memssa>),"
     "globalopt,globaldce,constmerge,"
     "function(loop(mcc51-unswitch-arrays),simplifycfg),"
-    "ipsccp<no-func-spec>,globalopt,deadargelim,globaldce";
+    "ipsccp<no-func-spec>,globalopt,deadargelim,globaldce,"
+    "function(loop(mcc51-peel-control),jump-threading,simplifycfg)";
 
 std::string where(const Instruction &I) {
     if (const DebugLoc &DL = I.getDebugLoc()) {
@@ -1127,9 +1129,28 @@ struct UnswitchArraysPass : PassInfoMixin<UnswitchArraysPass> {
     }
 };
 
+// Constant propagation can leave a search loop with no body, just
+// different initial and back-edge values feeding its tests. Let LLVM
+// peel those tests apart, then thread the now predictable branches.
+// Only peel a single block of boolean logic and PHIs.
+struct PeelControlPass : PassInfoMixin<PeelControlPass> {
+    PreservedAnalyses run(Loop &L, LoopAnalysisManager &AM, LoopStandardAnalysisResults &AR, LPMUpdater &U) {
+        if (L.getNumBlocks() != 1) return PreservedAnalyses::all();
+        for (auto &I : *L.getHeader()) {
+            if (isa<PHINode, CondBrInst>(I)) continue;
+            if (!I.getType()->isIntegerTy(1) || !I.isBitwiseLogicOp()) return PreservedAnalyses::all();
+        }
+        return LoopFullUnrollPass().run(L, AM, AR, U);
+    }
+};
+
 void registerTargetPasses(PassBuilder &PB) {
     PB.registerPipelineParsingCallback(
         [](StringRef name, LoopPassManager &LPM, ArrayRef<PassBuilder::PipelineElement>) {
+            if (name == "mcc51-peel-control") {
+                LPM.addPass(PeelControlPass());
+                return true;
+            }
             if (name != "mcc51-unswitch-arrays") return false;
             LPM.addPass(UnswitchArraysPass());
             return true;

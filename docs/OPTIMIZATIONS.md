@@ -26,6 +26,7 @@ generated code may rely on is in [ABI.md](ABI.md).
   - [Narrow loads](#narrow-loads)
   - [Accesses to table fields](#accesses-to-table-fields)
 - [Loops, copies and conditions](#loops-copies-and-conditions)
+  - [Loops reduced to tests](#loops-reduced-to-tests)
   - [Copy loops](#copy-loops)
   - [Counted loops](#counted-loops)
   - [Array scans](#array-scans)
@@ -75,8 +76,9 @@ generated code may rely on is in [ABI.md](ABI.md).
 LLVM cleans up the linked program first: constant propagation, common
 subexpressions, dead code and stores, loop-invariant code motion, unused
 arguments and results, and merging of equal constants. `kDefaultPipeline`
-and `kFinalPipeline` in `src/Program.cpp` list the passes. Loop unrolling
-and vectorization are absent, because they trade flash for speed.
+and `kFinalPipeline` in `src/Program.cpp` list the passes. The pipeline
+avoids general loop unrolling and vectorization because they trade
+flash for speed.
 
 After inlining and loop cleanup, another round of constant propagation
 across calls can find arguments that always have the same high bytes.
@@ -146,6 +148,15 @@ In `table[i].field`, the offset of the field is added to the address of the
 table at link time instead of at run time.
 
 ## Loops, copies and conditions
+
+### Loops reduced to tests
+
+After constants have propagated across calls, a search can be left with
+only a test and a choice between the initial and subsequent values.
+For a single block of PHIs and boolean logic, LLVM can separate the
+first pass and follow the now predictable branches. A one-element
+search then takes a single comparison. A loop with a load, store,
+call or inline assembly never qualifies (`tests/exec/peel-control.c`).
 
 ### Copy loops
 
