@@ -1615,8 +1615,12 @@ static std::map<std::string, double> accessFrequencies(Module &M) {
         while (!users.empty()) {
             const User *U = users.back();
             users.pop_back();
-            if (auto *I = dyn_cast<Instruction>(U)) total += runs.of(*I->getParent());
-            else if (isa<ConstantExpr>(U)) users.insert(users.end(), U->user_begin(), U->user_end());
+            if (auto *I = dyn_cast<Instruction>(U)) {
+                // Each byte takes an access of its own.
+                Type *T = isa<StoreInst>(I) ? cast<StoreInst>(I)->getValueOperand()->getType() : I->getType();
+                double bytes = isa<LoadInst, StoreInst>(I) ? double(M.getDataLayout().getTypeStoreSize(T)) : 1;
+                total += runs.of(*I->getParent()) * bytes;
+            } else if (isa<ConstantExpr>(U)) users.insert(users.end(), U->user_begin(), U->user_end());
         }
         result[GV.getName().str()] = total;
     }
