@@ -1171,10 +1171,54 @@ static void specializeAccesses(Module &M) {
     }
 }
 
+// Make a boolean of every byte that starts at 0, only ever holds 0 or 1 and
+// is only loaded and stored, so that the backend can keep it in a bit. The
+// optimizer does this unless the byte is volatile or is stored a computed
+// value. A volatile access stays one access, now to a bit.
+static void shrinkFlags(Module &M) {
+    const DataLayout &DL = M.getDataLayout();
+    Type *I1 = Type::getInt1Ty(M.getContext());
+    auto isFlag = [&](GlobalVariable &GV) {
+        if (!GV.getValueType()->isIntegerTy(8) || GV.getAddressSpace() != AS_XDATA || !GV.hasLocalLinkage() ||
+            GV.isConstant() || !GV.hasInitializer() || !GV.getInitializer()->isNullValue() || GV.hasSection() ||
+            GV.getMetadata(kMDAt) || GV.getMetadata(kAttrAsmRef))
+            return false;
+        GV.removeDeadConstantUsers();
+        return all_of(GV.uses(), [&](Use &U) {
+            if (auto *L = dyn_cast<LoadInst>(U.getUser())) return L->getType()->isIntegerTy(8);
+            auto *S = dyn_cast<StoreInst>(U.getUser());
+            return S && U.getOperandNo() == StoreInst::getPointerOperandIndex() &&
+                   S->getValueOperand()->getType()->isIntegerTy(8) &&
+                   computeKnownBits(S->getValueOperand(), DL, nullptr, S).countMinLeadingZeros() >= 7;
+        });
+    };
+    for (GlobalVariable &GV : make_early_inc_range(M.globals())) {
+        if (!isFlag(GV)) continue;
+        auto *N = new GlobalVariable(M, I1, false, GV.getLinkage(), ConstantInt::getFalse(I1), "", &GV,
+                                     GV.getThreadLocalMode(), GV.getAddressSpace());
+        N->copyAttributesFrom(&GV);
+        N->copyMetadata(&GV, 0);
+        for (User *U : make_early_inc_range(GV.users())) {
+            auto *I = cast<Instruction>(U);
+            IRBuilder<> B(I);
+            if (auto *L = dyn_cast<LoadInst>(I)) {
+                L->replaceAllUsesWith(B.CreateZExt(B.CreateLoad(I1, N, L->isVolatile()), L->getType()));
+            } else {
+                auto *S = cast<StoreInst>(I);
+                B.CreateStore(B.CreateTrunc(S->getValueOperand(), I1), N, S->isVolatile());
+            }
+            I->eraseFromParent();
+        }
+        N->takeName(&GV);
+        GV.eraseFromParent();
+    }
+}
+
 bool Program::finish(const std::string &pipeline) {
     if (!pipeline.empty()) return true;
     if (!runPasses(kFinalPipeline)) return false;
     specializeAccesses(*module_);
+    shrinkFlags(*module_);
     recognizeCopyLoops();
     // The last passes can form new operations too.
     if (lowerOps()) {

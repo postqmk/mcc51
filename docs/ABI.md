@@ -72,15 +72,16 @@ object the pointer refers to.
   stack depth does not fit below 0x100.
 - An ordinary (XRAM) object can move to direct RAM if every access is a
   load or store at a constant offset, so that it never escapes. A
-  boolean with a zero initializer goes to a free bit in 0x20–0x2F instead;
-  if there are more than fit, those with most accesses do
-  (`tests/exec/bits-full.c`).
+  boolean with a zero initializer, or any byte that starts at 0 and only
+  ever holds 0 or 1, goes to a free bit in 0x20–0x2F instead
+  (`tests/exec/flags.c`). If there are more than fit, those with most
+  accesses do (`tests/exec/bits-full.c`).
   Up to 8 bytes go to the objects accessed most often as the program runs,
   estimated from loops and calls (`tests/exec/promote-frequent.c`). The
   linker then tries layouts in order of accesses per byte in the code and
   keeps the largest set for which frames and the worst-case stack still fit
   (`tests/exec/promote.c`, `--no-promote-data`). Volatile objects qualify:
-  the access stays a single `mov`.
+  the access stays a single instruction.
 - XRAM starts at 0x0001. Address 0x0000 stays unused so that a null
   `__xdata` pointer never aliases an object. The areas are XSEG (zeroed),
   XISEG (initialized from XINIT) and XOVL (frame overlay). A link fails if
