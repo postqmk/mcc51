@@ -504,6 +504,28 @@ unsigned mergeTails(Function &MF, const std::function<int(const Inst &)> &size) 
     return merged;
 }
 
+static std::vector<llvm::BitVector> liveInputs(const Function &MF) {
+    unsigned n = livePlaces(MF);
+    // Live-in per block, to a fixed point.
+    std::vector<llvm::BitVector> liveIn(MF.blocks.size(), llvm::BitVector(n));
+    for (bool again = true; again;) {
+        again = false;
+        for (size_t b = MF.blocks.size(); b-- > 0;) {
+            llvm::BitVector live(n);
+            for (int s : MF.blocks[b].succs) live |= liveIn[size_t(s)];
+            const auto &insts = MF.blocks[b].insts;
+            for (size_t i = insts.size(); i-- > 0;) {
+                UseDef u = useDef(MF, insts[i]);
+                if (u.all) live.set();
+                live.reset(u.def);
+                live |= u.use;
+            }
+            if (live != liveIn[b]) liveIn[b] = live, again = true;
+        }
+    }
+    return liveIn;
+}
+
 unsigned foldDeadCopies(Function &MF) {
     if (MF.naked) return 0;
     for (const Block &B : MF.blocks)
@@ -513,23 +535,7 @@ unsigned foldDeadCopies(Function &MF) {
     unsigned changed = 0;
     for (int round = 0; round < 8; ++round) {
         computeCFG(MF);
-        // Live-in per block, to a fixed point.
-        std::vector<llvm::BitVector> liveIn(MF.blocks.size(), llvm::BitVector(n));
-        for (bool again = true; again;) {
-            again = false;
-            for (size_t b = MF.blocks.size(); b-- > 0;) {
-                llvm::BitVector live(n);
-                for (int s : MF.blocks[b].succs) live |= liveIn[size_t(s)];
-                const auto &insts = MF.blocks[b].insts;
-                for (size_t i = insts.size(); i-- > 0;) {
-                    UseDef u = useDef(MF, insts[i]);
-                    if (u.all) live.set();
-                    live.reset(u.def);
-                    live |= u.use;
-                }
-                if (live != liveIn[b]) liveIn[b] = live, again = true;
-            }
-        }
+        auto liveIn = liveInputs(MF);
         unsigned before = changed;
         for (size_t b = 0; b < MF.blocks.size(); ++b) {
             auto &insts = MF.blocks[b].insts;
@@ -708,6 +714,48 @@ bool deadAfter(const Function &MF, size_t b, size_t i, Phys p) {
 }
 
 } // namespace
+
+void shortenImmediates(Function &MF) {
+    if (MF.naked) return;
+    computeCFG(MF);
+    const unsigned n = livePlaces(MF);
+    auto liveIn = liveInputs(MF);
+    for (auto &B : MF.blocks) {
+        llvm::BitVector live(n);
+        for (int s : B.succs) live |= liveIn[size_t(s)];
+        auto &v = B.insts;
+        for (size_t i = v.size(); i-- > 0;) {
+            Inst &I = v[i];
+            // Each register or slot written from A saves one byte over an
+            // immediate. Loading A costs one for zero, two otherwise.
+            // Cross only other copies between compiler-owned locations.
+            if (I.op == Op::MOV && I.b.kind == Operand::Imm && !I.defs && !I.uses &&
+                liveIndex(MF, I.a) >= 0 && !live[n - 2]) {
+                size_t start = i;
+                int count = 1;
+                for (size_t k = i; k-- > 0;) {
+                    auto &M = v[k];
+                    if (M.op != Op::MOV || M.defs || M.uses || liveIndex(MF, M.a) < 0 ||
+                        (!M.b.isImm() && liveIndex(MF, M.b) < 0)) break;
+                    if (M.b == I.b) start = k, ++count;
+                }
+                if (count > (I.b.value ? 2 : 1)) {
+                    Operand imm = I.b;
+                    Inst load(Op::MOV, Operand::reg(A), imm);
+                    load.src = v[start].src;
+                    for (size_t k = start; k <= i; ++k)
+                        if (v[k].b == imm) v[k].b = Operand::reg(A);
+                    v.insert(v.begin() + long(start), load);
+                    ++i;
+                }
+            }
+            UseDef u = useDef(MF, v[i]);
+            if (u.all) live.set();
+            live.reset(u.def);
+            live |= u.use;
+        }
+    }
+}
 
 unsigned useIncDec(Function &MF) {
     if (MF.naked) return 0;

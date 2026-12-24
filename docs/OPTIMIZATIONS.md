@@ -316,6 +316,9 @@ fragments](#shared-fragments).
 
 - A move is dropped if its destination already holds the value. That includes
   `clr a` when A is already 0 (`tests/exec/zero-acc.c`).
+- When A is free, copies to registers or frame slots share a single load
+  of the same immediate. This saves flash from two copies of zero or
+  three of another byte (`tests/exec/immediates.c`).
 - A move to a register that is not read again is dropped. Two moves through
   such a register become one.
 - Arithmetic on discarded bytes goes away if neither A nor the carry it

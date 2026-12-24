@@ -30,6 +30,10 @@ unsigned foldDeadCopies(mir::Function &MF);
 // again: "inc X; mov a,X".
 unsigned useIncDec(mir::Function &MF);
 
+// Share repeated constants in runs of copies when A is dead.
+// Run after the other arithmetic folds.
+void shortenImmediates(mir::Function &MF);
+
 // "dec X; mov a,X; jnz L" with X a register or frame slot becomes
 // "djnz X,L" when A is dead afterwards, and so does "jz" over a jump to L.
 // Run after useIncDec.

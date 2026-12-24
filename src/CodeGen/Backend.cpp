@@ -1772,6 +1772,7 @@ bool Backend::layout() {
             combineDptrLoads(MF);
             trackDptr(MF);
             removeRedundantAccMoves(MF);
+            shortenImmediates(MF);
         }
         MF.clobbers = writtenRegisters(MF);
         return true;
