@@ -474,6 +474,16 @@ bool Backend::placeGlobals() {
         }
         C.globals[&GV] = p;
     }
+    // Bit memory has room for 128 booleans, less what absolute objects take.
+    // The ones with most accesses get it and the rest stay in XRAM.
+    size_t room = 0;
+    for (unsigned a = 0x20; a < 0x30; ++a) room += reserved[a] ? 0 : 8;
+    if (bitVars.size() > room) {
+        std::stable_sort(bitVars.begin(), bitVars.end(),
+                         [](auto *x, auto *y) { return x->getNumUses() > y->getNumUses(); });
+        for (size_t i = room; i < bitVars.size(); ++i) C.globals.at(bitVars[i]).kind = GlobalPlace::Xram;
+        bitVars.resize(room);
+    }
     // C names of each unit's absolute objects, for its inline assembly.
     if (NamedMDNode *units = M.getNamedMetadata(kMDUnits))
         for (MDNode *u : units->operands()) {

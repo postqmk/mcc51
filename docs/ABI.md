@@ -72,7 +72,9 @@ object the pointer refers to.
   stack depth does not fit below 0x100.
 - An ordinary (XRAM) object can move to direct RAM if every access is a
   load or store at a constant offset, so that it never escapes. A
-  boolean with a zero initializer goes to a free bit in 0x20–0x2F instead.
+  boolean with a zero initializer goes to a free bit in 0x20–0x2F instead;
+  if there are more than fit, those with most accesses do
+  (`tests/exec/bits-full.c`).
   Up to 8 bytes go to the objects accessed most often as the program runs,
   estimated from loops and calls (`tests/exec/promote-frequent.c`). The
   linker then tries layouts in order of accesses per byte in the code and
