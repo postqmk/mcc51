@@ -36,12 +36,20 @@ NOINLINE uint16_t shl16(uint16_t v) { return (uint16_t)(v << 1); }
 
 NOINLINE uint16_t keep(uint8_t v) { return (uint16_t)((uint8_t)(v << 1) * 256u + v); }
 
-// R7 is overwritten after A was loaded from it; A is reloaded first.
+// R7 is overwritten after A was loaded from it; A is reloaded first. Both
+// arguments are still needed, so the copy has to stay.
 // ASM-LABEL: _lost:
-// ASM: mov r7,0x06
+// ASM: jnz
+// ASM: mov r7,0x0{{[0-7]}}
 // ASM: mov a,r7
 // ASM-NEXT: add a,r7
 NOINLINE uint8_t lost(uint8_t v, uint8_t w) {
+    if (v == 0) v = w;
+    return (uint8_t)((uint8_t)(v << 1) ^ w);
+}
+
+// Here one register can hold both v and its next value.
+NOINLINE uint8_t next(uint8_t v, uint8_t w) {
     uint8_t t = v;
     v = (uint8_t)(w ^ 0x5a);
     return (uint8_t)((uint8_t)(v << 1) ^ t);
@@ -49,8 +57,8 @@ NOINLINE uint8_t lost(uint8_t v, uint8_t w) {
 
 // A is copied to a register, then doubled.
 // ASM-LABEL: _tora:
-// ASM: mov r6,a
-// ASM-NEXT: add a,r6
+// ASM: mov [[T:r[0-7]]],a
+// ASM-NEXT: add a,[[T]]
 NOINLINE uint16_t tora(uint8_t v, uint8_t w) {
     uint8_t a = (uint8_t)(v ^ w);
     return (uint16_t)((uint8_t)(a << 1) * 256u + a);
@@ -58,9 +66,9 @@ NOINLINE uint16_t tora(uint8_t v, uint8_t w) {
 
 // An unrelated register write between the copy and the add.
 // ASM-LABEL: _tora2:
-// ASM: mov r5,a
+// ASM: mov [[U:r[0-7]]],a
 // ASM-NEXT: mov r6,#0x00
-// ASM-NEXT: add a,r5
+// ASM-NEXT: add a,[[U]]
 NOINLINE uint16_t tora2(uint8_t v, uint8_t w) {
     uint8_t a = (uint8_t)(v + w);
     uint16_t r = (uint16_t)a << 1;
@@ -80,6 +88,7 @@ void main(void) {
         mix(dbl8(in8));
         mix(keep(in8));
         mix(lost(in8, in8b));
+        mix(next(in8, in8b));
         mix(tora(in8, in8b));
         mix(tora2(in8, in8b));
     }
@@ -89,6 +98,6 @@ void main(void) {
     }
     sim_hex16(sum);
     sim_putc('\n');
-    // CHECK: 441c
+    // CHECK: f41c
     sim_exit();
 }

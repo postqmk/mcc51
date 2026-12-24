@@ -1602,7 +1602,7 @@ bool Backend::layout() {
                 if (I.op == Op::LCALL && I.a.kind == Operand::Func)
                     if (auto it = bySym.find(I.a.sym); it != bySym.end() && done[it->second])
                         I.defs = funcs[it->second].MF.clobbers;
-        allocateRegisters(fi.MF);
+        allocateRegisters(fi.MF, opts.mergeCopies);
         if (std::string bad = verifyAllocation(fi.MF); !bad.empty()) {
             C.error("mcc51", "internal error: register allocation of '" + fi.F->getName().str() + "' " + bad);
             return false;
@@ -1892,9 +1892,10 @@ static void choosePromotions(Module &M, BackendOptions &opts, const Backend &pro
     opts.promote = std::set<std::string>(chosen.begin(), chosen.end());
 }
 
-// When the static frames do not fit in direct RAM, demote the function with
-// the largest frame on the calls that fill it, and try again, until they fit
-// or no function is left to demote. Its values that live across blocks go
+// When the static frames do not fit in direct RAM, leave copies unmerged
+// from then on: merging sometimes takes a frame byte more, and must not be
+// why a program does not fit. If that is not enough, demote the function with the largest frame on the calls that
+// fill it, and try again, until they fit or no function is left to demote. Its values that live across blocks go
 // to the XRAM frame: slower, but the program builds. Then choose the XDATA
 // objects for the direct RAM that is left. The first trial layout serves
 // both, so a program whose frames fit is laid out as before.
@@ -1907,12 +1908,18 @@ static void chooseLayout(Module &M, BackendOptions &opts) {
         Backend probe(*probeModule, trial);
         if (probe.layout()) {
             opts.demote = trial.demote;
+            opts.mergeCopies = trial.mergeCopies;
             if (promote) choosePromotions(M, opts, probe, *probeModule);
             return;
+        }
+        if (trial.mergeCopies) {
+            trial.mergeCopies = false;
+            continue;
         }
         std::string next = probe.demotionCandidate(trial.demote);
         if (next.empty()) {
             opts.demote = trial.demote; // the real run reports the closest layout
+            opts.mergeCopies = trial.mergeCopies;
             return;
         }
         trial.demote.insert(next);
@@ -1922,6 +1929,8 @@ static void chooseLayout(Module &M, BackendOptions &opts) {
 bool generateProgram(Module &M, const BackendOptions &givenOpts, BackendResult *result) {
     BackendOptions opts = givenOpts;
     chooseLayout(M, opts);
+    if (opts.verbose && givenOpts.mergeCopies && !opts.mergeCopies)
+        errs() << "mcc51: copies stay unmerged for lack of direct RAM\n";
     if (opts.verbose && !opts.demote.empty()) {
         errs() << "mcc51: XRAM frames for the values of";
         for (const std::string &n : opts.demote) errs() << " " << n;

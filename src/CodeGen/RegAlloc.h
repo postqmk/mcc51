@@ -14,7 +14,9 @@ Roles roles(const mir::Inst &I);
 
 // Rebuild successor/predecessor lists and loop depths from the instructions.
 void computeCFG(mir::Function &MF);
-void allocateRegisters(mir::Function &MF);
+// mergeCopies gives both ends of a copy one place wherever they allow it.
+// The copies go away, but the longer lives can need more frame bytes.
+void allocateRegisters(mir::Function &MF, bool mergeCopies = true);
 // Check, with liveness computed afresh, that no instruction overwrites the
 // register or frame byte of another live value. Run between allocation and
 // parallel-copy lowering. Returns a description of the first conflict.

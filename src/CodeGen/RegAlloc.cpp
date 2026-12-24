@@ -245,7 +245,7 @@ PhysMask writtenRegisters(const Function &MF) {
     return m;
 }
 
-void allocateRegisters(mir::Function &MF) {
+void allocateRegisters(mir::Function &MF, bool mergeCopies) {
     computeCFG(MF);
     int nv = MF.numVRegs;
     size_t nb = MF.blocks.size();
@@ -261,6 +261,11 @@ void allocateRegisters(mir::Function &MF) {
     std::vector<std::vector<int>> hintV(nv);
     std::vector<PhysMask> hintP(nv, 0);
     std::vector<unsigned> occ(nv, 0);
+    struct Copy {
+        double weight;
+        int dst, src;
+    };
+    std::vector<Copy> copies;
     for (size_t b = 0; b < nb; ++b) {
         double w = 1;
         for (unsigned d = 0; d < MF.blocks[b].loopDepth && d < 4; ++d) w *= 8;
@@ -298,7 +303,10 @@ void allocateRegisters(mir::Function &MF) {
             if (I.op == Op::PCOPY) {
                 for (size_t i = 0; i < I.dsts.size(); ++i) {
                     const Operand &d = I.dsts[i], &s = I.srcs[i];
-                    if (d.isVReg() && s.isVReg()) hintV[d.value].push_back(s.value), hintV[s.value].push_back(d.value);
+                    if (d.isVReg() && s.isVReg()) {
+                        hintV[d.value].push_back(s.value), hintV[s.value].push_back(d.value);
+                        copies.push_back({w, d.value, s.value});
+                    }
                     if (d.isVReg() && s.kind == Operand::Reg && s.value <= R7) hintP[d.value] |= bit(Phys(s.value));
                     if (s.isVReg() && d.kind == Operand::Reg && d.value <= R7) hintP[s.value] |= bit(Phys(d.value));
                 }
@@ -310,6 +318,38 @@ void allocateRegisters(mir::Function &MF) {
             });
         }
     }
+    // Give the two ends of a copy one place if they are never live with
+    // different values at once, the copies that run most first. Hints alone
+    // often come too late: a loop counter and its next value each take the
+    // register that is free when their turn comes. Merging whenever possible
+    // measured better than only where the result surely gets a register: on
+    // the RK87 images it saves about four times as many bytes.
+    std::vector<int> merged(nv);
+    for (int v = 0; v < nv; ++v) merged[v] = v;
+    auto placeOf = [&](int v) {
+        while (merged[v] != v) v = merged[v];
+        return v;
+    };
+    if (mergeCopies) {
+        std::stable_sort(copies.begin(), copies.end(), [](const Copy &x, const Copy &y) { return x.weight > y.weight; });
+        for (const Copy &c : copies) {
+            int a = placeOf(c.dst), b = placeOf(c.src);
+            if (a == b || adj[a].test(b)) continue;
+            merged[b] = a;
+            for (int u : adj[b].set_bits()) adj[u].reset(b), adj[u].set(a), adj[a].set(u);
+            adj[b].reset();
+            forbid[a] |= forbid[b];
+            hintP[a] |= hintP[b];
+            weight[a] += weight[b];
+            occ[a] += occ[b];
+            hintV[a].insert(hintV[a].end(), hintV[b].begin(), hintV[b].end());
+            hintV[b].clear();
+        }
+        for (int v = 0; v < nv; ++v) {
+            for (int &h : hintV[v]) h = placeOf(h);
+            hintV[v].erase(std::remove(hintV[v].begin(), hintV[v].end(), v), hintV[v].end());
+        }
+    }
     // Greedy coloring, heaviest first.
     std::vector<int> order(nv);
     for (int i = 0; i < nv; ++i) order[i] = i;
@@ -317,6 +357,7 @@ void allocateRegisters(mir::Function &MF) {
     static const Phys prefer[] = {R7, R6, R5, R4, R3, R2, R1, R0};
     unsigned slots = 0;
     for (int v : order) {
+        if (merged[v] != v) continue;
         PhysMask taken = forbid[v];
         std::vector<bool> slotTaken;
         for (int u : adj[v].set_bits()) {
@@ -364,13 +405,13 @@ void allocateRegisters(mir::Function &MF) {
     // costs about one. Moving when the copies are at least as many as the
     // other accesses measured best (62 B on Sink87G wireless).
     for (int v = 0; v < nv; ++v) {
-        if (MF.locs[v].kind != Loc::Reg || hintV[v].empty()) continue;
-        llvm::SmallDenseMap<int, unsigned> copies;
+        if (merged[v] != v || MF.locs[v].kind != Loc::Reg || hintV[v].empty()) continue;
+        llvm::SmallDenseMap<int, unsigned> inSlots;
         for (int h : hintV[v])
-            if (MF.locs[h].kind == Loc::Slot) ++copies[h];
+            if (MF.locs[h].kind == Loc::Slot) ++inSlots[h];
         int best = -1;
         unsigned bestK = 0;
-        for (auto [h, k] : copies) {
+        for (auto [h, k] : inSlots) {
             unsigned s = MF.locs[h].index;
             bool free = true;
             for (int u : adj[v].set_bits())
@@ -382,6 +423,7 @@ void allocateRegisters(mir::Function &MF) {
         if (bestK < other) continue;
         MF.locs[v] = MF.locs[best];
     }
+    for (int v = 0; v < nv; ++v) MF.locs[v] = MF.locs[placeOf(v)];
     MF.numSlots = slots;
 }
 

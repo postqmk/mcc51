@@ -33,6 +33,9 @@ struct BackendOptions {
     // takes every function that way, for tests.
     std::set<std::string> demote;
     bool demoteAll = false;
+    // Merge the ends of copies in register allocation. Turned off
+    // when the static frames do not fit in direct RAM with it.
+    bool mergeCopies = true;
     bool quiet = false;            // trial runs: count errors without printing
     const CpuProfile *cpu = &kCpuProfiles[0];
     const Sources *sources = nullptr; // for hot, cold and no_outline

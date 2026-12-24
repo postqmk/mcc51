@@ -2,5 +2,7 @@ Check that the allocation verifier notices a value placed in a register
 that still holds something else: with the allocator blind to registers in
 use, the build must stop with a diagnostic, not emit wrong code.
 
-RUN: not env MCC51_FAULT=regalloc %run %S/idata.c 2>&1 | FileCheck %s
+RUN: %run %S/Inputs/regalloc-fault.c | FileCheck %s --check-prefix=GOOD
+GOOD: cd
+RUN: not env MCC51_FAULT=regalloc %run %S/Inputs/regalloc-fault.c 2>&1 | FileCheck %s
 CHECK: internal error: register allocation of {{.*}} puts two live values in r0
