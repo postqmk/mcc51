@@ -38,10 +38,14 @@ NOINLINE uint8_t previous(uint8_t v) { return (uint8_t)(v - 1); }
 // ASM: addc a,#0x00
 NOINLINE uint16_t carry(uint8_t v) { return v + 1u; }
 
+// Exercise the R7 form above and its indirect entry on the same inputs.
+static uint8_t (*volatile via_pointer)(uint8_t) = previous;
+
 void main(void) {
     for (uint8_t i = 0; i < 3; ++i) {
         input = i == 2 ? 255 : i;
         sim_hex32(splat(input));
+        if (via_pointer(input) != previous(input)) sim_exit();
         sim_hex8(previous(input));
         sim_hex16(carry(input));
         sim_putc('\n');

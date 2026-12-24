@@ -26,15 +26,15 @@ const uint8_t full[256] = {E64(0), E64(64), E64(128), E64(192)};
 const uint8_t large[320] = {E64(0), E64(64), E64(128), E64(192), E64(256)};
 
 // ASM-LABEL: _by_byte:
+// ASM-NOT: mov a,r7
 // ASM: mov dptr,#_small
-// ASM-NEXT: mov a,r7
 // ASM-NEXT: movc a,@a+dptr
 NOINLINE uint8_t by_byte(uint8_t i) { return small[i]; }
 
 // The byte index may reach past 256.
 // ASM-LABEL: _far:
+// ASM-NOT: mov a,r7
 // ASM: mov dptr,#(_large + 0x0040)
-// ASM-NEXT: mov a,r7
 // ASM-NEXT: movc a,@a+dptr
 NOINLINE uint8_t far(uint8_t i) { return large[i + 64]; }
 

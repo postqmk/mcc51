@@ -1730,6 +1730,25 @@ std::string Backend::demotionCandidate(const std::set<std::string> &done) const 
 bool Backend::layout() {
     if (!prepareForCodeGen(M, opts.demote, opts.demoteAll)) return false;
     if (!placeGlobals()) return false;
+    // A one-byte argument often comes straight from a load or arithmetic
+    // in A. Keep the public convention for any possible indirect or asm
+    // entry, and for both sides of a possible interrupt clone merger.
+    if (opts.peephole) {
+        for (auto &F : M) {
+            if (F.isDeclaration() || !F.hasLocalLinkage() || F.hasFnAttribute(Attribute::Naked) ||
+                F.hasFnAttribute(kAttrAsmRef) || F.hasFnAttribute(kAttrInterrupt) ||
+                F.hasFnAttribute(kAttrCloneOf) || F.arg_size() != 1 || C.byteSize(F.getArg(0)->getType()) != 1)
+                continue;
+            if (all_of(F.uses(), [&](const Use &U) {
+                    auto *call = dyn_cast<CallInst>(U.getUser());
+                    return call && call->isCallee(&U) && call->getCalledFunction() == &F;
+                }))
+                C.accArg.insert(&F);
+        }
+        for (auto &F : M)
+            if (F.hasFnAttribute(kAttrCloneOf))
+                C.accArg.erase(M.getFunction(F.getFnAttribute(kAttrCloneOf).getValueAsString()));
+    }
     if (!selectAll()) return false;
     // Fixed locals follow the allocas in their function's XRAM frame.
     for (GlobalVariable &GV : M.globals())

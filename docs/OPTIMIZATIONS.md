@@ -313,6 +313,12 @@ On equal size, changing fewer registers wins (`tests/exec/acc-reuse.c`).
 
 ### Registers kept across calls
 
+A private function taking just one byte can take it in A. A caller
+that has just loaded it with `movx` or computed it in A can call
+immediately. A callee that tests it can branch immediately too.
+Taking the address or naming the function from assembly keeps the
+R7 convention (`tests/exec/acc-arg.c`).
+
 Functions are compiled before their callers. A caller therefore knows which
 registers a call really changes and keeps values in the others
 (`tests/exec/call-masks.c`).

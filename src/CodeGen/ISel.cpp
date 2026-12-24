@@ -420,7 +420,7 @@ bool Selector::run() {
                     }
                     if (Arg.use_empty()) continue;
                     I.dsts.push_back(dst(&Arg, b));
-                    I.srcs.push_back(Operand::reg(kArgRegs[k]));
+                    I.srcs.push_back(Operand::reg(C.argumentReg(&F, k)));
                 }
             }
             if (!I.dsts.empty()) MF.blocks[cur_].insts.push_back(std::move(I));
@@ -2264,7 +2264,7 @@ void Selector::selectCall(CallInst &I) {
                 }
                 continue;
             }
-            Phys r = naked ? kNakedArgRegs[k] : kArgRegs[k];
+            Phys r = naked ? kNakedArgRegs[k] : C.argumentReg(callee, k);
             P.dsts.push_back(Operand::reg(r));
             P.srcs.push_back(byteOf(arg, b));
             argRegs |= bit(r);

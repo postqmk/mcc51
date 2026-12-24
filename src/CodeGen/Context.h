@@ -48,6 +48,10 @@ public:
     std::string asmName(const llvm::GlobalValue &GV) const;
 
     std::map<const llvm::GlobalVariable *, GlobalPlace> globals;
+    std::set<const llvm::Function *> accArg;
+    mir::Phys argumentReg(const llvm::Function *F, unsigned byte) const {
+        return accArg.count(F) ? mir::A : mir::kArgRegs[byte];
+    }
     int funcSym(const llvm::Function *F) { return intern(asmName(*F)); }
 
     // Runtime helpers used by generated code (emitted into the program module).

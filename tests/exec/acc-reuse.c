@@ -86,10 +86,14 @@ static void mix(uint16_t v) { sum = (uint16_t)((sum << 3 | sum >> 13) ^ v); }
 static const uint16_t edges[] = {0x0000, 0x0001, 0x007f, 0x0080, 0x00ff, 0x0100,
                                  0x7fff, 0x8000, 0x80ff, 0xff00, 0xfffe, 0xffff};
 
+// Exercise the R7 form above and its indirect entry on the same inputs.
+static uint8_t (*volatile via_pointer)(uint8_t) = dbl8;
+
 void main(void) {
     for (uint16_t i = 0; i < 256; ++i) {
         in8 = (uint8_t)i;
         in8b = (uint8_t)(i * 37 + 11);
+        if (via_pointer(in8) != dbl8(in8)) sim_exit();
         mix(dbl8(in8));
         mix(keep(in8));
         mix(lost(in8, in8b));

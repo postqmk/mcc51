@@ -97,6 +97,10 @@ object the pointer refers to.
 - Arguments are split into bytes in order, each value low byte first. The
   bytes go to R7, R6, …, R0. Bytes beyond the eighth go to the callee's
   overflow block `__oa<name>` in IRAM, where byte 8 sits at offset 0.
+- With peepholes enabled, an internal function taking a single byte may
+  receive it in A. All uses must be direct C calls. Functions named by
+  assembly, interrupt handlers, naked functions and functions cloned for
+  interrupts keep their usual convention (`tests/exec/acc-arg.c`).
 - Results of up to 8 bytes come back the same way, starting at R7. A 16-bit
   result is R7 (low) and R6 (high). Larger aggregates are returned through
   a hidden first pointer argument, as Clang's AVR lowering decides.
