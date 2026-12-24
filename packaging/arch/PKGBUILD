@@ -1,7 +1,7 @@
 # Builds mcc51 from the source tree this file is in:
 #   cd packaging/arch && makepkg -si
 pkgname=mcc51
-pkgver=0.1.3
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='LLVM-based C compiler for the 8051 with whole-program optimization'
 arch=(x86_64)
