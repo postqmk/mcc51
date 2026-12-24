@@ -78,6 +78,12 @@ arguments and results, and merging of equal constants. `kDefaultPipeline`
 and `kFinalPipeline` in `src/Program.cpp` list the passes. Loop unrolling
 and vectorization are absent, because they trade flash for speed.
 
+After inlining and loop cleanup, another round of constant propagation
+across calls can find arguments that always have the same high bytes.
+For example, the 64-bit division in `tests/exec/frames-xram.c` fits in
+direct RAM when the divisor always fits in one byte. The pass runs with
+function specialization disabled to avoid duplicating callees.
+
 ### Unused code and data
 
 Everything that `main`, an interrupt handler or inline assembly does not

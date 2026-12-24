@@ -1,9 +1,16 @@
-// 64-bit division in main and in a timer handler. Each context needs about
-// 69 bytes of static frames, so together they do not fit in direct RAM.
-// The values of the largest frame move to the XRAM frame, and the program
-// builds and runs. The handler's work does not depend on its timing.
+// 64-bit division in main and in a timer handler. When the divisor's
+// high bytes are known to be zero, both contexts fit in direct RAM.
+// Hide those zeros behind a volatile load to force XRAM frames again.
+// Both versions must compute the same results, regardless of ISR timing.
 // RUN: %run %s | FileCheck %s
 // RUN: %run -O0 %s | FileCheck %s
+// RUN: echo '#define NARROW' > %t.c
+// RUN: cat %s >> %t.c
+// RUN: %run %t.c | FileCheck %s
+// RUN: %mcc51 -c -I %S %t.c -o %t.narrow.bc
+// RUN: %mcc51 link -v %t.narrow.bc -o %t.narrow.hex 2>&1 | FileCheck %s --check-prefix=FIT
+// FIT-NOT: XRAM frames for the values
+// FIT: frames {{.*}}xovl 0
 // RUN: %mcc51 -c -I %S %s -o %t.bc
 // RUN: %mcc51 link -v %t.bc -o %t.hex 2>&1 | FileCheck %s --check-prefix=LAYOUT
 // LAYOUT: XRAM frames for the values of {{.*}}__mcc51_udiv64
@@ -15,8 +22,15 @@ __sbit __at(0x8c) TR0;
 __sbit __at(0xa9) ET0;
 __sbit __at(0xaf) EA;
 
+#ifdef NARROW
+#define DIVISOR_HIGH 0
+#else
+volatile uint64_t divisor_high;
+#define DIVISOR_HIGH divisor_high
+#endif
+
 static uint64_t step(uint64_t x, uint8_t k) {
-    return (x * 0x100000001b3ULL) ^ (x / (uint8_t)(k | 1)) ^ (x % (uint8_t)((uint8_t)(k + 7) | 1));
+    return (x * 0x100000001b3ULL) ^ (x / (DIVISOR_HIGH | (uint8_t)(k | 1))) ^ (x % (uint8_t)((uint8_t)(k + 7) | 1));
 }
 
 volatile uint64_t isr_acc = 0x0123456789abcdefULL;

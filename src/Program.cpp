@@ -67,7 +67,8 @@ const char *const kFinalPipeline =
     "function(mcc51-narrow-loads,jump-threading,correlated-propagation,simplifycfg,sink,"
     "simplifycfg,instcombine<no-verify-fixpoint>,early-cse<memssa>),"
     "globalopt,globaldce,constmerge,"
-    "function(loop(mcc51-unswitch-arrays),simplifycfg)";
+    "function(loop(mcc51-unswitch-arrays),simplifycfg),"
+    "ipsccp<no-func-spec>,globalopt,deadargelim,globaldce";
 
 std::string where(const Instruction &I) {
     if (const DebugLoc &DL = I.getDebugLoc()) {
