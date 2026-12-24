@@ -50,7 +50,7 @@ namespace mcc51 {
 // Explicit pipeline. Every addition must be measured on the 8051 (PLAN M2).
 const char *const kDefaultPipeline =
     "globaldce,"
-    "function(sroa<modify-cfg>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),"
+    "function(lower-expect,sroa<modify-cfg>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),"
     "mcc51-runtime-copies,ipsccp,globalopt,deadargelim,mcc51-specialize-globals,"
     "cgscc(inline,function-attrs,function(sroa<modify-cfg>,early-cse<memssa>,"
     "instcombine<no-verify-fixpoint>,mcc51-infer-address-spaces,simplifycfg,reassociate,"

@@ -58,7 +58,8 @@ unsigned splitConditions(Function &F) {
         BasicBlock *next = BasicBlock::Create(F.getContext(), BB->getName() + ".term", &F, BB->getNextNode());
         IRBuilder<> B(next);
         B.SetCurrentDebugLocation(br->getDebugLoc());
-        B.CreateCondBr(second, yes, no);
+        // Hints about the whole condition hold for each term.
+        B.CreateCondBr(second, yes, no)->copyMetadata(*br, LLVMContext::MD_prof);
         for (PHINode &P : decided->phis()) P.addIncoming(P.getIncomingValueForBlock(BB), next);
         for (PHINode &P : open->phis()) P.replaceIncomingBlockWith(BB, next);
         br->setCondition(first);

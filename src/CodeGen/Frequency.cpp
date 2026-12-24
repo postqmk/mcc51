@@ -11,6 +11,7 @@
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/ProfDataUtils.h>
 
 #include <algorithm>
 #include <functional>
@@ -24,10 +25,12 @@ namespace mcc51 {
 
 namespace {
 
-// A guard in a loop, the block it leads to, and how often it does.
+// A guard, the block it seldom leads to, and how often it does: a search in
+// a loop, or a branch that __builtin_expect calls unlikely.
 struct Search {
     const BasicBlock *guard, *hit;
     double chance;
+    bool hinted = false;
 };
 
 // LLVM gives a loop about 32 rounds and most branches even odds. Three
@@ -61,14 +64,15 @@ std::vector<Search> refineProbabilities(Function &F, DominatorTree &DT, LoopInfo
         if (T->getNumSuccessors() != 2 || T->getSuccessor(0) == T->getSuccessor(1)) return nullptr;
         return T->getSuccessor(0) == Out ? T->getSuccessor(1) : T->getSuccessor(1) == Out ? T->getSuccessor(0) : nullptr;
     };
+    auto hinted = [](BasicBlock &BB) { return hasBranchWeightMD(*BB.getTerminator()); };
     auto nextTerm = [&](BasicBlock &BB, const BasicBlock *Out) -> BasicBlock * {
         BasicBlock *N = other(BB, Out);
-        return N && N->getSinglePredecessor() == &BB && other(*N, Out) && LI.getLoopFor(N) == LI.getLoopFor(&BB)
+        return N && !hinted(*N) && N->getSinglePredecessor() == &BB && other(*N, Out) && LI.getLoopFor(N) == LI.getLoopFor(&BB)
                    ? N : nullptr;
     };
     for (BasicBlock &BB : F)
         for (BasicBlock *Out : successors(&BB)) {
-            if (!other(BB, Out)) continue;
+            if (!other(BB, Out) || hinted(BB)) continue;
             BasicBlock *P = BB.getSinglePredecessor();
             if (P && nextTerm(*P, Out) == &BB) continue; // not the first term
             std::vector<BasicBlock *> terms{&BB};
@@ -79,6 +83,12 @@ std::vector<Search> refineProbabilities(Function &F, DominatorTree &DT, LoopInfo
     for (BasicBlock &BB : F) {
         Loop *L = LI.getLoopFor(&BB);
         auto *T = BB.getTerminator();
+        uint64_t yes, no;
+        if (extractBranchWeights(*T, yes, no) && yes + no) {
+            bool first = yes < no;
+            searches.push_back({&BB, T->getSuccessor(first ? 0 : 1), double(std::min(yes, no)) / double(yes + no), true});
+            continue;
+        }
         if (!L || T->getNumSuccessors() != 2 || !other(BB, T->getSuccessor(0))) continue;
         BasicBlock *S0 = T->getSuccessor(0), *S1 = T->getSuccessor(1);
         unsigned rounds = SE.getSmallConstantTripCount(L);
@@ -100,7 +110,7 @@ std::vector<Search> refineProbabilities(Function &F, DominatorTree &DT, LoopInfo
 // A branch without anything known about it is a guess, and a dozen in a row
 // make what follows look as if it hardly ever ran. For a loop its rounds
 // multiply that error. So take no loop to be entered less than kLeast as often
-// as the loop or function around it runs, unless a search leads there.
+// as the loop or function around it runs, unless a search or hint leads there.
 std::map<const BasicBlock *, double> blockFrequencies(Function &F, DominatorTree &DT, LoopInfo &LI,
                                                       BlockFrequencyInfo &BFI, const std::vector<Search> &searches) {
     constexpr double kLeast = 1.0 / 8;
@@ -121,7 +131,7 @@ std::map<const BasicBlock *, double> blockFrequencies(Function &F, DominatorTree
         const Loop *around = L->getParentLoop();
         double least = kLeast * out[around ? around->getHeader() : &F.getEntryBlock()];
         for (const Search &s : searches)
-            if (around && around->contains(s.guard) && DT.dominates(BasicBlockEdge(s.guard, s.hit), BB)) least *= s.chance;
+            if ((around ? around->contains(s.guard) : s.hinted) && DT.dominates(BasicBlockEdge(s.guard, s.hit), BB)) least *= s.chance;
         out[BB] = std::max(out[before], least) * raw(BB) / raw(before);
     }
     return out;

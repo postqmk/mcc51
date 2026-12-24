@@ -116,6 +116,8 @@ object the pointer refers to.
   accesses to SFRs other than ACC, B and DPTR are never moved
   (`tests/exec/outline-excluded.c`). Code that runs often stays in place
   unless sharing it saves much (`tests/exec/outline-hot.c`).
+  `__builtin_expect` and `__builtin_expect_with_probability` say how often
+  a branch goes which way (`tests/exec/outline-hints.c`).
 - Dense switches jump through a table in CODE that follows the dispatch
   code (`tests/exec/jumptable.c`).
 - Static functions may take narrowed pointers: a generic pointer
