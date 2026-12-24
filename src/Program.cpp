@@ -1138,9 +1138,35 @@ bool Program::optimize(const std::string &pipeline) {
     return runPasses(pipeline.empty() ? kDefaultPipeline : pipeline);
 }
 
+// Give loads and stores through a generic pointer the space it is known to
+// come from, and drop conversions to generic and back. Address space
+// inference has done this except for volatile accesses, which it skips.
+static void specializeAccesses(Module &M) {
+    for (Function &F : M) {
+        SmallVector<WeakTrackingVH, 16> dead;
+        for (Instruction &I : make_early_inc_range(instructions(F))) {
+            if (auto *C = dyn_cast<AddrSpaceCastInst>(&I)) {
+                Value *P = C->getPointerOperand();
+                if (C->getSrcAddressSpace() != AS_GENERIC || originSpace(P) != int(C->getDestAddressSpace())) continue;
+                C->replaceAllUsesWith(inSpace(P, C->getDestAddressSpace(), C));
+                dead.push_back(C);
+            } else if (Value *P = getLoadStorePointerOperand(&I)) {
+                int space = P->getType()->getPointerAddressSpace() == AS_GENERIC ? originSpace(P) : kNoSpace;
+                if (space < 0) continue;
+                // Only the address: a store may also store that pointer.
+                unsigned op = isa<LoadInst>(I) ? LoadInst::getPointerOperandIndex() : StoreInst::getPointerOperandIndex();
+                I.setOperand(op, inSpace(P, unsigned(space), &I));
+                dead.push_back(P);
+            }
+        }
+        RecursivelyDeleteTriviallyDeadInstructionsPermissive(dead);
+    }
+}
+
 bool Program::finish(const std::string &pipeline) {
     if (!pipeline.empty()) return true;
     if (!runPasses(kFinalPipeline)) return false;
+    specializeAccesses(*module_);
     recognizeCopyLoops();
     // The last passes can form new operations too.
     if (lowerOps()) {

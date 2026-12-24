@@ -907,6 +907,18 @@ static bool testedWhole(const TruncInst &I) {
     });
 }
 
+// The address of an object or arithmetic inside it, which is never null.
+// LLVM knows this for address space 0 only. An __at object may be at 0.
+static bool pointsIntoObject(const Value *V) {
+    for (;;) {
+        if (auto *G = dyn_cast<GEPOperator>(V); G && G->isInBounds()) V = G->getPointerOperand();
+        else if (auto *C = dyn_cast<AddrSpaceCastOperator>(V)) V = C->getPointerOperand();
+        else break;
+    }
+    auto *GV = dyn_cast<GlobalVariable>(V);
+    return isa<AllocaInst>(V) || (GV && !GV->hasExternalWeakLinkage() && !GV->getMetadata(kMDAt));
+}
+
 void Selector::selectCast(CastInst &I) {
     unsigned n = sizeOf(&I);
     Value *x = I.getOperand(0);
@@ -955,7 +967,7 @@ void Selector::selectCast(CastInst &I) {
         }
         if (adjust == 0) {
             copy(dst(&I, 1), byteOf(x, 1));
-        } else if (isKnownNonZero(x, SimplifyQuery(DL, &I))) {
+        } else if (pointsIntoObject(x) || isKnownNonZero(x, SimplifyQuery(DL, &I))) {
             toA(x, 1);
             emit(Op::ADD, Operand::reg(A), Operand::imm(adjust));
             fromA(dst(&I, 1));
