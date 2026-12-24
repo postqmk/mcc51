@@ -526,6 +526,19 @@ static std::vector<llvm::BitVector> liveInputs(const Function &MF) {
     return liveIn;
 }
 
+PhysMask inputRegisters(Function &MF) {
+    if (MF.naked || MF.blocks.empty()) return kAllPhys;
+    for (const Block &B : MF.blocks)
+        for (const Inst &I : B.insts)
+            if (I.op == Op::JMP || I.op == Op::PCOPY || I.op == Op::ASM) return kAllPhys;
+    computeCFG(MF);
+    auto live = liveInputs(MF);
+    PhysMask mask = kAllPhys & ~kAllR;
+    for (unsigned r = 0; r <= R7; ++r)
+        if (live.front()[r]) mask |= bit(Phys(r));
+    return mask;
+}
+
 unsigned foldDeadCopies(Function &MF) {
     if (MF.naked) return 0;
     for (const Block &B : MF.blocks)

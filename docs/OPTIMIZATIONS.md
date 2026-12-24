@@ -321,7 +321,11 @@ R7 convention (`tests/exec/acc-arg.c`).
 
 Functions are compiled before their callers. A caller therefore knows which
 registers a call really changes and keeps values in the others
-(`tests/exec/call-masks.c`).
+(`tests/exec/call-masks.c`). It can also skip preparing an argument
+register whose incoming value the callee never reads. The analysis
+follows branches and calls, including a byte passed straight back as
+part of the result. Unused bytes of a volatile argument are still read
+(`tests/exec/call-inputs.c`).
 
 ### Tail calls
 

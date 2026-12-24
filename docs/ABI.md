@@ -97,6 +97,9 @@ object the pointer refers to.
 - Arguments are split into bytes in order, each value low byte first. The
   bytes go to R7, R6, …, R0. Bytes beyond the eighth go to the callee's
   overflow block `__oa<name>` in IRAM, where byte 8 sits at offset 0.
+- Direct calls may omit setup of individual R0–R7 bytes that the actual
+  callee never reads before overwriting or returning. Other bytes keep
+  their positions. Indirect calls still prepare all argument registers.
 - With peepholes enabled, an internal function taking a single byte may
   receive it in A. All uses must be direct C calls. Functions named by
   assembly, interrupt handlers, naked functions and functions cloned for

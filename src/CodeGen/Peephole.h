@@ -15,6 +15,10 @@ namespace mcc51 {
 enum class AccMode { Remove, Reuse };
 unsigned removeRedundantAccMoves(mir::Function &MF, AccMode mode = AccMode::Remove);
 
+// All registers except those R0-R7 dead on entry to the allocated
+// function. Use before frame insertion and tail call conversion.
+mir::PhysMask inputRegisters(mir::Function &MF);
+
 // With liveness of R0-R7, frame slots, A and carry: delete moves into a register or
 // slot that is dead afterwards, unless they read memory, and fold
 // "mov R,src; mov dst,R" with R dead afterwards into "mov dst,src" when

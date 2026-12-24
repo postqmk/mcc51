@@ -1809,14 +1809,17 @@ bool Backend::layout() {
         // Break ties in favour of leaving more registers for callers.
         return std::pair(bytes, std::popcount(MF.clobbers));
     };
+    std::vector<mir::PhysMask> inputs(funcs.size(), mir::kAllPhys);
     std::vector<char> done(funcs.size(), 0);
     for (int f : order) {
         FuncInfo &fi = funcs[f];
         for (auto &B : fi.MF.blocks)
             for (auto &I : B.insts)
                 if (I.op == Op::LCALL && I.a.kind == Operand::Func)
-                    if (auto it = bySym.find(I.a.sym); it != bySym.end() && done[it->second])
+                    if (auto it = bySym.find(I.a.sym); it != bySym.end() && done[it->second]) {
                         I.defs = funcs[it->second].MF.clobbers;
+                        I.uses &= inputs[it->second];
+                    }
         // Try the usual loop-weighted order and one that gives argument
         // and result registers first choice. Compare after copy lowering
         // and peepholes, when the price of each assignment is visible.
@@ -1826,6 +1829,10 @@ bool Backend::layout() {
             if (!allocate(MF, false) || !allocate(alt, true)) return false;
             if (alt.numSlots <= MF.numSlots && cost(alt) < cost(MF)) MF = std::move(alt);
         } else if (!allocate(MF, false)) return false;
+        // Callers can drop argument moves for bytes the final code
+        // never reads. A clone's calls may later enter the original,
+        // whose register allocation can be different.
+        if (opts.peephole && !fi.F->hasFnAttribute(kAttrCloneOf)) inputs[f] = inputRegisters(MF);
         done[f] = 1;
     }
     mergeFramelessClones();
