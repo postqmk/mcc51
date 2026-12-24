@@ -239,6 +239,9 @@ or rotate each byte and merge neighbours with a mask
 
 - An index is added to the address of an object in DPTR, right at the access
   (`tests/exec/index.c`).
+- A byte of a constant table is read with `movc a,@a+dptr` and the index in
+  A, if the index or the size of the table fits in a byte
+  (`tests/exec/table-index.c`).
 - An index is scaled by doubling or with `mul ab`, whichever is shorter
   (`tests/exec/index-scale.c`).
 

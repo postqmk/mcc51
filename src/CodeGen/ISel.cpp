@@ -51,6 +51,11 @@ struct Addr {
     Operand base; // Direct/Bit: symbol or number; *Const: ImmSym or Imm (16-bit)
     Operand lo, hi; // *Ptr: pointer bytes (physical for Xram/Code/Idata, generic otherwise)
     bool symIndex = false; // Xram/CodePtr: address is base (symbol) + lo:hi, formed in DPTR
+    // CodePtr with symIndex: the byte at DPTR = table and A = lo + tableOffset
+    // is the one at that address, because the sum does not wrap.
+    bool byteIndex = false;
+    Operand table;
+    int tableOffset = 0;
     bool genericXram = false; // XramPtr from a generic pointer: high byte needs +0x40
 };
 
@@ -1377,6 +1382,16 @@ Addr Selector::address(Value *ptr, unsigned as) {
         a.base = Operand::immSym(fg.base.sym, int(fg.base.offset), 0);
         a.lo = byteOf(fg.index, 0);
         a.hi = fg.zext ? Operand::imm(0) : byteOf(fg.index, 1);
+        if (fg.zext) {
+            a.byteIndex = true;
+            a.table = Operand::immSym(fg.base.sym, int(fg.base.offset), 2);
+        } else if (place.size > 1 && place.size <= 256) {
+            // An access stays inside its object, so the offset from the
+            // start is a byte whatever the index and the constant are.
+            a.byteIndex = true;
+            a.table = Operand::immSym(fg.base.sym, 0, 2);
+            a.tableOffset = int(fg.base.offset) & 0xff;
+        }
         return a;
     }
     if (auto *AI = dyn_cast<AllocaInst>(ptr)) {
@@ -1478,6 +1493,14 @@ void Selector::loadBytes(Addr &a, const std::vector<Operand> &out, bool) {
         return;
     case Addr::CodeConst:
     case Addr::CodePtr:
+        if (n == 1 && a.byteIndex) {
+            emit(Op::MOV, Operand::of(Operand::Dptr), a.table);
+            movA(a.lo);
+            if (a.tableOffset) emit(Op::ADD, Operand::reg(A), Operand::imm(a.tableOffset));
+            emit(Op::MOVC, Operand::reg(A), Operand::of(Operand::AtADptr));
+            fromA(out[0]);
+            return;
+        }
         setDptr(a);
         for (unsigned i = 0; i < n; ++i) {
             if (n > 1) emit(Op::MOV, Operand::reg(A), Operand::imm(int(i)));
