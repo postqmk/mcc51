@@ -28,7 +28,7 @@ NOINLINE void compare(uint8_t x) {
 }
 
 // ADD-LABEL: _wrap:
-// ADD: add a,#0x01
+// ADD: inc a
 // ADD-NEXT: anl a,#0x07
 NOINLINE uint8_t wrap(uint8_t x) {
     return (uint8_t)((x + 1u) & 7);

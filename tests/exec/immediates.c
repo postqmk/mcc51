@@ -1,5 +1,6 @@
 // With A free, clearing it once supplies four zero return bytes.
-// Nonzero repeated literals also share a load.
+// Nonzero repeated literals also share a load. Changing a low byte by
+// one needs ADD if its carry contributes to the result.
 // RUN: rm -rf %t && mkdir -p %t
 // RUN: %run --keep %t %s | FileCheck %s
 // RUN: FileCheck %s --check-prefix=ASM < %t/u0_immediates.asm
@@ -15,6 +16,7 @@
 volatile uint8_t input;
 
 // ASM-LABEL: _splat:
+// ASM: dec a
 // ASM: clr a
 // ASM-NEXT: {{_splat.*:}}
 // ASM-NEXT: mov r{{[0-7]}},a
@@ -27,14 +29,25 @@ NOINLINE uint32_t splat(uint8_t v) {
     return (uint32_t)v << 16;
 }
 
+// ASM-LABEL: _previous:
+// ASM: dec r7
+NOINLINE uint8_t previous(uint8_t v) { return (uint8_t)(v - 1); }
+
+// ASM-LABEL: _carry:
+// ASM: add a,#0x01
+// ASM: addc a,#0x00
+NOINLINE uint16_t carry(uint8_t v) { return v + 1u; }
+
 void main(void) {
     for (uint8_t i = 0; i < 3; ++i) {
         input = i == 2 ? 255 : i;
         sim_hex32(splat(input));
+        sim_hex8(previous(input));
+        sim_hex16(carry(input));
         sim_putc('\n');
     }
-    // CHECK: 00000000
-    // CHECK-NEXT: 55555555
-    // CHECK-NEXT: 00ff0000
+    // CHECK: 00000000ff0001
+    // CHECK-NEXT: 55555555000002
+    // CHECK-NEXT: 00ff0000fe0100
     sim_exit();
 }

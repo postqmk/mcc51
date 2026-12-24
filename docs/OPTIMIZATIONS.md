@@ -333,6 +333,9 @@ fragments](#shared-fragments).
   (`tests/exec/incdec.c`).
 - 16-bit values step in place as well, or with `inc dptr`
   (`tests/exec/incdec16.c`).
+- Adding 1 or 255 to A becomes `inc a` or `dec a` if the carry is dead.
+  The low byte of a wider sum keeps `add` when the high byte needs its
+  carry (`tests/exec/acc-live.c`, `tests/exec/immediates.c`).
 - Decrement and branch becomes `djnz`.
 
 ### Compare and branch

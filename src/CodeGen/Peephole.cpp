@@ -726,6 +726,11 @@ void shortenImmediates(Function &MF) {
         auto &v = B.insts;
         for (size_t i = v.size(); i-- > 0;) {
             Inst &I = v[i];
+            if (I.op == Op::ADD && I.a.isReg(A) && I.b.kind == Operand::Imm && !I.defs &&
+                (I.b.value == 1 || I.b.value == 255) && !live[n - 1]) {
+                I.op = I.b.value == 1 ? Op::INC : Op::DEC;
+                I.b = {};
+            }
             // Each register or slot written from A saves one byte over an
             // immediate. Loading A costs one for zero, two otherwise.
             // Cross only other copies between compiler-owned locations.

@@ -30,8 +30,8 @@ unsigned foldDeadCopies(mir::Function &MF);
 // again: "inc X; mov a,X".
 unsigned useIncDec(mir::Function &MF);
 
-// Share repeated constants in runs of copies when A is dead.
-// Run after the other arithmetic folds.
+// Use inc/dec A when carry is dead, and share repeated constants in
+// runs of copies when A is dead. Run after the other arithmetic folds.
 void shortenImmediates(mir::Function &MF);
 
 // "dec X; mov a,X; jnz L" with X a register or frame slot becomes
