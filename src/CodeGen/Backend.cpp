@@ -1761,7 +1761,7 @@ bool Backend::layout() {
         if (opts.peephole) {
             removeRedundantAccMoves(MF);
             foldDeadCopies(MF);
-            useIncDec(MF);
+            if (useIncDec(MF)) foldDeadCopies(MF);
             useDjnz(MF);
             useBitJumps(MF);
             compareInPlace(MF);

@@ -249,18 +249,45 @@ bool movExists(MovClass d, MovClass s) {
     }
 }
 
+bool readsPhys(const Inst &I, Phys p);
+bool writesPhys(const Inst &I, Phys p);
+
+// Only drop operations on compiler-owned values. In particular a load
+// into an unused byte can still be a volatile or peripheral read.
+bool scratchOnly(const Inst &I) {
+    if (I.defs || I.uses || (!I.a.isReg(A) && !I.a.isReg(CY))) return false;
+    switch (I.op) {
+    case Op::MOV: case Op::ADD: case Op::ADDC: case Op::SUBB:
+    case Op::ORL: case Op::ANL: case Op::XRL:
+        return I.b.isVReg() || I.b.kind == Operand::Reg || I.b.isImm();
+    case Op::CLR: case Op::CPL: case Op::SETB: case Op::INC: case Op::DEC:
+    case Op::RL: case Op::RLC: case Op::RR: case Op::RRC: case Op::SWAP:
+        return true;
+    default:
+        return false;
+    }
+}
+
 struct UseDef {
     llvm::BitVector use, def;
     bool all = false; // reads everything (inline text)
 };
 
-UseDef useDef(const Function &MF, const Inst &I, unsigned n) {
+// Two bits after the frame slots track the accumulator and carry.
+unsigned livePlaces(const Function &MF) { return 8 + MF.numSlots + 2; }
+
+UseDef useDef(const Function &MF, const Inst &I) {
+    unsigned n = livePlaces(MF);
     UseDef u{llvm::BitVector(n), llvm::BitVector(n)};
     if (I.op == Op::TEXT || I.op == Op::ASM) u.all = true;
     for (unsigned r = 0; r <= R7; ++r) {
         if (I.uses & bit(Phys(r))) u.use.set(r);
         if (I.defs & bit(Phys(r))) u.def.set(r);
     }
+    if (readsPhys(I, A)) u.use.set(n - 2);
+    if (readsPhys(I, CY)) u.use.set(n - 1);
+    if (writesPhys(I, A)) u.def.set(n - 2);
+    if (writesPhys(I, CY)) u.def.set(n - 1);
     Roles ro = roles(I);
     auto mark = [&](const Operand &o, bool isUse, bool isDef) {
         if (o.kind == Operand::IndR0) u.use.set(R0);
@@ -482,7 +509,7 @@ unsigned foldDeadCopies(Function &MF) {
     for (const Block &B : MF.blocks)
         for (const Inst &I : B.insts)
             if (I.op == Op::JMP || I.op == Op::PCOPY) return 0;
-    const unsigned n = 8 + MF.numSlots;
+    const unsigned n = livePlaces(MF);
     unsigned changed = 0;
     for (int round = 0; round < 8; ++round) {
         computeCFG(MF);
@@ -495,7 +522,7 @@ unsigned foldDeadCopies(Function &MF) {
                 for (int s : MF.blocks[b].succs) live |= liveIn[size_t(s)];
                 const auto &insts = MF.blocks[b].insts;
                 for (size_t i = insts.size(); i-- > 0;) {
-                    UseDef u = useDef(MF, insts[i], n);
+                    UseDef u = useDef(MF, insts[i]);
                     if (u.all) live.set();
                     live.reset(u.def);
                     live |= u.use;
@@ -511,6 +538,30 @@ unsigned foldDeadCopies(Function &MF) {
             // Walk backwards; erase or fuse with live sets after each point.
             for (size_t i = insts.size(); i-- > 0;) {
                 Inst &I = insts[i];
+                // mov x,a; [inc z]; mov a,y; cjne a,x,L
+                // Equality is symmetric, but carry is not.
+                if (I.op == Op::CJNE && I.a.isReg(A) && !I.defs && !I.uses && i >= 2 &&
+                    !live[n - 2] && !live[n - 1]) {
+                    int x = liveIndex(MF, I.b);
+                    const Inst &L = insts[i - 1];
+                    size_t j = i - 2;
+                    if (j && (insts[j].op == Op::INC || insts[j].op == Op::DEC) &&
+                        liveIndex(MF, insts[j].a) >= 0 && liveIndex(MF, insts[j].a) != x) --j;
+                    const Inst &S = insts[j];
+                    if (x >= 0 && !live[x] && L.op == Op::MOV && L.a.isReg(A) && liveIndex(MF, L.b) >= 0 &&
+                        !L.uses && !L.defs && S.op == Op::MOV && S.b.isReg(A) && liveIndex(MF, S.a) == x) {
+                        I.b = L.b;
+                        insts.erase(insts.begin() + long(i - 1));
+                        ++changed;
+                        continue;
+                    }
+                }
+                if (scratchOnly(I) && (!live[n - 2] || !writesPhys(I, A)) &&
+                    (!live[n - 1] || !writesPhys(I, CY))) {
+                    insts.erase(insts.begin() + long(i));
+                    ++changed;
+                    continue;
+                }
                 int k = I.op == Op::MOV && !I.defs ? liveIndex(MF, I.a) : -1;
                 if (k >= 0 && !live.test(unsigned(k))) {
                     MovClass s = movClass(MF, I.b);
@@ -536,6 +587,9 @@ unsigned foldDeadCopies(Function &MF) {
                             insts.erase(insts.begin() + long(i));
                             if (same && !(src.kind == Operand::Dir || src.kind == Operand::Sym)) {
                                 insts.erase(insts.begin() + long(i - 1));
+                                --i;
+                                ++changed;
+                                continue;
                             } else {
                                 insts[i - 1].a = dst;
                                 insts[i - 1].b = src;
@@ -544,7 +598,7 @@ unsigned foldDeadCopies(Function &MF) {
                             ++changed;
                             // Recompute from the fused instruction.
                             --i;
-                            UseDef u = useDef(MF, insts[i], n);
+                            UseDef u = useDef(MF, insts[i]);
                             if (u.all) live.set();
                             live.reset(u.def);
                             live |= u.use;
@@ -566,7 +620,7 @@ unsigned foldDeadCopies(Function &MF) {
                                 break;
                             }
                             if (K.op == Op::LABEL || isBranchOp(K.op) || touchesDptr(K)) break;
-                            UseDef ku = useDef(MF, K, n);
+                            UseDef ku = useDef(MF, K);
                             if (ku.all || ku.use.test(unsigned(r)) || ku.def.test(unsigned(r))) break;
                         }
                         if (ok) {
@@ -578,7 +632,7 @@ unsigned foldDeadCopies(Function &MF) {
                         }
                     }
                 }
-                UseDef u = useDef(MF, I, n);
+                UseDef u = useDef(MF, I);
                 if (u.all) live.set();
                 live.reset(u.def);
                 live |= u.use;
@@ -910,7 +964,6 @@ unsigned trackDptr(Function &MF) {
     auto half = [&](const Inst &I, Phys p) {
         return I.op == Op::MOV && I.a.isReg(p) && !I.defs ? liveIndex(MF, I.b) : -1;
     };
-    const unsigned places = 8 + unsigned(MF.numSlots);
     unsigned changed = 0;
     for (Block &B : MF.blocks) {
         std::optional<Operand> cur;
@@ -936,7 +989,7 @@ unsigned trackDptr(Function &MF) {
                 continue;
             }
             if (from) {
-                UseDef u = useDef(MF, I, places);
+                UseDef u = useDef(MF, I);
                 // Writes by address may reach a register or slot.
                 auto byAddress = [](const Operand &o) {
                     return o.kind == Operand::Dir || o.kind == Operand::Sym || o.kind == Operand::Bit ||

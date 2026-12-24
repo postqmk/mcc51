@@ -15,11 +15,12 @@ namespace mcc51 {
 enum class AccMode { Remove, Reuse };
 unsigned removeRedundantAccMoves(mir::Function &MF, AccMode mode = AccMode::Remove);
 
-// With liveness of R0-R7 and frame slots: delete moves into a register or
+// With liveness of R0-R7, frame slots, A and carry: delete moves into a register or
 // slot that is dead afterwards, unless they read memory, and fold
 // "mov R,src; mov dst,R" with R dead afterwards into "mov dst,src" when
-// the 8051 has that form. A, B, C and DPTR are scratch within one IR
-// instruction and are not tracked. Run after allocation, before frame code.
+// the 8051 has that form. Drop unused arithmetic and commute equality
+// tests to use a value already in A when both A and carry die there.
+// Run after allocation, before frame code.
 unsigned foldDeadCopies(mir::Function &MF);
 
 // "mov a,X; add a,#1; mov X,a" becomes "inc X" (and #0xff "dec X") when A

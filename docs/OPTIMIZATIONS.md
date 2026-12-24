@@ -308,6 +308,9 @@ fragments](#shared-fragments).
   `clr a` when A is already 0 (`tests/exec/zero-acc.c`).
 - A move to a register that is not read again is dropped. Two moves through
   such a register become one.
+- Arithmetic on discarded bytes goes away if neither A nor the carry it
+  produces is needed. A low byte that only contributes a carry to the high
+  byte still gets computed (`tests/exec/acc-live.c`).
 - `add a,acc` becomes the shorter `add a,rN` if a register holds the same
   value (`tests/exec/acc-reuse.c`).
 
@@ -323,6 +326,9 @@ fragments](#shared-fragments).
 
 - A test of one bit becomes `jb` or `jnb` (`tests/exec/bit-jumps.c`).
 - `cjne` compares a register in place instead of loading it into A first.
+- When one of the bytes being compared is already in A, `cjne` can compare
+  them in the opposite order if both A and the carry are dead afterwards
+  (`tests/exec/acc-live.c`).
 - The result of comparing a byte with a constant is made with `cjne` where
   that is shorter (`tests/exec/cmp-cjne.c`).
 
