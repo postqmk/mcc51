@@ -1615,7 +1615,7 @@ std::vector<bool> Backend::hotFunctions() {
 // The loops that selection makes, for copies and shifts, are not in the IR.
 // They are there to be fast, so they count as running all the time.
 void Backend::estimateRuns() {
-    const RunFrequencies runs = estimateFrequencies(M);
+    const RunFrequencies runs = estimateFrequencies(M, *opts.sources);
     for (FuncInfo &fi : funcs) {
         computeCFG(fi.MF);
         std::vector<mir::Block *> unknown;
@@ -1643,6 +1643,7 @@ void Backend::estimateRuns() {
 // they are: some, such as flash unlock sequences, count on what surrounds
 // them. A, B and DPTR are ordinary registers here.
 bool Backend::movable(const Inst &I) const {
+    if (I.src && opts.sources->within(*I.src, &SourceFunction::noOutline)) return false;
     switch (I.op) {
     case Op::LABEL: case Op::ASM: case Op::TEXT: case Op::PCOPY: case Op::JTAB: case Op::JZ: case Op::JNZ:
     case Op::JC: case Op::JNC: case Op::JB: case Op::JNB: case Op::CJNE: case Op::DJNZ: case Op::SJMP:
@@ -1755,8 +1756,8 @@ bool Backend::run() {
 
 // How often the program accesses each of its objects; only the order means
 // anything.
-static std::map<std::string, double> accessFrequencies(Module &M) {
-    const RunFrequencies runs = estimateFrequencies(M);
+static std::map<std::string, double> accessFrequencies(Module &M, const Sources &sources) {
+    const RunFrequencies runs = estimateFrequencies(M, sources);
     std::map<std::string, double> result;
     for (GlobalVariable &GV : M.globals()) {
         double total = 0;
@@ -1797,7 +1798,7 @@ static void choosePromotions(Module &M, BackendOptions &opts, const Backend &pro
         if (a.accesses * b.size != b.accesses * a.size) return a.accesses * b.size > b.accesses * a.size;
         return a.name < b.name;
     });
-    std::map<std::string, double> frequency = accessFrequencies(probeModule);
+    std::map<std::string, double> frequency = accessFrequencies(probeModule, *opts.sources);
     auto byFrequency = cands;
     std::stable_sort(byFrequency.begin(), byFrequency.end(), [&](const auto &a, const auto &b) {
         return frequency[a.name] * b.size > frequency[b.name] * a.size;

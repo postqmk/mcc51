@@ -246,6 +246,7 @@ int linkMain(int argc, char **argv) {
     bopts.promoteData = promoteData;
     bopts.demoteAll = demoteAll;
     bopts.cpu = &cpu;
+    bopts.sources = &program.sources();
     BackendResult result;
     if (!generateProgram(program.module(), bopts, &result)) return 1;
     removeStaleModules(program, result);

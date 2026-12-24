@@ -139,7 +139,7 @@ std::map<const BasicBlock *, double> blockFrequencies(Function &F, DominatorTree
 
 } // namespace
 
-RunFrequencies estimateFrequencies(Module &M) {
+RunFrequencies estimateFrequencies(Module &M, const Sources &sources) {
     RunFrequencies R;
     std::map<const Function *, std::vector<std::pair<const Function *, double>>> calls;
     std::set<const Function *> called;
@@ -197,6 +197,16 @@ RunFrequencies estimateFrequencies(Module &M) {
         }
     for (auto it = order.rbegin(); it != order.rend(); ++it)
         for (auto &[G, freq] : calls[*it]) R.entries[G] += R.entries[*it] * freq;
+    for (Function &F : M)
+        for (BasicBlock &BB : F) {
+            // Judged by its last instruction with a position.
+            for (Instruction &I : reverse(BB)) {
+                if (!I.getDebugLoc()) continue;
+                if (sources.within(I, &SourceFunction::hot)) R.known[&BB] = std::max(1.0, R.of(BB) / R.pass);
+                else if (sources.within(I, &SourceFunction::cold)) R.known[&BB] = 0;
+                break;
+            }
+        }
     return R;
 }
 

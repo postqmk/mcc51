@@ -2,6 +2,7 @@
 // and optimize. The code generator consumes the resulting module.
 #pragma once
 
+#include "Sources.h"
 #include "Target.h"
 
 #include <llvm/IR/LLVMContext.h>
@@ -100,6 +101,7 @@ public:
     void setCpu(const CpuProfile *cpu) { cpu_ = cpu; }
     llvm::Module &module() { return *module_; }
     const std::vector<UnitRecord> &units() const { return units_; }
+    const Sources &sources() const { return sources_; }
     unsigned errors() const { return errors_; }
 
 private:
@@ -120,6 +122,7 @@ private:
     std::vector<std::string> keepFunctions_;
     unsigned nextUnit_ = 0;
     std::vector<UnitRecord> units_;
+    Sources sources_;
     // Absolute objects by name: address space and address, for consistency.
     struct Abs {
         unsigned as;

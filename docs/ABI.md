@@ -117,7 +117,10 @@ object the pointer refers to.
   (`tests/exec/outline-excluded.c`). Code that runs often stays in place
   unless sharing it saves much (`tests/exec/outline-hot.c`).
   `__builtin_expect` and `__builtin_expect_with_probability` say how often
-  a branch goes which way (`tests/exec/outline-hints.c`).
+  a branch goes which way. Code of a function with `__attribute__((cold))`
+  counts as never run, with `hot` as run on every pass of main's loop, and
+  with `no_outline` it is never moved, also where the function is inlined
+  (`tests/exec/outline-hints.c`).
 - Dense switches jump through a table in CODE that follows the dispatch
   code (`tests/exec/jumptable.c`).
 - Static functions may take narrowed pointers: a generic pointer

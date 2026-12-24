@@ -64,6 +64,7 @@ add_executable(mcc51
   src/Paths.cpp
   src/PointerRange.cpp
   src/Program.cpp
+  src/Sources.cpp
   src/SplitConditions.cpp
   src/CodeGen/Backend.cpp
   src/CodeGen/Context.cpp

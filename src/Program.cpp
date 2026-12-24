@@ -424,6 +424,7 @@ bool Program::load(const ProgramOptions &opts) {
     runtimeUnitDir_ = commonDirectory(opts.inputs) + "/mcc51rt/";
     nextUnit_ = index;
     linkRuntime();
+    sources_.collect(*module_);
     return errors_ == 0;
 }
 
