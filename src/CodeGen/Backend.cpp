@@ -1026,22 +1026,27 @@ unsigned Backend::worstStack() {
         unsigned callees = 0;
         for (int c : fi.callees) callees = std::max(callees, funcs[c].depth);
         unsigned callDepth = fi.callees.empty() ? 0 : 2 + callees;
+        // Calls from a fragment run on top of what was pushed to get there.
+        auto inside = [&](const Fragment &f, unsigned pushed) {
+            for (const Inst &J : f.MF.blocks.front().insts) {
+                // The last one may be a jump, which adds nothing.
+                if ((J.op != Op::LCALL && J.op != Op::LJMP) || J.a.kind != Operand::Func) continue;
+                auto g = bySym.find(J.a.sym);
+                // Of the runtime helpers, only the one for pointers calls back.
+                unsigned below = g != bySym.end() ? funcs[g->second].depth
+                                 : C.sym(J.a.sym) == "__mcc51_icall" ? callees : 0;
+                callDepth = std::max(callDepth, pushed + (J.op == Op::LCALL ? 2 : 0) + below);
+            }
+        };
         for (auto &B : fi.MF.blocks)
             for (auto &I : B.insts) {
-                if (I.op != Op::LCALL) continue;
-                callDepth = std::max(callDepth, 2u);
-                // Calls from a fragment run on top of its return address.
-                if (auto it = fragment.find(I.a.sym); it != fragment.end())
-                    for (const Inst &J : it->second->MF.blocks.front().insts) {
-                        // The last one may be a jump, which adds nothing.
-                        if ((J.op != Op::LCALL && J.op != Op::LJMP) || J.a.kind != Operand::Func) continue;
-                        auto g = bySym.find(J.a.sym);
-                        // Of the runtime helpers, only the one for pointers calls back.
-                        unsigned below = g != bySym.end() ? funcs[g->second].depth
-                                         : C.sym(J.a.sym) == "__mcc51_icall" ? callees : 0;
-                        callDepth = std::max(callDepth, (J.op == Op::LCALL ? 4 : 2) + below);
-                    }
+                if (I.op != Op::LCALL && I.op != Op::LJMP) continue;
+                unsigned pushed = I.op == Op::LCALL ? 2 : 0;
+                callDepth = std::max(callDepth, pushed);
+                if (auto f = fragment.find(I.a.sym); f != fragment.end()) inside(*f->second, pushed);
             }
+        for (const Fragment &f : fragments)
+            if (f.runInto && f.after == *it) inside(f, 0);
         fi.depth = fi.ownStack + callDepth;
     }
     unsigned need = 2; // call to main
@@ -1087,8 +1092,10 @@ bool Backend::emitUnits() {
         if (u.empty()) u = programUnit();
         note(u);
         unitFuncs[u].push_back(int(i));
-        for (size_t k = 0; k < fragments.size(); ++k)
-            if (fragments[k].after == int(i)) unitFuncs[u].push_back(int(funcs.size() + k));
+        for (bool runInto : {true, false}) // that one directly behind
+            for (size_t k = 0; k < fragments.size(); ++k)
+                if (fragments[k].after == int(i) && fragments[k].runInto == runInto)
+                    unitFuncs[u].push_back(int(funcs.size() + k));
     }
     for (GlobalVariable &GV : M.globals()) {
         auto it = C.globals.find(&GV);

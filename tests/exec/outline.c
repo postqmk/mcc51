@@ -1,6 +1,7 @@
 // Code that several functions repeat, also across units, is emitted once
 // and called. The copies store to different objects; the four-byte store
-// itself is the same.
+// itself is the same. The first function runs into the fragment and the
+// others jump there, as nothing follows.
 // RUN: rm -rf %t && mkdir -p %t/on %t/off
 // RUN: %run --keep %t/on --link=--no-promote-data %s %S/Inputs/outline-lib.c | FileCheck %s
 // RUN: cat %t/on/u0_outline.asm %t/on/u1_outline-lib.asm | FileCheck %s --check-prefix=ON
@@ -22,16 +23,16 @@
 
 // ON-LABEL: _set_first:
 // ON: mov dptr,#_first
-// ON-NEXT: {{[al]call|[al]jmp}} [[STORE:__mcc51_of[0-9]+]]
+// ON-NEXT: [[STORE:__mcc51_of[0-9]+]]:
 // ON-LABEL: _set_second:
 // ON: mov dptr,#_second
-// ON-NEXT: {{[al]call|[al]jmp}} [[STORE]]
+// ON-NEXT: {{[al]jmp}} [[STORE]]
 // ON-LABEL: _set_third:
 // ON: mov dptr,#_third
-// ON-NEXT: {{[al]call|[al]jmp}} [[STORE]]
+// ON-NEXT: {{[al]jmp}} [[STORE]]
 // ON-LABEL: _set_fourth:
 // ON: mov dptr,#_fourth
-// ON-NEXT: {{[al]call|[al]jmp}} [[STORE]]
+// ON-NEXT: {{[al]jmp}} [[STORE]]
 
 // The body holds the only copy.
 // ONCE: __mcc51_of{{[0-9]+}}:

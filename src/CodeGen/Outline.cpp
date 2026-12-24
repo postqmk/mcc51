@@ -1,5 +1,6 @@
 #include "CodeGen/Outline.h"
 #include "CodeGen/Emit.h"
+#include "CodeGen/Peephole.h"
 
 #include <llvm/Support/SuffixTree.h>
 
@@ -24,10 +25,17 @@ constexpr double kDoubtBytes = 1;
 // lcall. Which sites become acall is only known after linking.
 constexpr int kCallBytes = 3;
 
+// A site at the end of a function jumps instead, which takes 5 clocks: the
+// fragment returns for it.
+constexpr double kJumpTime = 1.0 / 3;
+
 struct Token {
     unsigned id;
     int func, block, inst, size;
     double runs;
+    bool call = false; // a call, or a jump to a function that returns for this one
+    int leaves = -1;   // bytes of the return that follows: 1 for a ret, 0 for that
+                       // of a jump; -1 if the code goes on
 };
 
 // A repeated run of tokens. value is what it saves after paying for time.
@@ -50,7 +58,6 @@ std::vector<Fragment> outlineFragments(Context &C, const std::vector<Function *>
     // Every instruction of the program as a number. Those that must stay
     // get a number of their own, so no repeat contains them.
     std::vector<Token> tokens;
-    std::vector<bool> endsInCall;
     std::map<std::string, unsigned> ids;
     unsigned unique = ~0u - 2; // the last two are reserved by SuffixTree
     for (size_t f = 0; f < funcs.size(); ++f) {
@@ -58,8 +65,12 @@ std::vector<Fragment> outlineFragments(Context &C, const std::vector<Function *>
         const Function &MF = *funcs[f];
         for (size_t b = 0; b < MF.blocks.size(); ++b)
             for (size_t i = 0; i < MF.blocks[b].insts.size(); ++i) {
-                const Inst &I = MF.blocks[b].insts[i];
+                Inst I = MF.blocks[b].insts[i];
                 Token t{0, int(f), int(b), int(i), 0, MF.blocks[b].runs};
+                // A tail call is a call and a return.
+                if (I.op == Op::LJMP && I.a.kind == Operand::Func) I.op = Op::LCALL, t.leaves = 0;
+                else if (i + 1 < MF.blocks[b].insts.size() && MF.blocks[b].insts[i + 1].op == Op::RET) t.leaves = 1;
+                t.call = I.op == Op::LCALL;
                 if (movable(I)) {
                     std::string text = instText(C, MF, I);
                     if (text.empty()) continue; // a move to itself
@@ -69,7 +80,6 @@ std::vector<Fragment> outlineFragments(Context &C, const std::vector<Function *>
                     t.id = --unique;
                 }
                 tokens.push_back(t);
-                endsInCall.push_back(I.op == Op::LCALL);
             }
     }
     tokens.push_back({--unique, -1, 0, 0, 0, 0});
@@ -81,10 +91,12 @@ std::vector<Fragment> outlineFragments(Context &C, const std::vector<Function *>
         for (unsigned k = 0; k < c.length; ++k) body += tokens[c.starts.front() + k].size;
         std::vector<unsigned> keep;
         // A ret follows, unless a last call becomes a jump.
-        double value = -(body + (endsInCall[c.starts.front() + c.length - 1] ? 0 : 1));
+        double value = -(body + (tokens[c.starts.front() + c.length - 1].call ? 0 : 1));
         unsigned end = 0;
         for (unsigned s : c.starts) {
-            double site = body - kCallBytes - (anyTime ? 0 : kDoubtBytes + kBytesPerRun * tokens[s].runs);
+            int leaves = tokens[s + c.length - 1].leaves;
+            double time = kBytesPerRun * tokens[s].runs * (leaves < 0 ? 1 : kJumpTime);
+            double site = body + std::max(leaves, 0) - kCallBytes - (anyTime ? 0 : kDoubtBytes + time);
             if (s < end || site <= 0) continue;
             if (std::find(used.begin() + s, used.begin() + s + c.length, true) != used.begin() + s + c.length) continue;
             keep.push_back(s);
@@ -140,20 +152,21 @@ std::vector<Fragment> outlineFragments(Context &C, const std::vector<Function *>
                 B.insts.push_back(from.blocks[size_t(t.block)].insts[size_t(t.inst)]);
                 body += t.size;
             }
-            bool jumps = B.insts.back().op == Op::LCALL;
+            bool jumps = tokens[c.starts.front() + c.length - 1].call;
             if (jumps) B.insts.back().op = Op::LJMP;
             else B.insts.push_back(Inst(Op::RET));
+            F.saved = -body - (jumps ? 0 : 1);
             F.MF.blocks.push_back(std::move(B));
             std::map<int, int> perFunction;
             int most = 0;
             for (unsigned s : c.starts) {
                 sites.push_back({s, c.length, int(out.size())});
+                F.saved += body + std::max(tokens[s + c.length - 1].leaves, 0) - kCallBytes;
                 int n = ++perFunction[tokens[s].func];
                 if (n > most) most = n, F.after = tokens[s].func;
                 for (unsigned k = 0; k < c.length; ++k) used[s + k] = true, tokens[s + k].id = --unique;
             }
             F.sites = unsigned(c.starts.size());
-            F.saved = int(F.sites) * (body - kCallBytes) - body - (jumps ? 0 : 1);
             out.push_back(std::move(F));
             again = true;
         }
@@ -166,8 +179,26 @@ std::vector<Fragment> outlineFragments(Context &C, const std::vector<Function *>
         auto &insts = funcs[size_t(a.func)]->blocks[size_t(a.block)].insts;
         Inst call(Op::LCALL, Operand::func(out[size_t(s.fragment)].sym));
         call.src = insts[size_t(a.inst)].src;
-        insts.erase(insts.begin() + a.inst + 1, insts.begin() + z.inst + 1);
+        if (z.leaves >= 0) call.op = Op::LJMP;
+        insts.erase(insts.begin() + a.inst + 1, insts.begin() + z.inst + 1 + std::max(z.leaves, 0));
         insts[size_t(a.inst)] = std::move(call);
+    }
+
+    // A function that ends in a jump to a fragment can run into it instead.
+    std::map<int, Fragment *> bySym;
+    for (Fragment &F : out) bySym[F.sym] = &F;
+    for (size_t f = 0; f < funcs.size(); ++f) {
+        if (!funcs[f]) continue;
+        convertTailCalls(*funcs[f]); // where a ret stands behind a label
+        if (funcs[f]->blocks.back().insts.empty()) continue;
+        auto &insts = funcs[f]->blocks.back().insts;
+        if (insts.back().op != Op::LJMP || insts.back().a.kind != Operand::Func) continue;
+        auto it = bySym.find(insts.back().a.sym);
+        if (it == bySym.end() || it->second->runInto) continue;
+        it->second->runInto = true;
+        it->second->after = int(f);
+        it->second->saved += kCallBytes;
+        insts.pop_back();
     }
     return out;
 }

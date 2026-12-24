@@ -1,8 +1,9 @@
 // A shared fragment costs a call and a return each time it runs. The same
 // four-byte store is shared where it runs rarely, and stays in place in
-// the event loop and in a tight loop. A guard inside a counted loop is a
-// search, so what it finds counts as rare. A loop does not, however many
-// conditions lead to it.
+// the event loop and in a tight loop. A jump at the end of a function
+// takes a third of the time, so there the event loop may share a longer
+// run of code. A guard inside a counted loop is a search, so what it finds
+// counts as rare. A loop does not, however many conditions lead to it.
 // RUN: rm -rf %t && mkdir -p %t
 // RUN: %run --keep %t --link=--no-promote-data %s | FileCheck %s
 // RUN: FileCheck %s --check-prefix=ASM < %t/u0_outline-hot.asm
@@ -26,7 +27,7 @@ uint8_t passes, stores;
 
 // Called once, before the event loop.
 // ASM-LABEL: _setup0:
-// ASM: {{call|jmp}} [[STORE:__mcc51_of[0-9]+]]
+// ASM: [[STORE:__mcc51_of[0-9]+]]:
 // ASM-LABEL: _setup1:
 // ASM: {{call|jmp}} [[STORE]]
 // ASM-LABEL: _setup2:
@@ -58,9 +59,9 @@ NOINLINE void each_pass(uint32_t v) {
     work[2] = 9
 
 // ASM-LABEL: _prepare0:
-// ASM: {{call|jmp}} [[WORK:__mcc51_of[0-9]+]]
+// ASM: [[WORK:__mcc51_of[0-9]+]]:
 // ASM-LABEL: _prepare1:
-// ASM: {{call|jmp}} [[WORK]]
+// ASM: jmp [[WORK]]
 NOINLINE void prepare0(void) { stage[8] = 1; WORK(); }
 NOINLINE void prepare1(void) { stage[8] = 2; WORK(); }
 
@@ -75,8 +76,7 @@ NOINLINE void mid_pass(void) {
 
 // On every pass, with nothing after it.
 // ASM-LABEL: _end_pass:
-// ASM-NOT: __mcc51_of
-// ASM: ret
+// ASM: jmp [[WORK]]
 NOINLINE void end_pass(void) {
     ++passes;
     WORK();
