@@ -1971,6 +1971,7 @@ bool Backend::run() {
             if (!handler[i] && opts.profileMap.empty()) threadJumps(fi.MF, [&](const mir::Inst &I) { return instSize(C, fi.MF, I); });
             removeRedundantAccMoves(fi.MF, AccMode::Reuse);
             if (!handler[i]) invertBranches(fi.MF);
+            fi.MF.relaxBranches = true;
         }
         if (opts.outline && opts.profileMap.empty()) outline(handler);
     }

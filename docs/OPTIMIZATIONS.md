@@ -354,6 +354,9 @@ fragments](#shared-fragments).
   (`tests/exec/thread-jumps.c`).
 - A branch around a jump becomes the opposite branch
   (`tests/exec/invert-branches.c`).
+- Conditional branches too far from their target can share a nearby jump
+  to it. A distant bit test uses the opposite test to skip the jump
+  (`tests/exec/shared-jump.c`).
 
 ### Shared endings
 

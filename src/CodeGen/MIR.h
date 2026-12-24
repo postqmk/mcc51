@@ -131,6 +131,7 @@ struct Function {
     unsigned slotBase = 0;     // IRAM address of slot 0, set by frame layout
     unsigned xframeBase = 0;   // offset into the XRAM overlay area
     bool naked = false, interrupt = false, critical = false;
+    bool relaxBranches = false; // allow sharing jumps
     int vector = -1, bank = 0;
     std::vector<std::string> callees; // direct and possible indirect targets (symbols)
     PhysMask clobbers = kAllPhys;     // registers this function and its callees may change

@@ -91,6 +91,8 @@ private:
         bool verbatim = false; // text printed as is (inline assembly, frame code)
         int label = -1;
         bool longForm = false;
+        int via = -1; // branch to the jump at the end of this line
+        bool shared = false; // another branch uses our jump
         int shortSize = 0;
         bool site = false;     // lcall or ljmp that may become acall or ajmp
         bool paged = false;    // emitted as acall/ajmp (Context::shortSites)
@@ -196,6 +198,7 @@ private:
         lines_.push_back(l);
     }
     void emitInst(const Inst &I);
+    void shortenBranches();
     void emitMove(const ROp &d, const ROp &s);
 };
 
@@ -330,7 +333,7 @@ void FunctionEmitter::emitInst(const Inst &I) {
         add(m + asDirect(a), 2);
         return;
     case Op::JZ: case Op::JNZ: case Op::JC: case Op::JNC:
-        addBranch(I.op, opName(I.op), a.label, 2);
+        addBranch(I.op, m, a.label, 2);
         return;
     case Op::JB: case Op::JNB:
         addBranch(I.op, std::string(opName(I.op)) + "\t" + a.text + ",", b.label, 3);
@@ -350,7 +353,7 @@ void FunctionEmitter::emitInst(const Inst &I) {
         else addBranch(I.op, "djnz\t" + asDirect(a) + ",", b.label, 3);
         return;
     case Op::SJMP: case Op::LJMP:
-        if (a.kind == RK::Label) addBranch(Op::SJMP, "sjmp", a.label, 2);
+        if (a.kind == RK::Label) addBranch(Op::SJMP, "sjmp\t", a.label, 2);
         else addFar("ljmp", a.text);
         return;
     case Op::JMP:
@@ -365,6 +368,36 @@ void FunctionEmitter::emitInst(const Inst &I) {
     case Op::PCOPY:
         add("; unlowered parallel copy", 0);
         return;
+    }
+}
+
+// Once all branches fit, shortening can only bring their targets closer.
+// Keep the original offsets throughout, also for the next page-link pass
+// which will recompute them with that pass's acall and ajmp choices.
+void FunctionEmitter::shortenBranches() {
+    std::map<long, int> jumps; // address of an unconditional jump -> line
+    long pc = 0;
+    for (size_t i = 0; i < lines_.size(); ++i) {
+        const Line &l = lines_[i];
+        pc += l.size;
+        if (l.longForm || (l.op == Op::SJMP && l.target >= 0))
+            jumps[pc - (l.longForm && !l.paged ? 3 : 2)] = int(i);
+    }
+    pc = 0;
+    for (Line &l : lines_) {
+        long end = pc + l.shortSize;
+        pc += l.size;
+        if (!MF.interrupt && l.longForm && !l.shared && l.op != Op::SJMP) {
+            // Jump straight to another branch's final jump. Pin that
+            // jump so that it cannot itself become a short branch.
+            for (auto it = jumps.lower_bound(end - 128); it != jumps.end() && it->first <= end + 127; ++it) {
+                Line &other = lines_[it->second];
+                if (&other == &l || other.target != l.target || other.via >= 0) continue;
+                l.via = it->second;
+                other.shared = true;
+                break;
+            }
+        }
     }
 }
 
@@ -413,12 +446,14 @@ std::string FunctionEmitter::run(std::vector<EmitSite> *sites, BlockLines *block
                 l.longForm = true;
                 int jmp = l.paged ? 2 : 3; // ajmp or ljmp
                 if (l.op == Op::SJMP) l.size = jmp;
-                else if (l.op == Op::JZ || l.op == Op::JNZ || l.op == Op::JC || l.op == Op::JNC) l.size = 2 + jmp;
-                else l.size = l.shortSize + 2 + jmp; // cjne/djnz/jb/jnb + sjmp + ljmp
+                else if (l.op != Op::CJNE && l.op != Op::DJNZ) l.size = l.shortSize + jmp;
+                else l.size = l.shortSize + 2 + jmp; // cjne/djnz + sjmp + ljmp
                 changed = true;
             }
         }
     }
+
+    if (MF.relaxBranches) shortenBranches();
 
     std::string out;
     llvm::raw_string_ostream os(out);
@@ -441,29 +476,27 @@ std::string FunctionEmitter::run(std::vector<EmitSite> *sites, BlockLines *block
         if (l.target == -2) continue;
         if (auto it = from.find(li); it != from.end() && l.size > 0) blocks->try_emplace(it->second, here());
         if (l.target >= 0) {
-            if (!l.longForm) {
-                if (l.op == Op::SJMP) os << "\tsjmp\t" << lab(l.target) << "\n";
-                else if (l.op == Op::JZ || l.op == Op::JNZ || l.op == Op::JC || l.op == Op::JNC)
-                    os << "\t" << l.condText << "\t" << lab(l.target) << "\n";
-                else
-                    os << "\t" << l.condText << lab(l.target) << "\n";
-                continue;
-            }
-            const char *jmp = l.paged ? "ajmp" : "ljmp";
-            int skip = l.paged ? 4 : 5;
-            if (l.op == Op::SJMP) {
+            auto shared = [&](size_t index) { return MF.name + "$via" + std::to_string(index); };
+            if (l.longForm && l.via < 0) {
+                // Invert the test to skip the far jump. Only cjne and
+                // djnz lack an inverse and need an extra sjmp.
+                int skip = l.paged ? 4 : 5;
+                if (l.op == Op::CJNE || l.op == Op::DJNZ) {
+                    os << "\t" << l.condText << ".+" << l.shortSize + 2 << "\n\tsjmp\t.+" << skip << "\n";
+                } else if (l.op == Op::JB || l.op == Op::JNB) {
+                    os << "\t" << (l.op == Op::JB ? "jnb" : "jb") << l.condText.substr(l.condText.find('\t'))
+                       << ".+" << skip + 1 << "\n";
+                } else if (l.op != Op::SJMP) {
+                    const char *inv = l.op == Op::JZ ? "jnz" : l.op == Op::JNZ ? "jz" : l.op == Op::JC ? "jnc" : "jc";
+                    os << "\t" << inv << "\t.+" << skip << "\n";
+                }
+                if (l.shared) os << shared(li) << ":\n";
                 if (sites) sites->push_back({int(li), here()});
-                os << "\t" << jmp << "\t" << lab(l.target) << "\n";
-            } else if (l.op == Op::JZ || l.op == Op::JNZ || l.op == Op::JC || l.op == Op::JNC) {
-                const char *inv = l.op == Op::JZ ? "jnz" : l.op == Op::JNZ ? "jz" : l.op == Op::JC ? "jnc" : "jc";
-                os << "\t" << inv << "\t.+" << skip << "\n";
-                if (sites) sites->push_back({int(li), here()});
-                os << "\t" << jmp << "\t" << lab(l.target) << "\n";
+                os << (l.paged ? "\tajmp\t" : "\tljmp\t") << lab(l.target) << "\n";
             } else {
-                // branch to the jump when taken, otherwise skip it.
-                os << "\t" << l.condText << ".+" << l.shortSize + 2 << "\n\tsjmp\t.+" << skip << "\n";
-                if (sites) sites->push_back({int(li), here()});
-                os << "\t" << jmp << "\t" << lab(l.target) << "\n";
+                if (l.shared) os << shared(li) << ":\n";
+                os << "\t" << l.condText
+                   << (l.via < 0 ? lab(l.target) : shared(l.via)) << "\n";
             }
             continue;
         }
