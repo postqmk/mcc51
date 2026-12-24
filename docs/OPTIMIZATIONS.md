@@ -28,6 +28,7 @@ generated code may rely on is in [ABI.md](ABI.md).
 - [Loops, copies and conditions](#loops-copies-and-conditions)
   - [Copy loops](#copy-loops)
   - [Counted loops](#counted-loops)
+  - [Array scans](#array-scans)
   - [Split conditions](#split-conditions)
 - [Where data lives](#where-data-lives)
   - [Overlaid frames](#overlaid-frames)
@@ -153,6 +154,12 @@ pointer](#second-data-pointer).
 A loop with a known number of rounds tests its exit at the end, which saves a
 jump in every round. A counter that steps by one is compared for equality,
 with a single `cjne` (`tests/exec/counted-loops.c`).
+
+### Array scans
+
+For an inner loop with a known trip count of at least eight and two or more
+indexed XRAM byte loads, LLVM can move a loop-invariant choice outside the
+loop. It can then make separate loops for the two paths.
 
 ### Split conditions
 

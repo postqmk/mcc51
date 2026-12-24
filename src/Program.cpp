@@ -36,6 +36,7 @@
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/IPO/Internalize.h>
 #include <llvm/Transforms/Scalar/InferAddressSpaces.h>
+#include <llvm/Transforms/Scalar/SimpleLoopUnswitch.h>
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/LoopRotationUtils.h>
 #include <llvm/Transforms/Utils/LowerMemIntrinsics.h>
@@ -65,7 +66,8 @@ const char *const kFinalPipeline =
     "mcc51-fixed-frames,mcc51-narrow-pointer-args,"
     "function(mcc51-narrow-loads,jump-threading,correlated-propagation,simplifycfg,sink,"
     "simplifycfg,instcombine<no-verify-fixpoint>,early-cse<memssa>),"
-    "globalopt,globaldce,constmerge";
+    "globalopt,globaldce,constmerge,"
+    "function(loop(mcc51-unswitch-arrays),simplifycfg)";
 
 std::string where(const Instruction &I) {
     if (const DebugLoc &DL = I.getDebugLoc()) {
@@ -1105,7 +1107,32 @@ struct NarrowLoadsPass : PassInfoMixin<NarrowLoadsPass> {
     }
 };
 
+// A repeated choice between two ways of accessing an array can keep
+// DPTR from staying live across iterations. Only spend flash on duplicating
+// the common path for a fixed, substantial number of iterations.
+struct UnswitchArraysPass : PassInfoMixin<UnswitchArraysPass> {
+    PreservedAnalyses run(Loop &L, LoopAnalysisManager &AM, LoopStandardAnalysisResults &AR, LPMUpdater &U) {
+        if (!L.isInnermost() || AR.SE.getSmallConstantTripCount(&L) < 8) return PreservedAnalyses::all();
+        unsigned loads = 0;
+        for (auto *BB : L.blocks())
+            for (auto &I : *BB) {
+                if (auto *call = dyn_cast<CallBase>(&I); call && call->isInlineAsm()) return PreservedAnalyses::all();
+                if (auto *r = dyn_cast<LoadInst>(&I); r && r->getPointerAddressSpace() == AS_XDATA &&
+                    r->getType()->isIntegerTy(8) && isa<GetElementPtrInst>(r->getPointerOperand()))
+                    ++loads;
+            }
+        if (loads < 2) return PreservedAnalyses::all();
+        return SimpleLoopUnswitchPass(/*NonTrivial=*/true).run(L, AM, AR, U);
+    }
+};
+
 void registerTargetPasses(PassBuilder &PB) {
+    PB.registerPipelineParsingCallback(
+        [](StringRef name, LoopPassManager &LPM, ArrayRef<PassBuilder::PipelineElement>) {
+            if (name != "mcc51-unswitch-arrays") return false;
+            LPM.addPass(UnswitchArraysPass());
+            return true;
+        });
     PB.registerPipelineParsingCallback(
         [](StringRef name, ModulePassManager &MPM, ArrayRef<PassBuilder::PipelineElement>) {
             if (name == "mcc51-specialize-globals") {
