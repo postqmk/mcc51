@@ -245,7 +245,7 @@ PhysMask writtenRegisters(const Function &MF) {
     return m;
 }
 
-void allocateRegisters(mir::Function &MF, bool mergeCopies) {
+void allocateRegisters(mir::Function &MF, bool mergeCopies, bool abiFirst) {
     computeCFG(MF);
     int nv = MF.numVRegs;
     size_t nb = MF.blocks.size();
@@ -354,6 +354,11 @@ void allocateRegisters(mir::Function &MF, bool mergeCopies) {
     std::vector<int> order(nv);
     for (int i = 0; i < nv; ++i) order[i] = i;
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return weight[a] > weight[b]; });
+    // A heavily used temporary can take a parameter's register before
+    // we see the parameter. Try giving copies to/from ABI registers first
+    // choice, keeping the weight order within each group.
+    if (abiFirst)
+        std::stable_partition(order.begin(), order.end(), [&](int v) { return hintP[v] != 0; });
     static const Phys prefer[] = {R7, R6, R5, R4, R3, R2, R1, R0};
     unsigned slots = 0;
     for (int v : order) {

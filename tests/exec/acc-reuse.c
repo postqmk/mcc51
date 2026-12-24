@@ -36,13 +36,18 @@ NOINLINE uint16_t shl16(uint16_t v) { return (uint16_t)(v << 1); }
 
 NOINLINE uint16_t keep(uint8_t v) { return (uint16_t)((uint8_t)(v << 1) * 256u + v); }
 
-// R7 is overwritten after A was loaded from it; A is reloaded first. Both
-// arguments are still needed, so the copy has to stay.
+// Keep both incoming arguments in their ABI registers. The copy of v
+// in R5 can change on the zero path, so A must be reloaded at the join.
 // ASM-LABEL: _lost:
-// ASM: jnz
-// ASM: mov r7,0x0{{[0-7]}}
-// ASM: mov a,r7
-// ASM-NEXT: add a,r7
+// ASM-NEXT: _lost$0:
+// ASM-NEXT: mov r5,0x07
+// ASM-NEXT: mov a,r7
+// ASM-NEXT: jnz _lost$2
+// ASM: mov r5,0x06
+// ASM-NEXT: _lost$2:
+// ASM-NEXT: mov a,r5
+// ASM-NEXT: add a,r5
+// ASM-NEXT: xrl a,r6
 NOINLINE uint8_t lost(uint8_t v, uint8_t w) {
     if (v == 0) v = w;
     return (uint8_t)((uint8_t)(v << 1) ^ w);

@@ -29,6 +29,7 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
+#include <bit>
 #include <functional>
 #include <cctype>
 #include <limits>
@@ -1750,6 +1751,36 @@ bool Backend::layout() {
         order.push_back(f);
     };
     for (size_t i = 0; i < funcs.size(); ++i) visit(int(i));
+    auto allocate = [&](mir::Function &MF, bool abiFirst) {
+        allocateRegisters(MF, opts.mergeCopies, abiFirst);
+        if (std::string bad = verifyAllocation(MF); !bad.empty()) {
+            C.error("mcc51", "internal error: register allocation of '" + MF.llvmName + "' " + bad);
+            return false;
+        }
+        lowerParallelCopies(MF);
+        if (opts.peephole) {
+            removeRedundantAccMoves(MF);
+            foldDeadCopies(MF);
+            useIncDec(MF);
+            useDjnz(MF);
+            useBitJumps(MF);
+            compareInPlace(MF);
+            compareWithCjne(MF);
+            incDec16(MF);
+            combineDptrLoads(MF);
+            trackDptr(MF);
+            removeRedundantAccMoves(MF);
+        }
+        MF.clobbers = writtenRegisters(MF);
+        return true;
+    };
+    auto cost = [&](const mir::Function &MF) {
+        int bytes = 0;
+        for (const auto &B : MF.blocks)
+            for (const Inst &I : B.insts) bytes += instSize(C, MF, I);
+        // Break ties in favour of leaving more registers for callers.
+        return std::pair(bytes, std::popcount(MF.clobbers));
+    };
     std::vector<char> done(funcs.size(), 0);
     for (int f : order) {
         FuncInfo &fi = funcs[f];
@@ -1758,26 +1789,15 @@ bool Backend::layout() {
                 if (I.op == Op::LCALL && I.a.kind == Operand::Func)
                     if (auto it = bySym.find(I.a.sym); it != bySym.end() && done[it->second])
                         I.defs = funcs[it->second].MF.clobbers;
-        allocateRegisters(fi.MF, opts.mergeCopies);
-        if (std::string bad = verifyAllocation(fi.MF); !bad.empty()) {
-            C.error("mcc51", "internal error: register allocation of '" + fi.F->getName().str() + "' " + bad);
-            return false;
-        }
-        lowerParallelCopies(fi.MF);
-        if (opts.peephole) {
-            removeRedundantAccMoves(fi.MF);
-            foldDeadCopies(fi.MF);
-            useIncDec(fi.MF);
-            useDjnz(fi.MF);
-            useBitJumps(fi.MF);
-            compareInPlace(fi.MF);
-            compareWithCjne(fi.MF);
-            incDec16(fi.MF);
-            combineDptrLoads(fi.MF);
-            trackDptr(fi.MF);
-            removeRedundantAccMoves(fi.MF);
-        }
-        fi.MF.clobbers = writtenRegisters(fi.MF);
+        // Try the usual loop-weighted order and one that gives argument
+        // and result registers first choice. Compare after copy lowering
+        // and peepholes, when the price of each assignment is visible.
+        auto &MF = fi.MF;
+        if (opts.peephole && MF.numVRegs) {
+            mir::Function alt = MF;
+            if (!allocate(MF, false) || !allocate(alt, true)) return false;
+            if (alt.numSlots <= MF.numSlots && cost(alt) < cost(MF)) MF = std::move(alt);
+        } else if (!allocate(MF, false)) return false;
         done[f] = 1;
     }
     mergeFramelessClones();

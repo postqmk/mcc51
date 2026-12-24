@@ -46,6 +46,7 @@ generated code may rely on is in [ABI.md](ABI.md).
   - [Direct bit operations](#direct-bit-operations)
 - [Registers and calls](#registers-and-calls)
   - [Merged copies](#merged-copies)
+  - [Register assignment](#register-assignment)
   - [Registers kept across calls](#registers-kept-across-calls)
   - [Tail calls](#tail-calls)
   - [Minimal interrupt saves](#minimal-interrupt-saves)
@@ -269,6 +270,14 @@ A value and its copy share one register or byte of RAM where they can, so
 that a loop counter is not copied back in every round. If the frames then do
 not fit in internal RAM, this is turned off (`tests/exec/merge-copies.c`,
 `tests/link/merge-frames.c`).
+
+### Register assignment
+
+The compiler tries assigning registers to the busiest values first, then
+tries giving priority to values copied to or from argument and result
+registers. It compares the bytes after the peephole passes, before branch
+relaxation. The second choice must fit in the same frame or a smaller one.
+On equal size, changing fewer registers wins (`tests/exec/acc-reuse.c`).
 
 ### Registers kept across calls
 
