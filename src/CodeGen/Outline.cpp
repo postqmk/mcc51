@@ -26,14 +26,15 @@ constexpr double kDoubtBytes = 1;
 // lcall. Which sites become acall is only known after linking.
 constexpr int kCallBytes = 3;
 
-// A site at the end of a function jumps instead, which takes 5 clocks: the
-// fragment returns for it.
+// A tail site adds only a jump (5 clocks). So does a fragment whose
+// last call becomes a jump: the callee returns to the original caller.
 constexpr double kJumpTime = 1.0 / 3;
 
 struct Token {
     unsigned id;
     int func, block, inst, size;
     double runs;
+    bool atEnd = false;
     bool call = false; // a call, or a jump to a function that returns for this one
     int leaves = -1;   // bytes of the return that follows: 1 for a ret, 0 for that
                        // of a jump; -1 if the code goes on
@@ -278,6 +279,8 @@ std::vector<Fragment> outlineFragments(Context &C, const std::vector<Function *>
                 if (I.op == Op::LJMP && I.a.kind == Operand::Func) I.op = Op::LCALL, t.leaves = 0;
                 else if (i + 1 < MF.blocks[b].insts.size() && MF.blocks[b].insts[i + 1].op == Op::RET) t.leaves = 1;
                 t.call = I.op == Op::LCALL;
+                t.atEnd = t.leaves >= 0 && b + 1 == MF.blocks.size() &&
+                          i + 1 + t.leaves == MF.blocks[b].insts.size();
                 if (movable(I)) {
                     std::string text = instText(C, MF, I);
                     if (text.empty()) continue; // a move to itself
@@ -300,12 +303,26 @@ std::vector<Fragment> outlineFragments(Context &C, const std::vector<Function *>
         // A ret follows, unless a last call becomes a jump.
         double value = -(body + (tokens[c.starts.front() + c.length - 1].call ? 0 : 1));
         unsigned end = 0;
+        // Keep the full cost threshold for repeats that introduce a
+        // new call/return pair. Credit fall-through only when all sites
+        // can share the return or the last call.
+        bool canFallThrough = std::all_of(c.starts.begin(), c.starts.end(), [&](unsigned s) {
+            const Token &last = tokens[s + c.length - 1];
+            return last.leaves >= 0 || last.call;
+        });
         for (unsigned s : c.starts) {
-            int leaves = tokens[s + c.length - 1].leaves;
-            double time = kBytesPerRun * tokens[s].runs * (leaves < 0 ? 1 : kJumpTime);
-            double site = body + std::max(leaves, 0) - kCallBytes - (anyTime ? 0 : kDoubtBytes + time);
+            const Token &last = tokens[s + c.length - 1];
+            // The first selected site at the physical end of a function
+            // keeps the fragment in place (runInto below). Credit the
+            // whole body there, even when that site runs frequently.
+            bool fall = canFallThrough && last.atEnd;
+            double cost = kDoubtBytes + kBytesPerRun * tokens[s].runs;
+            if (last.leaves >= 0 || last.call) cost *= kJumpTime;
+            double site = body + std::max(last.leaves, 0);
+            if (!fall) site -= kCallBytes + (anyTime ? 0 : cost);
             if (s < end || site <= 0) continue;
             if (std::find(used.begin() + s, used.begin() + s + c.length, true) != used.begin() + s + c.length) continue;
+            if (fall) canFallThrough = false;
             keep.push_back(s);
             value += site;
             end = s + c.length;

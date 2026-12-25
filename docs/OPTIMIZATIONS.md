@@ -460,6 +460,13 @@ has to save more bytes to qualify (`tests/exec/outline-hot.c`). Interrupt
 handlers and explicit accesses to device registers stay in place
 (`tests/exec/outline-excluded.c`). `--no-outline` turns this off.
 
+When every site can share a return or final call, one function can
+fall through into the shared tail at no extra cost.
+That makes it worthwhile to share even a five-byte store followed by a
+return between two cold functions (`tests/exec/outline-fallthrough.c`).
+A tail jump or a call that becomes a jump at the end of a fragment
+adds only the time of a jump.
+
 On SH68F90 a shared fragment can also contain a complete paged copy loop.
 Callers set up DPTR independently. The fragment saves XPAGE, walks the
 two pointers, and restores XPAGE. The allocated instructions must match
