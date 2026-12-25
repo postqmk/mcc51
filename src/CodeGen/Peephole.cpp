@@ -330,6 +330,15 @@ bool isBranchOp(Op op) {
     }
 }
 
+// Only carry setup and copies between known locations can separate the
+// two moves. A direct address or symbol could name ACC or the temporary.
+bool preservesAcc(const Function &MF, const Inst &I) {
+    if (I.defs || I.uses) return false;
+    if (I.op == Op::CLR || I.op == Op::SETB) return I.a.isReg(CY);
+    return I.op == Op::MOV && (I.a.kind == Operand::Dptr || keyOf(MF, I.a).kind != Key::None) &&
+           (I.b.isImm() || keyOf(MF, I.b).kind != Key::None);
+}
+
 // Whether I may read or write DPL or DPH. Calls, assembly and jumps count.
 bool touchesDptr(const Inst &I) {
     if (I.op == Op::TEXT || I.op == Op::ASM || I.op == Op::LCALL || I.op == Op::LJMP || I.op == Op::SJMP ||
@@ -658,9 +667,11 @@ unsigned foldDeadCopies(Function &MF) {
                         }
                     }
                 }
-                // mov R,src ; ... ; mov dpl,R  (R dead after; nothing between
-                // touches DPTR or R, and no branch) -> mov dpl,src ; ...
-                if (I.op == Op::MOV && !I.defs && (I.a.isReg(DPL) || I.a.isReg(DPH))) {
+                // mov R,src ; ... ; mov dst,R -> mov dst,src ; ...
+                // R dies here. Keep the read at its original position,
+                // crossing nothing that touches R or the destination.
+                bool toAcc = I.a.isReg(A) && !I.uses;
+                if (I.op == Op::MOV && !I.defs && (I.a.isReg(DPL) || I.a.isReg(DPH) || toAcc)) {
                     int r = liveIndex(MF, I.b);
                     if (r >= 0 && !live.test(unsigned(r))) {
                         size_t j = i;
@@ -668,10 +679,11 @@ unsigned foldDeadCopies(Function &MF) {
                         while (j-- > 0 && i - j <= 8) {
                             const Inst &K = insts[j];
                             if (K.op == Op::MOV && !K.defs && liveIndex(MF, K.a) == r) {
-                                ok = movExists(MovClass::Direct, movClass(MF, K.b));
+                                ok = movExists(movClass(MF, I.a), movClass(MF, K.b));
                                 break;
                             }
-                            if (K.op == Op::LABEL || isBranchOp(K.op) || touchesDptr(K)) break;
+                            if (toAcc ? !preservesAcc(MF, K) : K.op == Op::LABEL || isBranchOp(K.op) || touchesDptr(K))
+                                break;
                             UseDef ku = useDef(MF, K);
                             if (ku.all || ku.use.test(unsigned(r)) || ku.def.test(unsigned(r))) break;
                         }

@@ -393,7 +393,10 @@ fragments](#shared-fragments).
   of the same immediate. This saves flash from two copies of zero or
   three of another byte (`tests/exec/immediates.c`).
 - A move to a register that is not read again is dropped. Two moves through
-  such a register become one.
+  such a register become one. When the destination is A, carry setup
+  and independent register or frame copies may separate the moves.
+  For example, a remainder can go straight from B to A before a right
+  shift (`tests/exec/acc-load.c`).
 - Addition and bitwise AND, OR and XOR can swap operands to keep using
   the value in A. For example, a table read followed by a mask becomes
   `movc a,@a+dptr` and `anl a,mask` (`tests/exec/commute.c`).
