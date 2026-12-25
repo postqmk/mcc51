@@ -267,6 +267,10 @@ from the same block move behind the test. Loads stay in place
 - A branch tests the compared bytes directly, without a 0 or 1 in between.
 - An ordered comparison with a constant adds the constant's complement and
   tests the carry, which can skip low bytes (`tests/exec/cmp-const.c`).
+- Starting a subtraction with `setb c` tests `x <= y` instead of `x < y`.
+  This saves complementing the carry for inclusive results and lets a
+  branch compare in reverse order when the second byte is already in A
+  (`tests/exec/cmp-borrow.c`).
 - `x < 0` and its relatives look at the top byte only
   (`tests/exec/sign-test.c`).
 - A `bool` that is only tested is not masked first

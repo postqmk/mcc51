@@ -198,8 +198,8 @@ private:
     // predicate holds and F otherwise; next is the label placed after.
     void condBranch(Value *cond, int T, int Fl, int next);
     void compareBranch(CmpInst::Predicate pred, Value *x, Value *y, int T, int Fl, int next);
-    // Carry := x <u y (borrow of x - y), comparing n bytes, optionally signed.
-    void subtractCompare(Value *x, Value *y, bool isSigned);
+    // Carry := x < y (or x <= y with an initial borrow).
+    void subtractCompare(Value *x, Value *y, bool isSigned, bool inclusive = false);
     std::optional<bool> addCompare(Value *x, Value *y, bool isSigned);
     bool foldableCompare(const Value *cond) const;
     // A boolean loaded from bit memory only to test it: jb/jnb at the test.
@@ -1217,15 +1217,16 @@ bool Selector::fusedBitLoad(const Value *V, Operand *bit) {
 
 static bool isZero(const Operand &b) { return b.kind == Operand::Imm && b.value == 0; }
 
-// Sets the carry if x < y. Changes A, and B when both are signed variables.
-void Selector::subtractCompare(Value *x, Value *y, bool isSigned) {
+// SUBB borrows for x < y, or x <= y with an initial borrow of one.
+// Changes A, and B when both are signed variables.
+void Selector::subtractCompare(Value *x, Value *y, bool isSigned, bool inclusive) {
     unsigned n = std::max(sizeOf(x), sizeOf(y));
-    if (auto *K = dyn_cast<Constant>(y); K && K->isNullValue() && isSigned) {
+    if (auto *K = dyn_cast<Constant>(y); K && K->isNullValue() && isSigned && !inclusive) {
         toA(x, n - 1);
         emit(Op::RLC, Operand::reg(A));
         return;
     }
-    emit(Op::CLR, Operand::reg(CY));
+    emit(inclusive ? Op::SETB : Op::CLR, Operand::reg(CY));
     for (unsigned i = 0; i < n; ++i) {
         bool top = isSigned && i == n - 1;
         Operand yb = byteOf(y, i);
@@ -1324,11 +1325,17 @@ void Selector::compareBranch(CmpInst::Predicate pred, Value *x, Value *y, int T,
     case CmpInst::ICMP_ULE: case CmpInst::ICMP_SLE: swap = true; wantCarry = false; break;
     default: break;
     }
-    (void)n;
     if (swap) std::swap(x, y);
     bool signTest = isSigned && match(y, PatternMatch::m_Zero());
+    // If y is still in A, test y <= x instead of x < y. The ordinary
+    // accumulator and dead copy passes can then drop the round trip.
+    const Inst &last = MF.blocks[cur_].insts.back();
+    bool reverse = !isSigned && n == 1 && last.op == Op::MOV && last.b.isReg(A) && last.a == byteOf(y, 0);
     if (auto inverted = signTest ? std::nullopt : addCompare(x, y, isSigned)) wantCarry ^= *inverted;
-    else subtractCompare(x, y, isSigned);
+    else if (reverse) {
+        subtractCompare(y, x, false, true);
+        wantCarry = !wantCarry;
+    } else subtractCompare(x, y, isSigned);
     int onCarry = wantCarry ? T : Fl, onNoCarry = wantCarry ? Fl : T;
     if (next == onNoCarry) branch(Op::JC, {}, {}, onCarry);
     else {
@@ -1395,8 +1402,12 @@ void Selector::selectICmp(ICmpInst &I) {
         default: break;
         }
         if (swap) std::swap(x, y);
-        subtractCompare(x, y, CmpInst::isSigned(pred));
-        if (invert) emit(Op::CPL, Operand::reg(CY));
+        // An inclusive comparison saves CPL C. Keep constants on the
+        // right for immediate subtraction and the signed zero test.
+        bool inclusive = invert && !isa<Constant>(y);
+        if (inclusive) std::swap(x, y);
+        subtractCompare(x, y, CmpInst::isSigned(pred), inclusive);
+        if (invert && !inclusive) emit(Op::CPL, Operand::reg(CY));
     }
     emit(Op::CLR, Operand::reg(A));
     emit(Op::RLC, Operand::reg(A));
