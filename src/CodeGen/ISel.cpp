@@ -170,13 +170,13 @@ private:
     void selectSelect(SelectInst &I);
     struct Stream {
         const BasicBlock *latch;
-        PtrConst primary, secondary;
+        PtrConst primary, firstInput, secondInput; // DPTR, then any additional inputs
         Operand counter, savedPage;
         unsigned trips = 0;
     };
     DenseMap<const BasicBlock *, Stream> streams_;
     DenseMap<std::pair<const BasicBlock *, const BasicBlock *>, Operand> restorePage_;
-    enum class Pointer { Primary, Secondary, Paged };
+    enum class Pointer { Primary, Secondary, PagedR0, PagedR1 };
     DenseMap<const Instruction *, Pointer> streamed_;
     DenseMap<const CondBrInst *, BasicBlock *> backedges_;
     DenseSet<const Instruction *> omitted_;
@@ -1797,8 +1797,8 @@ Instruction *Selector::pagedStream(LoadInst &first) {
     return next;
 }
 
-// Carry one or two XRAM addresses around a loop instead of recomputing
-// base + index on every access. The header reads each stream once per
+// Carry up to three XRAM addresses around a loop instead of recomputing
+// base + index on every access. The header reads each input once per
 // iteration. Keep the last pointer on its element until the latch, so
 // conditional stores can write it back. No calls or other DPTR users.
 void Selector::findStreams() {
@@ -1832,7 +1832,7 @@ void Selector::findStreams() {
         if (!iv || iv->getParent() != head || iv->getNumIncomingValues() != 2 ||
             iv->getIncomingValueForBlock(tail) != cmp->getOperand(0) ||
             !match(iv->getIncomingValue(1 - iv->getBasicBlockIndex(tail)), PatternMatch::m_Zero())) continue;
-        SmallVector<LoadInst *, 2> reads;
+        SmallVector<LoadInst *, 3> reads;
         SmallVector<StoreInst *, 2> writes;
         bool ok = true;
         for (auto *bb : L->blocks())
@@ -1849,20 +1849,42 @@ void Selector::findStreams() {
                            I.getOpcode() != Instruction::Xor)
                     ok = false;
             }
-        if (!ok || reads.empty() || reads.size() > (C.cpu->dualDptr ? 2u : 1u)) continue;
-        Stream S{tail, {}, {}, {}, {}};
-        for (auto *r : reads) {
+        if (!ok || reads.empty() || reads.size() > 3) continue;
+        // The last stream uses DPTR, so a conditional store can write
+        // the current element before advancing, even for a pure output.
+        SmallVector<Value *, 3> ptrs;
+        for (auto *r : reads) ptrs.push_back(r->getPointerOperand());
+        if (!writes.empty() && writes.front()->getPointerOperand() != ptrs.back()) {
+            if (reads.size() != 2 || !C.cpu->xpage) continue;
+            ptrs.push_back(writes.front()->getPointerOperand());
+        }
+        for (auto *w : writes)
+            if (w->getPointerOperand() != ptrs.back()) ok = false;
+        if (!ok || (ptrs.size() > 1 && !C.cpu->dualDptr)) continue;
+        Stream S{};
+        S.latch = tail;
+        for (size_t i = 0; i < ptrs.size(); ++i) {
             FoldedGEP g;
-            if (r->getPointerAddressSpace() != AS_XDATA || !foldedGEP(r->getPointerOperand(), &g) ||
+            if (ptrs[i]->getType()->getPointerAddressSpace() != AS_XDATA || !foldedGEP(ptrs[i], &g) ||
                 g.index != iv || C.globals.at(g.base.gv).kind != GlobalPlace::Xram) {
                 ok = false;
                 break;
             }
-            (r == reads.back() ? S.primary : S.secondary) = g.base;
+            if (i + 1 == ptrs.size()) S.primary = g.base;
+            else if (!i) S.firstInput = g.base;
+            else S.secondInput = g.base;
         }
-        for (auto *w : writes)
-            if (w->getPointerOperand() != reads.back()->getPointerOperand()) ok = false;
         if (!ok) continue;
+        // R0 and R1 share a high byte. Check both ranges before
+        // dropping any induction-variable instructions.
+        auto page = [&](const PtrConst &ptr) -> int {
+            if (!ptr.gv || !C.cpu->xpage) return -1;
+            const auto &p = C.globals.at(ptr.gv);
+            if (!p.onePage() || ptr.offset < 0 || uint64_t(ptr.offset) + trips > p.size) return -1;
+            return int(p.addr >> 8);
+        };
+        int firstPage = page(S.firstInput);
+        if (ptrs.size() == 3 && (firstPage < 0 || page(S.secondInput) != firstPage)) continue;
         // If only the addresses need the index, count down instead.
         // An early exit may also use the comparison or the index itself.
         auto addressOnly = [&](User *u) {
@@ -1882,22 +1904,16 @@ void Selector::findStreams() {
             if (relay) omitted_.insert(relay);
             omitted_.insert(cast<Instruction>(next));
         }
-        // Leave DPTR on the last read for conditional writes. The
-        // first read can use @R0 if no increment between reads carries
-        // into XPAGE. Frame addresses are unknown until after allocation.
-        if (C.cpu->xpage && reads.size() == 2) {
-            const auto &p = C.globals.at(S.secondary.gv);
-            int64_t off = S.secondary.offset;
-            if (!p.frame && p.onePage() && off >= 0 && off + trips <= p.size) {
-                S.savedPage = Operand::vreg(MF.newVReg());
-                SmallVector<Loop::Edge, 4> exits;
-                L->getExitEdges(exits);
-                for (auto edge : exits) restorePage_[edge] = S.savedPage;
-            }
+        if (firstPage >= 0) {
+            S.savedPage = Operand::vreg(MF.newVReg());
+            SmallVector<Loop::Edge, 4> exits;
+            L->getExitEdges(exits);
+            for (auto edge : exits) restorePage_[edge] = S.savedPage;
         }
         streams_[head] = S;
-        if (reads.size() == 2) streamed_[reads.front()] = S.savedPage.isVReg() ? Pointer::Paged : Pointer::Secondary;
-        streamed_[reads.back()] = Pointer::Primary;
+        if (ptrs.size() > 1) streamed_[reads[0]] = firstPage >= 0 ? Pointer::PagedR0 : Pointer::Secondary;
+        if (ptrs.size() == 3) streamed_[reads[1]] = Pointer::PagedR1;
+        if (ptrs.size() == reads.size()) streamed_[reads.back()] = Pointer::Primary;
         for (auto *w : writes) streamed_[w] = Pointer::Primary;
         backedges_[br] = head;
     }
@@ -1906,9 +1922,10 @@ void Selector::findStreams() {
 void Selector::selectLoad(LoadInst &I) {
     if (auto it = streamed_.find(&I); it != streamed_.end()) {
         Operand inscon = Operand::dir(kSfrInscon);
-        if (it->second == Pointer::Paged) {
-            emit(Op::MOVX, Operand::reg(A), Operand::of(Operand::IndR0)).uses = bit(R0);
-            emit(Op::INC, Operand::reg(R0));
+        if (it->second == Pointer::PagedR0 || it->second == Pointer::PagedR1) {
+            Phys r = it->second == Pointer::PagedR0 ? R0 : R1;
+            emit(Op::MOVX, Operand::reg(A), Operand::of(r == R0 ? Operand::IndR0 : Operand::IndR1)).uses = bit(r);
+            emit(Op::INC, Operand::reg(r));
             fromA(dst(&I, 0));
             return;
         }
@@ -2362,12 +2379,13 @@ void Selector::phiCopies(const BasicBlock *from, const BasicBlock *to) {
     if (auto it = restorePage_.find({from, to}); it != restorePage_.end())
         emit(Op::MOV, Operand::dir(kSfrXpage), it->second);
     if (auto it = streams_.find(to); it != streams_.end() && from != it->second.latch) {
-        const auto &[tail, p, q, counter, saved, trips] = it->second;
+        const auto &[tail, p, q, r, counter, saved, trips] = it->second;
         if (trips) emit(Op::MOV, counter, Operand::imm(int(trips)));
         if (saved.isVReg()) {
             emit(Op::MOV, saved, Operand::dir(kSfrXpage));
             emit(Op::MOV, Operand::dir(kSfrXpage), Operand::immSym(q.sym, int(q.offset), 1));
             emit(Op::MOV, Operand::reg(R0), Operand::immSym(q.sym, int(q.offset), 0));
+            if (r.sym >= 0) emit(Op::MOV, Operand::reg(R1), Operand::immSym(r.sym, int(r.offset), 0));
         } else if (q.sym >= 0) {
             emit(Op::MOV, Operand::dir(kSfrDpl1), Operand::immSym(q.sym, int(q.offset), 0));
             emit(Op::MOV, Operand::dir(kSfrDph1), Operand::immSym(q.sym, int(q.offset), 1));

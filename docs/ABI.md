@@ -289,6 +289,8 @@ Under `sh68f90`:
   leaving DPTR on the other range.
   In a two-array scan, R0 can also walk the first array if its entire
   range lies in a single XRAM page. DPTR walks the second array.
+  In a three-array scan R0 and R1 can read two arrays on the same
+  page while DPTR reads or writes the third.
   On a Sink87G RGB with an MCU marked BYK916, a USB hardware test
   compared `MOVX A,@R0` using XPAGE against `MOVX A,@DPTR`. Reads
   matched across 0x0000–0x0FFF with interrupts masked per byte and

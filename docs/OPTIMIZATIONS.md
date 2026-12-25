@@ -481,7 +481,9 @@ When the compiler can place the first array entirely within one 256-byte
 page, it can instead read it with `movx a,@r0` and increment R0. This
 saves two pointer switches per iteration. The loop borrows XPAGE and
 restores it on every exit, including an early mismatch
-(`tests/exec/xpage-scan.c`, `-mno-xpage`).
+(`tests/exec/xpage-scan.c`, `-mno-xpage`). If two inputs share a page,
+R0 and R1 can walk them together. DPTR then handles a third array, even
+when the loop only writes some of its elements (`tests/exec/xpage-three.c`).
 
 ### Paged peripheral stores
 
