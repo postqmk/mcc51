@@ -287,16 +287,20 @@ Under `sh68f90`:
   the same, including when source and destination overlap.
   In a two-array scan, R0 can also walk the first array if its entire
   range lies in a single XRAM page. DPTR walks the second array.
+  On a Sink87G RGB with an MCU marked BYK916, a USB hardware test
+  compared `MOVX A,@R0` using XPAGE against `MOVX A,@DPTR`. Reads
+  matched across 0x0000–0x0FFF with interrupts masked per byte and
+  on a test pattern in pages 0–2 with interrupts enabled.
 - **Interrupt contract for XPAGE.** Each generated stream saves the incoming
   page, selects the needed page and restores it on every exit before any
   call or other user code. An interrupt may see any page. Handlers that
-  explicitly use XPAGE
-  (including through callees or assembly) must set their own page and
-  preserve the interrupted value. Foreground code may still use the SFR,
-  for example in a flash programming sequence with interrupts masked.
+  explicitly use XPAGE (including through callees or assembly) must set
+  their own page and preserve the interrupted value. Foreground code
+  may still use the SFR, for example in a flash programming sequence
+  with interrupts masked.
   Link with `-mno-xpage` to keep DPTR1 without borrowing XPAGE on boards
   where the peripheral mapping or interrupt contract is uncertain.
-  The link stamp records whether paged stores are enabled.
+  The link stamp's `xpage` flag covers both paged reads and stores.
 - The compiler uses 8-bit `MUL` and `DIV` and expects `INSCON` bits 2 and
   3 and `AUXC` (0xF1) in their reset state.
 
