@@ -1694,8 +1694,37 @@ int Backend::assembleAndLink(bool pageErrorsOk) {
     return 0;
 }
 
-// An instruction in a listing sdld relocated: address, bytes and line.
-static const std::regex row(R"(^\s+([0-9A-F]{4,8})\s+((?:[0-9A-F]{2}\s)+)\s*\[\s*\d+\]\s+(\d+)\s)");
+// An instruction in a listing sdld relocated.
+struct ListedInst {
+    unsigned at;
+    std::vector<unsigned> bytes;
+    int line;       // of the assembly file, from 1
+    bool pageError; // sdld writes the error before the row it relocates
+};
+
+// The instructions of an assembly file at their final addresses.
+static std::optional<std::vector<ListedInst>> readListing(StringRef asmFile) {
+    static const std::regex row(R"(^\s+([0-9A-F]{4,8})\s+((?:[0-9A-F]{2}\s)+)\s*\[\s*\d+\]\s+(\d+)\s)");
+    auto buf = MemoryBuffer::getFile(asmFile.drop_back(4) + ".rst");
+    if (!buf) {
+        errs() << "mcc51: cannot read the listing of " << asmFile << "\n";
+        return std::nullopt;
+    }
+    std::vector<ListedInst> result;
+    bool pageError = false;
+    for (StringRef rest = (*buf)->getBuffer(), line; !rest.empty();) {
+        std::tie(line, rest) = rest.split('\n');
+        std::cmatch m;
+        if (std::regex_search(line.begin(), line.end(), m, row)) {
+            ListedInst I{unsigned(std::stoul(m[1].str(), nullptr, 16)), {}, std::stoi(m[3].str()), pageError};
+            std::istringstream bytes(m[2].str());
+            for (std::string x; bytes >> x;) I.bytes.push_back(unsigned(std::stoul(x, nullptr, 16)));
+            result.push_back(std::move(I));
+        }
+        pageError = line.contains("2K Page relocation error");
+    }
+    return result;
+}
 
 // The functions with their hashes, the block to count passes of main's loop
 // by, and where each block with a name starts.
@@ -1708,17 +1737,11 @@ bool Backend::writeProfileMap() {
         for (const std::string &hash : all) os << "function " << name << " " << hash << "\n";
     std::map<const BasicBlock *, std::string> at;
     for (const auto &[path, lines] : blockLines) {
-        auto buf = MemoryBuffer::getFile(path.substr(0, path.size() - 4) + ".rst");
-        if (!buf) {
-            errs() << "mcc51: cannot read the listing of " << path << "\n";
-            return false;
-        }
-        for (StringRef rest = (*buf)->getBuffer(), line; !rest.empty();) {
-            std::tie(line, rest) = rest.split('\n');
-            std::cmatch m;
-            if (!std::regex_search(line.begin(), line.end(), m, row)) continue;
-            if (auto it = lines.find(std::stoi(m[3].str())); it != lines.end()) at.try_emplace(it->second, m[1].str());
-        }
+        auto listing = readListing(path);
+        if (!listing) return false;
+        for (const ListedInst &I : *listing)
+            if (auto it = lines.find(I.line); it != lines.end())
+                at.try_emplace(it->second, utohexstr(I.at, false, 6));
     }
     // A header without code of its own goes on to one block.
     const BasicBlock *pass = passBlock;
@@ -1734,6 +1757,13 @@ bool Backend::writeProfileMap() {
         if (at.count(BB)) named[name] = at[BB];
     for (const auto &[name, address] : named) os << "block " << address << " " << name << "\n";
     return writeFile(opts.profileMap, text);
+}
+
+// Whether a short call or jump does not reach its target. The CPU takes the
+// page of the next instruction. sdld checks the page of this one, and they
+// differ at the end of a page.
+static bool outOfPage(unsigned at, const std::vector<unsigned> &bytes, bool pageError) {
+    return pageError || (bytes.size() == 2 && (at & 0x7ff) >= 0x7fe);
 }
 
 // Plan once, from the all-long link. Estimate where each instruction
@@ -1844,37 +1874,18 @@ bool Backend::relaxPagedSites() {
         for (const auto &path : asmFiles) {
             if (!plan && !siteLines.count(path)) continue;
             const auto &lines = siteLines[path];
-            auto buf = MemoryBuffer::getFile(path.substr(0, path.size() - 4) + ".rst");
-            if (!buf) {
-                errs() << "mcc51: cannot read the listing of " << path << "\n";
-                return false;
-            }
-            SmallVector<StringRef> rows;
-            (*buf)->getBuffer().split(rows, '\n');
-            for (size_t i = 0; i < rows.size(); ++i) {
-                std::cmatch m;
-                if (!std::regex_search(rows[i].begin(), rows[i].end(), m, row)) continue;
+            auto listing = readListing(path);
+            if (!listing) return false;
+            for (const auto &[at, b, line, pageError] : *listing) {
                 if (plan) {
                     // The first and last instructions suffice to estimate
-                    // unit extents. Each listed byte takes three columns.
-                    unsigned addr = unsigned(std::stoul(m[1].str(), nullptr, 16));
-                    layout.starts.try_emplace(path, addr);
-                    layout.end = addr + unsigned(m[2].length() / 3);
+                    // unit extents.
+                    layout.starts.try_emplace(path, at);
+                    layout.end = at + unsigned(b.size());
                 }
-                auto it = lines.find(std::stoi(m[3].str()));
+                auto it = lines.find(line);
                 if (it == lines.end()) continue;
-                // sdld writes the error before the row it relocates.
-                if (i > 0 && rows[i - 1].contains("2K Page relocation error")) {
-                    bad.insert(it->second);
-                    continue;
-                }
-                std::istringstream bytes(m[2].str());
-                std::vector<unsigned> b;
-                for (std::string x; bytes >> x;) b.push_back(unsigned(std::stoul(x, nullptr, 16)));
-                unsigned at = unsigned(std::stoul(m[1].str(), nullptr, 16));
-                if (b.size() == 2 && (at & 0x7ff) >= 0x7fe) {
-                    // The CPU takes the page of the next instruction. sdld
-                    // checks the page of this one, and they differ here.
+                if (outOfPage(at, b, pageError)) {
                     bad.insert(it->second);
                     continue;
                 }
