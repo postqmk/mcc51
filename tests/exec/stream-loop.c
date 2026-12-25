@@ -42,6 +42,9 @@ NOINLINE uint8_t equal(void) {
 // DUAL-LABEL: _update:
 // DUAL-DAG: mov 0x84,#_x
 // DUAL-DAG: mov 0x84,#_z
+// DUAL: xrl a,[[BYTE:r[0-7]]]
+// DUAL: jz _update
+// DUAL: mov a,[[BYTE]]
 // DUAL: movx @dptr,a
 // DUAL: inc dptr
 // DUAL-NEXT: djnz

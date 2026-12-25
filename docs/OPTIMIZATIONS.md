@@ -406,7 +406,9 @@ fragments](#shared-fragments).
 - A branch to a jump goes straight to where the jump leads
   (`tests/exec/thread-jumps.c`).
 - A branch around a jump becomes the opposite branch
-  (`tests/exec/invert-branches.c`).
+  (`tests/exec/invert-branches.c`). For a byte comparison with a register
+  or frame slot, `xrl` followed by `jz` can replace `cjne` and the jump
+  when neither path needs A or carry (`tests/exec/stream-loop.c`).
 - Conditional branches too far from their target can share a nearby jump
   to it. A distant bit test uses the opposite test to skip the jump
   (`tests/exec/shared-jump.c`).

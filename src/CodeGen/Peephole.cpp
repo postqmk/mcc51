@@ -1236,6 +1236,11 @@ unsigned useDjnz(Function &MF) {
 }
 
 unsigned invertBranches(Function &MF) {
+    // Take liveness before any branches are redirected. The jump
+    // they skip is only erased after this walk.
+    computeCFG(MF);
+    auto live = liveInputs(MF);
+    unsigned folded = 0;
     std::set<int> referenced = referencedLabels(MF);
     // The code in order, as instructions and labels.
     struct Item {
@@ -1255,6 +1260,7 @@ unsigned invertBranches(Function &MF) {
         Inst &J = inst(k);
         Op inverse;
         switch (J.op) {
+        case Op::CJNE: inverse = Op::JZ; break;
         case Op::JZ: inverse = Op::JNZ; break;
         case Op::JNZ: inverse = Op::JZ; break;
         case Op::JC: inverse = Op::JNC; break;
@@ -1263,7 +1269,7 @@ unsigned invertBranches(Function &MF) {
         case Op::JNB: inverse = Op::JB; break;
         default: continue;
         }
-        Operand &target = J.op == Op::JB || J.op == Op::JNB ? J.b : J.a;
+        Operand &target = J.op == Op::CJNE ? J.c : J.op == Op::JB || J.op == Op::JNB ? J.b : J.a;
         if (target.kind != Operand::Label) continue;
         // Only the branch falling through may reach the jump.
         size_t j = k + 1;
@@ -1274,6 +1280,22 @@ unsigned invertBranches(Function &MF) {
         bool over = false;
         for (size_t l = j + 1; l < code.size() && code[l].label >= 0; ++l) over |= code[l].label == target.value;
         if (!over) continue;
+        if (J.op == Op::CJNE) {
+            // CJNE has no inverse. For a register operand, XRL A,Rn
+            // followed by JZ saves two bytes. It destroys A and leaves
+            // carry unchanged, so both results must die on both edges.
+            const Block &B = MF.blocks[code[k].block];
+            if (!J.a.isReg(A) || !J.b.isVReg() || code[k].index + 1 != B.insts.size()) continue;
+            unsigned n = livePlaces(MF);
+            if (std::any_of(B.succs.begin(), B.succs.end(),
+                            [&](int s) { return live[s][n - 2] || live[s][n - 1]; })) continue;
+            J.op = Op::XRL;
+            J.c = {};
+            inst(j).op = inverse;
+            ++folded;
+            k = j;
+            continue;
+        }
         J.op = inverse;
         target = Jump.a;
         dropped.push_back(j);
@@ -1282,7 +1304,7 @@ unsigned invertBranches(Function &MF) {
         auto &insts = MF.blocks[code[*it].block].insts;
         insts.erase(insts.begin() + long(code[*it].index));
     }
-    return unsigned(dropped.size());
+    return folded + unsigned(dropped.size());
 }
 
 unsigned inlineReturns(Function &MF) {
