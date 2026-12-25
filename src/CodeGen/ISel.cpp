@@ -59,6 +59,7 @@ struct Addr {
     Operand table;
     int tableOffset = 0;
     int pageSym = -1; // XramPtr with symIndex: an object within one page (GlobalPlace::onePage)
+    unsigned pageRoom = 0; // bytes from a constant XRAM address through this page and object
     bool genericXram = false; // XramPtr from a generic pointer: high byte needs +0x40
 };
 
@@ -1403,7 +1404,14 @@ Addr Selector::address(Value *ptr, unsigned as) {
             a.mode = Addr::Bit;
             a.base = Operand{Operand::BitSym, 0, 0, pc.sym, int(pc.offset)};
             return a;
-        case GlobalPlace::Xram: a.mode = Addr::XramConst; a.base = symOp; return a;
+        case GlobalPlace::Xram:
+            a.mode = Addr::XramConst;
+            a.base = symOp;
+            if (!place.frame && pc.offset >= 0 && pc.offset < place.size) {
+                unsigned off = unsigned(pc.offset);
+                a.pageRoom = std::min(place.size - off, 256u - ((place.addr + off) & 255));
+            }
+            return a;
         case GlobalPlace::Code: a.mode = Addr::CodeConst; a.base = symOp; return a;
         case GlobalPlace::Idata: a.mode = Addr::IdataConst; a.base = Operand::immSym(pc.sym, int(pc.offset), 0); return a;
         }
@@ -2112,7 +2120,31 @@ bool Selector::copyLoop(Addr &d, Addr *src, uint64_t n, Value *value) {
             emit(Op::MOVX, Operand::reg(A), Operand::of(Operand::IndDptr));
         }
     };
-    if (src && C.cpu->dualDptr) {
+    Operand saved;
+    // Keep DPTR on the possibly crossing side. INC R0 is sufficient
+    // on the other side, even if the last increment wraps. Leave
+    // interrupt handlers on the existing dual-DPTR path.
+    if (src && C.cpu->xpage && !MF.interrupt && !MF.naked && (d.pageRoom >= n || src->pageRoom >= n)) {
+        bool pagedDst = d.pageRoom >= n;
+        Operand base = pagedDst ? d.base : src->base;
+        setDptr(pagedDst ? *src : d);
+        saved = Operand::vreg(MF.newVReg());
+        emit(Op::MOV, saved, Operand::dir(kSfrXpage));
+        emit(Op::MOV, Operand::dir(kSfrXpage), Operand::immSym(base.sym, base.offset, 1));
+        emit(Op::MOV, Operand::reg(R0), Operand::immSym(base.sym, base.offset, 0));
+        counter();
+        jump(loop);
+        startBlock(loop);
+        if (!pagedDst) {
+            emit(Op::MOVX, Operand::reg(A), Operand::of(Operand::IndR0)).uses = bit(R0);
+            emit(Op::MOVX, Operand::of(Operand::IndDptr), Operand::reg(A));
+        } else {
+            load();
+            emit(Op::MOVX, Operand::of(Operand::IndR0), Operand::reg(A)).uses = bit(R0);
+        }
+        emit(Op::INC, Operand::reg(R0));
+        emit(Op::INC, Operand::of(Operand::Dptr));
+    } else if (src && C.cpu->dualDptr) {
         // DPL1 and DPH1 are written directly while DPS is clear.
         Operand dpl1 = Operand::dir(int(kSfrDpl1)), dph1 = Operand::dir(int(kSfrDph1));
         Operand inscon = Operand::dir(int(kSfrInscon));
@@ -2172,6 +2204,7 @@ bool Selector::copyLoop(Addr &d, Addr *src, uint64_t n, Value *value) {
     emit(Op::DJNZ, clo, Operand::label(loop));
     if (n > 256) emit(Op::DJNZ, chi, Operand::label(loop));
     startBlock(newLabel());
+    if (saved.isVReg()) emit(Op::MOV, Operand::dir(kSfrXpage), saved);
     return true;
 }
 

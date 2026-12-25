@@ -467,6 +467,10 @@ what interrupt handlers and assembly have to respect.
 Copy loops keep the source in DPTR and the destination in DPTR1, instead of
 reloading one pointer twice per byte. This pays from 6 bytes on
 (`tests/exec/dual-dptr.c`). The startup code copies the same way.
+When either XRAM slice fits in a single
+page, R0 can walk that slice using XPAGE and DPTR walks the other.
+This avoids switching pointers inside the loop, even if the containing
+object spans pages (`tests/exec/xpage-copy.c`).
 
 In [array scans](#array-scans) with two XRAM byte loads, DPTR1 reads the
 first byte and advances immediately. DPTR reads the second and stays on

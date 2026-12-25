@@ -3,7 +3,9 @@
 // Between objects, through pointers, from CODE and onto itself; the bytes
 // around the destination stay as they are.
 // RUN: rm -rf %t && mkdir -p %t/dual %t/one
-// RUN: %run --keep %t/dual --link=-mcpu=sh68f90 %s | FileCheck %s
+// RUN: %run --keep %t/paged --link=-mcpu=sh68f90 %s | FileCheck %s
+// RUN: FileCheck %s --check-prefix=PAGED < %t/paged/u0_copy-short.asm
+// RUN: %run --keep %t/dual --link=-mcpu=sh68f90 --link=-mno-xpage %s | FileCheck %s
 // RUN: FileCheck %s --check-prefix=DUAL < %t/dual/u0_copy-short.asm
 // RUN: %run --keep %t/one %s | FileCheck %s
 // RUN: FileCheck %s --check-prefix=ONE < %t/one/u0_copy-short.asm
@@ -60,10 +62,24 @@
 
 volatile uint8_t seed = 0x31;
 
+// PAGED-LABEL: _object5:
+// PAGED-NOT: djnz
+// PAGED-LABEL: _pointer5:
 // DUAL-LABEL: _object5:
 // DUAL-NOT: djnz
 // DUAL-LABEL: _pointer5:
 COPY(5)
+// PAGED-LABEL: _object6:
+// PAGED: movx a,@dptr
+// PAGED-NEXT: movx @r0,a
+// PAGED-NEXT: inc r0
+// PAGED-NEXT: inc dptr
+// PAGED-NEXT: djnz
+// PAGED-LABEL: _pointer6:
+// Both callers pass the same destination, including the self-copy.
+// PAGED: movx a,@dptr
+// PAGED-NEXT: movx @r0,a
+// PAGED: djnz
 // DUAL-LABEL: _object6:
 // DUAL: inc 0x86
 // DUAL: djnz

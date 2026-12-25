@@ -285,12 +285,17 @@ Under `sh68f90`:
   Each step can add a constant and write a constant to a second register
   array before writing the result. The order and number of accesses stay
   the same, including when source and destination overlap.
+  A copy can use R0 for either XRAM range if it fits in one page,
+  leaving DPTR on the other range.
   In a two-array scan, R0 can also walk the first array if its entire
   range lies in a single XRAM page. DPTR walks the second array.
   On a Sink87G RGB with an MCU marked BYK916, a USB hardware test
   compared `MOVX A,@R0` using XPAGE against `MOVX A,@DPTR`. Reads
   matched across 0x0000–0x0FFF with interrupts masked per byte and
   on a test pattern in pages 0–2 with interrupts enabled.
+  Firmware whose copies store with `MOVX @R0,A` has run on the same
+  board. A 12-byte copy into XRAM came back correct in all 11,549 USB
+  replies checked, with the PWM interrupt running.
 - **Interrupt contract for XPAGE.** Each generated stream saves the incoming
   page, selects the needed page and restores it on every exit before any
   call or other user code. An interrupt may see any page. Handlers that
