@@ -182,6 +182,7 @@ private:
     DenseMap<const Instruction *, Pointer> streamed_;
     DenseMap<const CondBrInst *, BasicBlock *> backedges_;
     DenseSet<const Instruction *> omitted_;
+    DenseMap<SelectInst *, SmallVector<Instruction *, 4>> selectAddresses_;
     void findStreams();
     Instruction *pagedStream(LoadInst &first);
     void selectLoad(LoadInst &I);
@@ -431,6 +432,22 @@ bool Selector::run() {
             if (!I.dsts.empty()) MF.blocks[cur_].insts.push_back(std::move(I));
             // Only now are the argument registers free to receive these.
             for (auto &[d, s] : overflow) emit(Op::MOV, d, s);
+        }
+        // The select will branch anyway. Postpone one private chain
+        // of address computations until we know that address is needed.
+        // Leave loads (including volatile reads) at their original sites.
+        for (Instruction &I : BB) {
+            auto *S = dyn_cast<SelectInst>(&I);
+            if (!S || !S->getType()->isPointerTy() || S->use_empty() || MF.naked) continue;
+            for (Value *V : {S->getTrueValue(), S->getFalseValue()}) {
+                auto *P = dyn_cast<Instruction>(V);
+                while (P && P->getParent() == &BB && P->hasOneUse() && isa<GetElementPtrInst, AddrSpaceCastInst>(P)) {
+                    selectAddresses_[S].push_back(P);
+                    omitted_.insert(P);
+                    P = dyn_cast<Instruction>(P->getOperand(0));
+                }
+                if (selectAddresses_.contains(S)) break;
+            }
         }
         for (Instruction *ip = &BB.front(); ip;) {
             Instruction &I = *ip;
@@ -1390,11 +1407,21 @@ void Selector::selectSelect(SelectInst &I) {
     unsigned n = sizeOf(&I);
     Value *t = I.getTrueValue(), *f = I.getFalseValue();
     std::vector<int> d = regs(&I);
+    auto chain = selectAddresses_.find(&I);
+    bool invert = chain != selectAddresses_.end() && chain->second.front() == f;
+    if (invert) std::swap(t, f);
     // The destination is written on both paths; source vregs stay intact.
     for (unsigned i = 0; i < n; ++i) copy(Operand::vreg(d[i]), byteOf(f, i));
     int Lt = newLabel(), Ldone = newLabel();
-    condBranch(I.getCondition(), Lt, Ldone, Lt);
+    condBranch(I.getCondition(), invert ? Ldone : Lt, invert ? Lt : Ldone, Lt);
     startBlock(Lt);
+    if (chain != selectAddresses_.end()) {
+        for (Instruction *P : llvm::reverse(chain->second)) {
+            srcInst_ = P;
+            select(*P);
+        }
+        srcInst_ = &I;
+    }
     for (unsigned i = 0; i < n; ++i) copy(Operand::vreg(d[i]), byteOf(t, i));
     startBlock(Ldone);
 }

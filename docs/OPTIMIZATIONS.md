@@ -257,6 +257,11 @@ A byte whose value is known, such as the upper half of a widened number, is a
 constant and needs no register (`tests/exec/knownbytes.c`). Shifts leave out
 bytes that nobody reads.
 
+A pointer selection can skip the index arithmetic and address-space
+conversion on the unused arm. Only single-use address calculations
+from the same block move behind the test. Loads stay in place
+(`tests/exec/select-address.c`).
+
 ### Comparisons
 
 - A branch tests the compared bytes directly, without a 0 or 1 in between.
