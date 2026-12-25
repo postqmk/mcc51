@@ -395,6 +395,10 @@ fragments](#shared-fragments).
 - Arithmetic on discarded bytes goes away if neither A nor the carry it
   produces is needed. A low byte that only contributes a carry to the high
   byte still gets computed (`tests/exec/acc-live.c`).
+- A register or frame slot can take its value from A when A already
+  holds the immediate or compiler-owned byte to copy. For example,
+  `mov r7,#0x35` becomes `mov r7,a` after writing 0x35 through DPTR
+  (`tests/exec/acc-copy.c`).
 - `add a,acc` becomes the shorter `add a,rN` if a register holds the same
   value (`tests/exec/acc-reuse.c`).
 

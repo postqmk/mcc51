@@ -9,9 +9,9 @@ namespace mcc51 {
 // Delete moves between A and a register or frame slot that already hold the
 // same value, and loads into A of an immediate it already holds. Device
 // registers and other memory are never assumed to keep their value.
-// Returns the number of instructions removed.
+// Returns the number of instructions removed or rewritten.
 // Remove: drop moves that reload what A or a location already holds.
-// Reuse: remove nothing, but give add a,acc a register known to equal A.
+// Reuse: use equivalent sources for MOV and for doubling A.
 enum class AccMode { Remove, Reuse };
 unsigned removeRedundantAccMoves(mir::Function &MF, AccMode mode = AccMode::Remove);
 

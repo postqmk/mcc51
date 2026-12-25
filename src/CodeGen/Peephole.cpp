@@ -153,6 +153,18 @@ unsigned removeRedundantAccMoves(Function &MF, AccMode mode) {
                 out.push_back(std::move(I));
                 continue;
             }
+            // After allocation, MOV Rn,direct (including another Rm)
+            // and MOV Rn,#imm can both use the one-byte MOV Rn,A.
+            // Direct destinations can use A too. Leave self copies
+            // alone: the emitter drops them entirely.
+            if (reuseRegisters && I.op == Op::MOV && !I.defs && !I.uses) {
+                Key src = keyOf(MF, I.b), dst = keyOf(MF, I.a);
+                if (src.kind != Key::None && s.holds(src) && !(src == dst) &&
+                    (dst.kind == Key::Slot || dst.kind == Key::Phys)) {
+                    I.b = Operand::reg(A);
+                    ++removed;
+                }
+            }
             if (I.op == Op::MOV && I.b.isReg(A)) {
                 Key k = keyOf(MF, I.a);
                 if (remove && (k.kind == Key::Phys || k.kind == Key::Slot) && s.holds(k) && !I.defs) {
