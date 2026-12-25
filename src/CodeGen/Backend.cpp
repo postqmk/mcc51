@@ -19,6 +19,7 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Support/FileSystem.h>
@@ -160,6 +161,7 @@ private:
     };
     std::map<int, Gap> gaps; // constants behind the vectors, by vector
     std::vector<std::string> unitOrder; // of the assembly files
+    bool handPaged = false; // a hand-written ACALL or AJMP pins file order
     std::set<std::string> movableUnits; // code only, no inline assembly
     // Per unit assembly file: 1-based line of each call or long jump site.
     std::map<std::string, std::map<int, std::pair<std::string, int>>> siteLines;
@@ -531,6 +533,68 @@ void Backend::layoutXram() {
         if (p.kind != GlobalPlace::Xram && p.kind != GlobalPlace::Code) continue;
         note(p.unit);
         if (p.kind == GlobalPlace::Xram) objects[p.unit].push_back(&p);
+    }
+    for (auto &F : M)
+        for (auto &I : instructions(F))
+            if (auto *call = dyn_cast<CallBase>(&I); call && call->isInlineAsm()) {
+                StringRef text = cast<InlineAsm>(call->getCalledOperand())->getAsmString();
+                handPaged |= text.contains_insensitive("acall") || text.contains_insensitive("ajmp");
+            }
+    // Try exchanging whole input files before assigning any addresses.
+    // Keeping the contents together preserves each file's XINIT order.
+    if (C.cpu->xpage && opts.peephole && !handPaged && objects.size() > 1 && opts.profileMap.empty()) {
+        struct Object { unsigned size, weight; bool initialized; };
+        std::vector<std::vector<Object>> units;
+        std::vector<size_t> positions;
+        std::map<const GlobalPlace *, unsigned> weights;
+        for (auto &[g, p] : C.globals) {
+            if (p.kind != GlobalPlace::Xram || p.frame || p.absolute || p.size > 256) continue;
+            for (auto *user : g->users())
+                if (auto *gep = dyn_cast<GetElementPtrInst>(user); gep && !gep->hasAllConstantIndices())
+                    ++weights[&p];
+        }
+        size_t count = 0;
+        for (size_t i = 0; i < unitOrder.size(); ++i) {
+            auto it = objects.find(unitOrder[i]);
+            if (it == objects.end()) continue;
+            positions.push_back(i);
+            units.emplace_back();
+            for (auto *p : it->second)
+                units.back().push_back({std::max(1u, p->size), weights[p], p->initialized});
+            count += it->second.size();
+        }
+        // Each indexed access that stays on one page can omit the
+        // carry into DPH. Swapping files adds no padding.
+        auto crossings = [&] {
+            unsigned addr = 1, cost = 0;
+            for (bool init : {false, true})
+                for (auto &unit : units)
+                    for (auto obj : unit)
+                        if (obj.initialized == init) {
+                            if ((addr & 255) + obj.size > 256) cost += obj.weight;
+                            addr += obj.size;
+                        }
+            return cost;
+        };
+        // Bounded best improvement. Prefer nearby swaps on ties to
+        // disturb as little of the flash layout as possible.
+        unsigned best = crossings();
+        size_t budget = 2'000'000 / count;
+        for (int pass = 0; pass < 4 && best && budget; ++pass) {
+            size_t x = 0, y = 0;
+            for (size_t span = 1; span < units.size() && best && budget; ++span)
+                for (size_t i = 0; i + span < units.size() && best && budget; ++i) {
+                    --budget;
+                    size_t j = i + span;
+                    std::swap(units[i], units[j]);
+                    unsigned cost = crossings();
+                    if (cost < best) best = cost, x = i, y = j;
+                    std::swap(units[i], units[j]);
+                }
+            if (x == y) break;
+            std::swap(units[x], units[y]);
+            std::swap(unitOrder[positions[x]], unitOrder[positions[y]]);
+        }
     }
     unsigned at = 1;
     for (bool initialized : {false, true})
@@ -1253,7 +1317,6 @@ bool Backend::emitUnits() {
     gaps.clear();
     const std::map<const GlobalVariable *, int> gapOf = fillGaps();
     movableUnits.clear();
-    bool handPaged = false;
     siteLines.clear();
     blockLines.clear();
     // Fragments follow the functions, by index.
@@ -1296,13 +1359,8 @@ bool Backend::emitUnits() {
             mir::Function &MF = *code[size_t(f)];
             if (MF.naked) movable = false;
             for (const auto &B : MF.blocks)
-                for (const Inst &I : B.insts) {
+                for (const Inst &I : B.insts)
                     if (I.op == Op::ASM || I.op == Op::TEXT) movable = false;
-                    if (I.op == Op::ASM) {
-                        StringRef text(I.text);
-                        handPaged |= text.contains_insensitive("acall") || text.contains_insensitive("ajmp");
-                    }
-                }
             globls.push_back(MF.name);
             std::vector<EmitSite> fs;
             BlockLines blocks;

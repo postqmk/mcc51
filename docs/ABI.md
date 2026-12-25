@@ -88,6 +88,8 @@ object the pointer refers to.
   an `__at` object overlaps them (`tests/link/xram-overlap.c`). Generated
   code relies on the addresses in XSEG and XISEG, so inline assembly may not
   add to either; the link fails if it does (`tests/link/asm-xseg.c`).
+  Under `-mcpu=sh68f90` the link may exchange whole files in these areas
+  (`tests/exec/xpage-layout.c`). Objects of one file stay in order.
 - CODE is `HOME` (vectors, small constants between them, and startup) at 0,
   then `CSEG`, `CONST` and `XINIT`. The application may use up to 0xC000
   bytes. The link may change the order of files that hold only code, so

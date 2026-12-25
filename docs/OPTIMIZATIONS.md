@@ -442,9 +442,9 @@ single call or jump (`tests/exec/call-entry.c`).
 `acall` and `ajmp` are a byte shorter than `lcall` and `ljmp`, but reach only
 the same 2 KiB page. From the first link, mcc51 estimates where the calls
 and jumps will land after shortening. It tries moving whole assembly files
-to put more sites on the same page as their targets. Only files containing
-code alone can move. Data stays in order, and inline `acall` or `ajmp`
-disables reordering (`tests/exec/page-layout.c`).
+to put more sites on the same page as their targets. At this stage
+only files containing code alone can move. Data stays in the order
+chosen before selection. Inline `acall` or `ajmp` disables reordering (`tests/exec/page-layout.c`).
 
 The estimate only guides placement. Each subsequent link checks which
 sites actually reach, restoring long forms until the result is stable
@@ -461,6 +461,12 @@ between interrupt vectors (`tests/exec/vector-gaps.c`).
 
 These need `-mcpu=sh68f90`. [CPU profiles](ABI.md#cpu-profiles) describes
 what interrupt handlers and assembly have to respect.
+
+Before instruction selection, mcc51 tries swapping the link order of
+files with XRAM data. It favors arrangements where more indexed accesses
+stay within a 256-byte page, without adding padding. It moves initialized
+data and the corresponding startup bytes together
+(`tests/exec/xpage-layout.c`, `-mno-xpage`).
 
 ### Second data pointer
 
