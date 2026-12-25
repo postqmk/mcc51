@@ -2055,8 +2055,8 @@ void Selector::selectGEP(GetElementPtrInst &I) {
             emit(Op::MOV, Operand::vreg(t), Operand::reg(A));
             v1 = Operand::vreg(t);
         }
-        // MUL AB scales a byte in 8 bytes of code, and a 16-bit index in
-        // 15. Doubling takes 6 per bit, or 6 in all for twice a byte.
+        // Double small powers of two. For a byte index one MUL AB
+        // gives both halves, with no intermediate copies.
         bool byteIndex = isZero(v1);
         bool doubling = isPowerOf2_64(scale) && (scale > 255 || (!byteIndex && scale < 8));
         Operand t0, t1;
@@ -2092,24 +2092,30 @@ void Selector::selectGEP(GetElementPtrInst &I) {
                 fail("GEP scale above 255");
                 return;
             }
-            int a = MF.newVReg(), b = MF.newVReg();
             movA(v0);
             emit(Op::MOV, Operand::reg(B), Operand::imm(int(scale)));
             emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
-            emit(Op::MOV, Operand::vreg(a), Operand::reg(A));
-            emit(Op::MOV, Operand::vreg(b), Operand::reg(B));
-            if (!byteIndex) {
+            if (byteIndex) {
+                t0 = Operand::reg(A);
+                t1 = Operand::reg(B);
+            } else {
+                t0 = Operand::vreg(MF.newVReg());
+                t1 = Operand::vreg(MF.newVReg());
+                fromA(t0);
+                emit(Op::MOV, t1, Operand::reg(B));
                 movA(v1);
                 emit(Op::MOV, Operand::reg(B), Operand::imm(int(scale)));
                 emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
-                emit(Op::ADD, Operand::reg(A), Operand::vreg(b));
-                emit(Op::MOV, Operand::vreg(b), Operand::reg(A));
+                emit(Op::ADD, Operand::reg(A), t1);
+                fromA(t1);
             }
-            t0 = Operand::vreg(a);
-            t1 = Operand::vreg(b);
         }
-        movA(immediate ? t0 : d0);
-        emit(Op::ADD, Operand::reg(A), immediate ? ptrConstByte(object, 0) : t0);
+        if (!immediate && t0.isReg(A)) {
+            emit(Op::ADD, Operand::reg(A), d0);
+        } else {
+            movA(immediate ? t0 : d0);
+            emit(Op::ADD, Operand::reg(A), immediate ? ptrConstByte(object, 0) : t0);
+        }
         fromA(d0);
         movA(immediate ? t1 : d1);
         emit(Op::ADDC, Operand::reg(A), immediate ? ptrConstByte(object, 1) : t1);

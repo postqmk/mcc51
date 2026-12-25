@@ -305,8 +305,9 @@ either side. Each byte needed takes one `movc` instead of a shift loop
   away (`tests/exec/table-stride.c`).
 - The high address byte is a constant for an XRAM array that lies within one
   256-byte page (`tests/exec/page-array.c`).
-- An index is scaled by doubling or with `mul ab`, whichever is shorter
-  (`tests/exec/index-scale.c`).
+- An index is scaled by doubling or with `mul ab`. For a byte index,
+  the address calculation can use both halves of the product directly
+  from A and B (`tests/exec/index-scale.c`).
 
 ### Switches
 

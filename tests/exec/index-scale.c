@@ -22,10 +22,12 @@
     __xdata s##size t##size[count];                                                                    \
     NOINLINE __xdata uint8_t *byte##size(uint8_t i) { return &t##size[i].b[size - 1]; }                \
     NOINLINE __xdata uint8_t *word##size(uint16_t i) { return &t##size[i].b[1]; }                      \
+    NOINLINE __xdata uint8_t *at##size(__xdata s##size *p, uint8_t i) { return &p[i].b[1]; }           \
     NOINLINE __xdata uint8_t *from##size(__xdata s##size *p, int16_t i) { return &p[i].b[0]; }         \
     void check##size(void) {                                                                           \
         uint16_t bad = 0, at = (uint16_t)t##size;                                                      \
         for (uint16_t i = 0; i < count; ++i) {                                                         \
+            if ((uint16_t)at##size(t##size + (i & 1), i & 254) != (uint16_t)(at + 1)) ++bad;           \
             if ((uint16_t)byte##size((uint8_t)i) != (uint16_t)(at + step - 1)) ++bad;                  \
             if ((uint16_t)word##size(i) != (uint16_t)(at + 1)) ++bad;                                  \
             if ((uint16_t)from##size(t##size, (int16_t)i) != at) ++bad;                                \
@@ -49,7 +51,9 @@ TABLE(4, 64)
 // ASM-LABEL: _byte8:
 // ASM-NOT: rlc
 // ASM: mul ab
-// ASM: add a,#(_t8 + 0x0007)
+// ASM-NEXT: add a,#(_t8 + 0x0007)
+// ASM: mov a,b
+// ASM-NEXT: addc a,#((_t8 + 0x0007) >> 8)
 // ASM-LABEL: _word8:
 // ASM-NOT: rlc
 // ASM: ret
