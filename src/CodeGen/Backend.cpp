@@ -153,6 +153,11 @@ private:
     // root, with the bytes of each frame.
     std::vector<std::vector<std::pair<int, unsigned>>> overflow_;
     std::vector<std::string> asmFiles;
+    struct Gap {
+        std::string text;
+        unsigned size = 0;
+    };
+    std::map<int, Gap> gaps; // constants behind the vectors, by vector
     std::vector<std::string> unitOrder; // of the assembly files
     // Per unit assembly file: 1-based line of each call or long jump site.
     std::map<std::string, std::map<int, std::pair<std::string, int>>> siteLines;
@@ -182,6 +187,7 @@ private:
     bool mainReturns() const;
     unsigned worstStack();
     bool checkAbsoluteXdata();
+    std::map<const GlobalVariable *, int> fillGaps() const;
     bool emitUnits();
     bool emitProgramModule();
     // 0 linked, 1 linked except for 2 KiB page errors (pageErrorsOk only),
@@ -1205,9 +1211,41 @@ bool Backend::checkAbsoluteXdata() {
     return ok;
 }
 
+// Free bytes behind the vector of a handler, an ljmp, or of none, a reti.
+static unsigned gapSize(bool handler) { return handler ? 5 : 7; }
+
+// Constants that fit between two vectors, and behind which vector each goes.
+// The largest take the first gap with room.
+std::map<const GlobalVariable *, int> Backend::fillGaps() const {
+    std::set<int> handlers;
+    for (const FuncInfo &fi : funcs)
+        if (fi.MF.interrupt) handlers.insert(fi.MF.vector);
+    std::vector<unsigned> room;
+    if (!handlers.empty())
+        for (int v = 0; v < *handlers.rbegin(); ++v) room.push_back(gapSize(handlers.count(v)));
+    std::vector<std::pair<unsigned, const GlobalVariable *>> small;
+    for (const GlobalVariable &GV : M.globals()) {
+        auto it = C.globals.find(&GV);
+        if (it == C.globals.end() || it->second.kind != GlobalPlace::Code || it->second.absolute) continue;
+        if (it->second.size && it->second.size <= gapSize(false)) small.push_back({it->second.size, &GV});
+    }
+    std::stable_sort(small.begin(), small.end(), [](auto &a, auto &b) { return a.first > b.first; });
+    std::map<const GlobalVariable *, int> place;
+    for (auto [size, GV] : small)
+        for (size_t v = 0; v < room.size(); ++v)
+            if (size <= room[v]) {
+                room[v] -= size;
+                place[GV] = int(v);
+                break;
+            }
+    return place;
+}
+
 bool Backend::emitUnits() {
     bool ok = true;
     asmFiles.clear();
+    gaps.clear();
+    const std::map<const GlobalVariable *, int> gapOf = fillGaps();
     siteLines.clear();
     blockLines.clear();
     // Fragments follow the functions, by index.
@@ -1259,7 +1297,8 @@ bool Backend::emitUnits() {
         for (GlobalVariable *GV : unitVars[unit]) {
             GlobalPlace &p = C.globals.at(GV);
             const std::string &name = C.sym(p.sym);
-            globls.push_back(name);
+            auto gap = gapOf.find(GV);
+            if (gap == gapOf.end()) globls.push_back(name);
             std::vector<std::string> bytes;
             bool needBytes = p.kind == GlobalPlace::Code || p.initialized;
             if (needBytes && !serialize(GV->getInitializer(), bytes)) {
@@ -1274,7 +1313,13 @@ bool Backend::emitUnits() {
                     o << "\n";
                 }
             };
-            if (p.kind == GlobalPlace::Code) {
+            if (gap != gapOf.end()) {
+                Gap &g = gaps[gap->second];
+                g.size += unsigned(bytes.size());
+                raw_string_ostream gs(g.text);
+                gs << "\t.globl " << name << "\n" << name << ":\n";
+                dump(gs);
+            } else if (p.kind == GlobalPlace::Code) {
                 cs << name << ":\n";
                 dump(cs);
                 if (bytes.empty()) cs << "\t.ds 0\n";
@@ -1329,7 +1374,7 @@ bool Backend::emitProgramModule() {
                              "XISEG (XDATA)", "XOVL (XDATA)"})
         os << "\t.area " << area << "\n";
 
-    // Vectors at 0x0003 + 8n.
+    // Vectors at 0x0003 + 8n, with constants from emitUnits in between.
     std::map<int, std::string> vectors;
     for (FuncInfo &fi : funcs)
         if (fi.MF.interrupt) {
@@ -1342,11 +1387,12 @@ bool Backend::emitProgramModule() {
     os << "\t.area HOME (CODE)\n__mcc51_reset:\n\tljmp\t__mcc51_start\n";
     int maxVector = vectors.empty() ? -1 : vectors.rbegin()->first;
     for (int v = 0; v <= maxVector; ++v) {
-        bool last = v == maxVector;
-        if (auto it = vectors.find(v); it != vectors.end())
-            os << "\tljmp\t" << it->second << "\n" << (last ? "" : "\t.ds 5\n");
-        else
-            os << "\treti\n" << (last ? "" : "\t.ds 7\n");
+        auto it = vectors.find(v);
+        bool handler = it != vectors.end();
+        os << (handler ? "\tljmp\t" + it->second : "\treti") << "\n";
+        if (v == maxVector) break;
+        os << gaps[v].text;
+        if (unsigned rest = gapSize(handler) - gaps[v].size) os << "\t.ds " << rest << "\n";
     }
 
     os << "__mcc51_start:\n";

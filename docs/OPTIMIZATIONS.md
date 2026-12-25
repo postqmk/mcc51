@@ -59,6 +59,7 @@ generated code may rely on is in [ABI.md](ABI.md).
   - [Shared endings](#shared-endings)
   - [Shared fragments](#shared-fragments)
   - [Short calls and jumps](#short-calls-and-jumps)
+  - [Startup and vectors](#startup-and-vectors)
 - [SH68F90 extensions](#sh68f90-extensions)
   - [Second data pointer](#second-data-pointer)
   - [Paged peripheral stores](#paged-peripheral-stores)
@@ -355,6 +356,13 @@ the same 2 KiB page. mcc51 links the program, sees which targets are in
 reach, and links again until the result is stable (`tests/exec/paged.c`,
 `--no-paged-jumps`).
 
+### Startup and vectors
+
+The startup code clears and copies just the XRAM the program uses
+(`tests/exec/startup.test`), and jumps to a `main` that never returns
+(`tests/exec/main-returns.c`). Constants of up to 7 bytes fill the space
+between interrupt vectors (`tests/exec/vector-gaps.c`).
+
 ## SH68F90 extensions
 
 These need `-mcpu=sh68f90`. [CPU profiles](ABI.md#cpu-profiles) describes
@@ -364,7 +372,7 @@ what interrupt handlers and assembly have to respect.
 
 Copy loops keep the source in DPTR and the destination in DPTR1, instead of
 reloading one pointer twice per byte. This pays from 6 bytes on
-(`tests/exec/dual-dptr.c`).
+(`tests/exec/dual-dptr.c`). The startup code copies the same way.
 
 ### Paged peripheral stores
 

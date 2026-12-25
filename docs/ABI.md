@@ -88,8 +88,9 @@ object the pointer refers to.
   an `__at` object overlaps them (`tests/link/xram-overlap.c`). Generated
   code relies on the addresses in XSEG and XISEG, so inline assembly may not
   add to either; the link fails if it does (`tests/link/asm-xseg.c`).
-- CODE is `HOME` (vectors and startup) at 0, then `CSEG`, `CONST` and
-  `XINIT`. The application may use up to 0xC000 bytes.
+- CODE is `HOME` (vectors, small constants between them, and startup) at 0,
+  then `CSEG`, `CONST` and `XINIT`. The application may use up to 0xC000
+  bytes.
 
 ## Calling convention
 
@@ -274,7 +275,9 @@ Under `sh68f90`:
 
 ## Interrupts and critical sections
 
-- `__interrupt(n)` places an `ljmp` at vector `0x03 + 8n`.
+- `__interrupt(n)` places an `ljmp` at vector `0x03 + 8n`. Unused vectors
+  before the last one hold a `reti`. The bytes behind either may hold
+  constants (`tests/exec/vector-gaps.c`).
 - Under `-mcpu=sh68f90`, the prologue may first save and clear INSCON and
   save DPL1 and DPH1 (see [CPU profiles](#cpu-profiles)).
 - The prologue pushes those of ACC, B, DPL, DPH and PSW that the handler
