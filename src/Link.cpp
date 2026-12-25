@@ -33,7 +33,7 @@ int usage() {
               "                  [--no-peephole] [--no-outline] [--no-promote-data]\n"
               "                  [--no-paged-jumps] [--demote-all] [--outline-all] [-v]\n"
               "                  [--profile F] [--profile-map F]\n"
-              "                  [-mcpu=8051|sh68f90] [-mno-xpage]\n"
+              "                  [-mcpu=8051|sh68f90] [-mno-xpage] [-mno-movx-gap]\n"
               "                  unit.bc... -o firmware.hex\n";
     return 2;
 }
@@ -135,7 +135,7 @@ int linkMain(int argc, char **argv) {
     bool peephole = true, promoteData = true, pagedJumps = true, demoteAll = false;
     bool outline = true, outlineAll = false, inlineHot = true;
     CpuProfile cpu = kCpuProfiles[0]; // -mcpu
-    bool disableXpage = false;
+    bool disableXpage = false, disableMovxGap = false;
     unsigned long codeSize = 0xc000, xramSize = 0x1000;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -172,6 +172,8 @@ int linkMain(int argc, char **argv) {
             if (!value(stopAfter)) return usage();
         } else if (a == "-mno-xpage") {
             disableXpage = true;
+        } else if (a == "-mno-movx-gap") {
+            disableMovxGap = true;
         } else if (a == "--no-peephole") {
             peephole = false;
         } else if (a == "--no-paged-jumps") {
@@ -218,6 +220,7 @@ int linkMain(int argc, char **argv) {
     LLVMContext ctx;
     Program program(ctx);
     if (disableXpage) cpu.xpage = false;
+    if (disableMovxGap) cpu.movxGap = false;
     program.setCpu(&cpu);
     Profile profile;
     if (!profilePath.empty() && !profile.read(profilePath)) return 1;

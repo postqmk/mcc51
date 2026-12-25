@@ -264,7 +264,7 @@ names it. Unknown names are rejected. `src/Target.h` holds the profiles.
 | Profile | Extensions |
 | --- | --- |
 | `8051` (default) | None. Standard SFRs only. |
-| `sh68f90` | DPTR1 (`DPL1` 0x84, `DPH1` 0x85), selected by `INSCON.DPS` (0x86 bit 0), and `XPAGE` (0xF7) for paged MOVX |
+| `sh68f90` | DPTR1 (`DPL1` 0x84, `DPH1` 0x85), selected by `INSCON.DPS` (0x86 bit 0), and `XPAGE` (0xF7) for paged MOVX. No MOVX at some code addresses |
 
 Under `sh68f90`:
 
@@ -280,6 +280,19 @@ Under `sh68f90`:
   push INSCON and clear it before any other save, and pop it last, if any
   code in the program writes INSCON. Handlers that write DPL1 or DPH1 save
   them. The interrupted loop resumes intact (`tests/exec/dual-dptr.c`).
+- **No MOVX** is at 0x10FE–0x1107 of code or at the same offset of any other
+  8 KiB. The SH68F90A is reported to fail there, and Sino Wealth's demo code
+  is said to leave these addresses out. The manual does not mention it. One
+  stock keyboard image examined leaves out the whole range, three others only
+  0x1100–0x1107. On a Sink87G RGB with an MCU marked BYK916, reads and
+  writes at all ten offsets worked with `@DPTR` and `@Ri`, also with an
+  interrupt active, so the rule is a precaution for other chips.
+  mcc51 puts filler (0xA5, which never runs) in front of the function in
+  question. Data may lie there.
+  Bytes that inline assembly writes with `.db` are not checked. A
+  hand-written `acall` or `ajmp` anywhere keeps code from moving, and then
+  mcc51 only warns. `-mno-movx-gap` turns this off
+  (`tests/exec/movx-gap.test`).
 - **Assembly** keeps INSCON at 0 wherever interrupts may occur and leaves
   DPL1 and DPH1 alone. Naked handlers get no saves: one that uses DPTR
   must clear INSCON itself.

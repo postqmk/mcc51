@@ -1,0 +1,4 @@
+On the SH68F90 no movx may be at 0x10fe-0x1107 of any 8 KiB of code.
+
+RUN: python3 %S/Inputs/movx-gap.py %tools | FileCheck %s
+CHECK: movx gap ok

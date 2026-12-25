@@ -167,6 +167,14 @@ private:
     std::map<std::string, std::map<int, std::pair<std::string, int>>> siteLines;
     // The same for the first instruction of each IR block, for the profile map.
     std::map<std::string, std::map<int, const BasicBlock *>> blockLines;
+    // The line of each function's label, its name, and whether nothing runs
+    // into it, so that filler can go in front.
+    struct FunctionLine {
+        std::string name;
+        bool fillable;
+    };
+    std::map<std::string, std::map<int, FunctionLine>> functionLines;
+    std::map<std::string, unsigned> filler; // bytes in front of a function
     const BasicBlock *passBlock = nullptr;
     bool writeProfileMap();
     std::vector<LinkedModule> linked;
@@ -198,6 +206,7 @@ private:
     // -1 failed.
     int assembleAndLink(bool pageErrorsOk = false);
     bool relaxPagedSites();
+    bool keepMovxGaps();
     std::vector<bool> hotFunctions();
     void estimateRuns();
     bool movable(const Inst &I) const;
@@ -1319,6 +1328,7 @@ bool Backend::emitUnits() {
     movableUnits.clear();
     siteLines.clear();
     blockLines.clear();
+    functionLines.clear();
     // Fragments follow the functions, by index.
     std::vector<mir::Function *> code;
     for (FuncInfo &fi : funcs) code.push_back(&fi.MF);
@@ -1352,9 +1362,11 @@ bool Backend::emitUnits() {
         std::vector<std::string> globls;
         std::vector<std::pair<int, std::pair<std::string, int>>> sites; // line in text, from 0
         std::vector<std::pair<int, const BasicBlock *>> starts;
+        std::vector<std::pair<int, FunctionLine>> labels;
         int textLines = 1;
         os << "\t.area CSEG (CODE)\n";
         bool movable = !unitVars.count(unit);
+        const Fragment *previous = nullptr;
         for (int f : unitFuncs[unit]) {
             mir::Function &MF = *code[size_t(f)];
             if (MF.naked) movable = false;
@@ -1362,6 +1374,21 @@ bool Backend::emitUnits() {
                 for (const Inst &I : B.insts)
                     if (I.op == Op::ASM || I.op == Op::TEXT) movable = false;
             globls.push_back(MF.name);
+            // Fragments in front of a function run into each other and
+            // then into it. A function can run into one behind it.
+            const Fragment *own = size_t(f) < funcs.size() ? nullptr : &fragments[size_t(f) - funcs.size()];
+            bool runInto = (own && own->runInto) || (previous && previous->before >= 0);
+            previous = own;
+            if (auto it = filler.find(MF.name); it != filler.end())
+                for (unsigned left = it->second; left;) {
+                    unsigned n = std::min(left, 8u);
+                    os << "\t.byte 0xa5";
+                    for (unsigned k = 1; k < n; ++k) os << ", 0xa5";
+                    os << "\n";
+                    ++textLines;
+                    left -= n;
+                }
+            labels.push_back({textLines, {MF.name, !runInto}});
             std::vector<EmitSite> fs;
             BlockLines blocks;
             std::string body = emitFunctionBody(C, MF, syms, &fs, opts.profileMap.empty() ? nullptr : &blocks);
@@ -1431,6 +1458,7 @@ bool Backend::emitUnits() {
         int headerLines = int(std::count(header.begin(), header.end(), '\n'));
         for (auto &[line, key] : sites) siteLines[path][headerLines + line + 1] = key;
         for (auto [line, BB] : starts) blockLines[path][headerLines + line + 1] = BB;
+        for (auto &[line, label] : labels) functionLines[path][headerLines + line + 1] = label;
         sys::fs::create_directories(sys::path::parent_path(path));
         if (!writeFile(path, header + text + data)) return false;
         asmFiles.push_back(path);
@@ -1910,6 +1938,92 @@ bool Backend::relaxPagedSites() {
     }
 }
 
+// Keep MOVX out of the addresses where the CPU may fail to run it. Filler in
+// front of the function that has one there moves it on; the filler never
+// runs. This moves all later code too, so go through the gaps in order, and
+// give up short jumps that then miss their page.
+bool Backend::keepMovxGaps() {
+    struct Placed {
+        std::string name;
+        bool fillable;
+        unsigned at;
+        std::vector<unsigned> movx;
+    };
+    auto isMovx = [](unsigned op) { return (op & 0xec) == 0xe0 && (op & 3) != 1; };
+    auto inGap = [](unsigned at) {
+        unsigned offset = at % kMovxGapEvery;
+        return offset >= kMovxGapFirst && offset <= kMovxGapLast;
+    };
+    int last = 0;
+    for (int round = 1; round <= 64; ++round) {
+        std::vector<Placed> placed;
+        std::vector<std::pair<unsigned, std::pair<std::string, int>>> bad;
+        for (const auto &path : asmFiles) {
+            auto listing = readListing(path);
+            if (!listing) return false;
+            const auto &sites = siteLines[path];
+            const auto &labels = functionLines[path];
+            auto next = labels.begin();
+            for (const ListedInst &I : *listing) {
+                for (; next != labels.end() && next->first <= I.line; ++next)
+                    placed.push_back({next->second.name, next->second.fillable, I.at, {}});
+                if (auto it = sites.find(I.line); it != sites.end() && outOfPage(I.at, I.bytes, I.pageError))
+                    bad.push_back({I.at, it->second});
+                if (isMovx(I.bytes[0]) && !placed.empty()) placed.back().movx.push_back(I.at);
+            }
+        }
+        // Where an address will be, with a byte more for each long jump.
+        std::sort(bad.begin(), bad.end());
+        auto moved = [&](unsigned at) {
+            return at + unsigned(std::lower_bound(bad.begin(), bad.end(), std::pair{at, std::pair<std::string, int>{}}) -
+                                 bad.begin());
+        };
+        for (Placed &p : placed) {
+            p.at = moved(p.at);
+            for (unsigned &m : p.movx) m = moved(m);
+        }
+        bool changed = false;
+        for (auto &[at, site] : bad) changed |= C.shortSites.erase(site) != 0;
+        for (size_t i = 0; i < placed.size(); ++i) {
+            if (std::none_of(placed[i].movx.begin(), placed[i].movx.end(), inGap)) continue;
+            if (handPaged) {
+                errs() << "mcc51: warning: movx in " << placed[i].name << " is at an address where it may fail; "
+                       << "acall or ajmp in inline assembly keeps mcc51 from moving it\n";
+                continue;
+            }
+            size_t from = i;
+            while (from && !placed[from].fillable) --from;
+            // The least that clears this gap. Past it is always enough.
+            unsigned gap = *std::find_if(placed[i].movx.begin(), placed[i].movx.end(), inGap) / kMovxGapEvery;
+            auto clears = [&](unsigned n) {
+                for (size_t k = from; k < placed.size() && placed[k].at / kMovxGapEvery <= gap; ++k)
+                    for (unsigned m : placed[k].movx)
+                        if ((m + n) / kMovxGapEvery == gap && inGap(m + n)) return false;
+                return true;
+            };
+            unsigned n = 1;
+            while (!clears(n)) ++n;
+            filler[placed[from].name] += n;
+            for (size_t k = from; k < placed.size(); ++k) {
+                placed[k].at += n;
+                for (unsigned &m : placed[k].movx) m += n;
+            }
+            changed = true;
+        }
+        if (!changed) {
+            if (last != 0) errs() << "mcc51: 2 KiB page errors outside the call and jump sites\n";
+            if (last == 0 && opts.verbose)
+                for (auto &[name, n] : filler) errs() << "mcc51: " << n << " bytes before " << name << " for movx\n";
+            return last == 0;
+        }
+        if (!emitUnits() || C.errors) return false;
+        last = assembleAndLink(true);
+        if (last < 0) return false;
+    }
+    C.error("mcc51", "cannot keep movx out of the addresses where it may fail; -mno-movx-gap leaves it there");
+    return false;
+}
+
 std::string Backend::demotionCandidate(const std::set<std::string> &done) const {
     std::string best;
     unsigned most = 0;
@@ -2206,6 +2320,7 @@ bool Backend::run() {
                << hex(stackStart, 2) << " needs " << stackNeed << ", xovl " << xovlSize << "\n";
     if (assembleAndLink() != 0) return false;
     if (opts.pagedJumps && !relaxPagedSites()) return false;
+    if (C.cpu->movxGap && !keepMovxGaps()) return false;
     if (!checkXram()) return false;
     return opts.profileMap.empty() || writeProfileMap();
 }

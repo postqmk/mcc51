@@ -57,10 +57,12 @@ struct CpuProfile {
     // destination in separate pointers (Selector::copyLoop).
     bool dualDptr;
     bool xpage; // MOVX @Ri takes the high byte from XPAGE.
+    // MOVX may fail at some code addresses (kMovxGap below): keep it out.
+    bool movxGap;
 };
 inline constexpr CpuProfile kCpuProfiles[] = {
-    {"8051", false, false},   // any MCS-51 core: standard SFRs only
-    {"sh68f90", true, true},  // Sino Wealth SH68F90 (manual CV1.0, 7.1.2)
+    {"8051", false, false, false},   // any MCS-51 core: standard SFRs only
+    {"sh68f90", true, true, true},   // Sino Wealth SH68F90 (manual CV1.0, 7.1.2)
 };
 inline const CpuProfile *findCpu(std::string_view name) {
     for (const CpuProfile &p : kCpuProfiles)
@@ -70,6 +72,10 @@ inline const CpuProfile *findCpu(std::string_view name) {
 // SH68F90 extension registers. INSCON is 0 after reset: one data pointer,
 // 8-bit MUL and DIV.
 constexpr unsigned kSfrDpl1 = 0x84, kSfrDph1 = 0x85, kSfrInscon = 0x86, kSfrXpage = 0xf7;
+
+// A MOVX at these offsets in any 8 KiB of code is reported to fail on the
+// SH68F90A (docs/ABI.md, "CPU profiles").
+constexpr unsigned kMovxGapEvery = 0x2000, kMovxGapFirst = 0x10fe, kMovxGapLast = 0x1107;
 
 // Metadata and attribute names attached during unit normalization.
 constexpr const char *kMDUnit = "mcc51.unit";       // !{!"quantum/keyboard"}
