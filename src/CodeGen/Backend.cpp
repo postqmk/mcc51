@@ -160,6 +160,7 @@ private:
     };
     std::map<int, Gap> gaps; // constants behind the vectors, by vector
     std::vector<std::string> unitOrder; // of the assembly files
+    std::set<std::string> movableUnits; // code only, no inline assembly
     // Per unit assembly file: 1-based line of each call or long jump site.
     std::map<std::string, std::map<int, std::pair<std::string, int>>> siteLines;
     // The same for the first instruction of each IR block, for the profile map.
@@ -1251,6 +1252,8 @@ bool Backend::emitUnits() {
     asmFiles.clear();
     gaps.clear();
     const std::map<const GlobalVariable *, int> gapOf = fillGaps();
+    movableUnits.clear();
+    bool handPaged = false;
     siteLines.clear();
     blockLines.clear();
     // Fragments follow the functions, by index.
@@ -1288,8 +1291,18 @@ bool Backend::emitUnits() {
         std::vector<std::pair<int, const BasicBlock *>> starts;
         int textLines = 1;
         os << "\t.area CSEG (CODE)\n";
+        bool movable = !unitVars.count(unit);
         for (int f : unitFuncs[unit]) {
             mir::Function &MF = *code[size_t(f)];
+            if (MF.naked) movable = false;
+            for (const auto &B : MF.blocks)
+                for (const Inst &I : B.insts) {
+                    if (I.op == Op::ASM || I.op == Op::TEXT) movable = false;
+                    if (I.op == Op::ASM) {
+                        StringRef text(I.text);
+                        handPaged |= text.contains_insensitive("acall") || text.contains_insensitive("ajmp");
+                    }
+                }
             globls.push_back(MF.name);
             std::vector<EmitSite> fs;
             BlockLines blocks;
@@ -1299,6 +1312,7 @@ bool Backend::emitUnits() {
             os << MF.name << ":\n" << body;
             textLines += 1 + int(std::count(body.begin(), body.end(), '\n'));
         }
+        if (movable) movableUnits.insert(unit);
         std::string cnst, xseg, xiseg, xinit;
         raw_string_ostream cs(cnst), xs(xseg), xis(xiseg), xin(xinit);
         for (GlobalVariable *GV : unitVars[unit]) {
@@ -1363,6 +1377,9 @@ bool Backend::emitUnits() {
         if (!writeFile(path, header + text + data)) return false;
         asmFiles.push_back(path);
     }
+    // A hand-written paged jump cannot be relaxed if a move splits
+    // its source and target across pages.
+    if (handPaged) movableUnits.clear();
     return ok;
 }
 
@@ -1661,6 +1678,98 @@ bool Backend::writeProfileMap() {
     return writeFile(opts.profileMap, text);
 }
 
+// Plan once, from the all-long link. Estimate where each instruction
+// will land after the first round of shortening. Later rounds check
+// actual addresses as usual, including sites straddling a page boundary.
+struct PageLayout {
+    using Key = std::pair<std::string, int>;
+    struct Site {
+        unsigned at, target;
+        Key key;
+    };
+    std::map<std::string, unsigned> starts;
+    unsigned end = 0;
+    std::vector<Site> sites;
+
+    void pack(std::vector<std::string> &units, const std::set<std::string> &movable, std::set<Key> &grow) {
+        if (movable.empty() || sites.empty()) return;
+        std::vector<unsigned> cuts;
+        for (const Site &s : sites)
+            if (grow.count(s.key)) cuts.push_back(s.at);
+        std::sort(cuts.begin(), cuts.end());
+        auto address = [&](unsigned x) {
+            return int(x) - int(std::lower_bound(cuts.begin(), cuts.end(), x) - cuts.begin());
+        };
+
+        // Include data-only units with zero code size so the relative
+        // order of XSEG, XISEG, XINIT and CONST never changes.
+        int n = int(units.size());
+        std::vector<int> base(n + 1), order;
+        base[n] = address(end);
+        for (int i = n - 1; i >= 0; --i) {
+            auto it = starts.find(units[i] + ".asm");
+            base[i] = it == starts.end() ? base[i + 1] : address(it->second);
+            if (base[i] > base[i + 1]) return;
+        }
+        if (base.front() / 2048 == base.back() / 2048) return;
+        for (int i = 0; i < n; ++i) order.push_back(i);
+
+        // A target in the startup module doesn't move.
+        struct Point { int unit, offset; };
+        auto locate = [&](unsigned addr) {
+            int x = address(addr);
+            int i = int(std::upper_bound(base.begin(), base.end(), x) - base.begin()) - 1;
+            return i < 0 || i == n ? Point{n, x} : Point{i, x - base[i]};
+        };
+        std::vector<std::pair<Point, Point>> edges;
+        for (const Site &s : sites) edges.emplace_back(locate(s.at), locate(s.target));
+
+        std::vector<int> pos(n + 1);
+        auto fits = [&](Point a, Point b) {
+            int from = pos[a.unit] + a.offset, to = pos[b.unit] + b.offset;
+            return from / 2048 == to / 2048 && (from + 2) / 2048 == to / 2048;
+        };
+        auto score = [&] {
+            int at = base.front(), count = 0;
+            for (int u : order) {
+                pos[u] = at;
+                at += base[u + 1] - base[u];
+            }
+            for (auto [a, b] : edges) count += fits(a, b);
+            return count;
+        };
+
+        // Try each insertion point, preferring the existing order on
+        // ties. Bound the total search even for many tiny input files.
+        int initial = score(), best = initial;
+        size_t budget = 32'000'000 / (edges.size() + units.size());
+        for (int pass = 0; pass < 4; ++pass) {
+            int old = best;
+            for (int u = 0; u < n && budget >= units.size(); ++u) {
+                if (!movable.count(units[u]) || base[u] == base[u + 1]) continue;
+                budget -= units.size();
+                auto it = std::find(order.begin(), order.end(), u);
+                int dest = int(it - order.begin());
+                std::rotate(it, it + 1, order.end());
+                for (int k = n - 1; k >= 0; --k) {
+                    int s = score();
+                    if (s > best) best = s, dest = k;
+                    if (k) std::swap(order[k], order[k - 1]);
+                }
+                std::rotate(order.begin(), order.begin() + 1, order.begin() + dest + 1);
+            }
+            if (old == best) break;
+        }
+        if (best == initial) return;
+        score(); // set pos for the winning order
+        grow.clear();
+        for (size_t i = 0; i < edges.size(); ++i)
+            if (fits(edges[i].first, edges[i].second)) grow.insert(sites[i].key);
+        auto original = units;
+        for (int i = 0; i < n; ++i) units[i] = original[order[i]];
+    }
+};
+
 // Calls and long jumps whose target shares the 2 KiB page of the next
 // instruction can use acall and ajmp, a byte shorter. Only the linker knows
 // final addresses, so link with long forms, read each site's address and
@@ -1672,7 +1781,11 @@ bool Backend::relaxPagedSites() {
     int last = 0; // the long-form link before the first round was clean
     for (int round = 1;; ++round) {
         std::set<std::pair<std::string, int>> grow, bad;
-        for (auto &[path, lines] : siteLines) {
+        PageLayout layout;
+        bool plan = round == 1 && asmFiles.size() > 1 && !movableUnits.empty() && opts.profileMap.empty();
+        for (const auto &path : asmFiles) {
+            if (!plan && !siteLines.count(path)) continue;
+            const auto &lines = siteLines[path];
             auto buf = MemoryBuffer::getFile(path.substr(0, path.size() - 4) + ".rst");
             if (!buf) {
                 errs() << "mcc51: cannot read the listing of " << path << "\n";
@@ -1683,6 +1796,13 @@ bool Backend::relaxPagedSites() {
             for (size_t i = 0; i < rows.size(); ++i) {
                 std::cmatch m;
                 if (!std::regex_search(rows[i].begin(), rows[i].end(), m, row)) continue;
+                if (plan) {
+                    // The first and last instructions suffice to estimate
+                    // unit extents. Each listed byte takes three columns.
+                    unsigned addr = unsigned(std::stoul(m[1].str(), nullptr, 16));
+                    layout.starts.try_emplace(path, addr);
+                    layout.end = addr + unsigned(m[2].length() / 3);
+                }
                 auto it = lines.find(std::stoi(m[3].str()));
                 if (it == lines.end()) continue;
                 // sdld writes the error before the row it relocates.
@@ -1702,9 +1822,11 @@ bool Backend::relaxPagedSites() {
                 }
                 if (b.size() != 3 || (b[0] != 0x02 && b[0] != 0x12)) continue; // already short
                 unsigned target = b[1] << 8 | b[2];
+                if (plan) layout.sites.push_back({at, target, it->second});
                 if (((at + 2) & 0xf800) == (target & 0xf800)) grow.insert(it->second);
             }
         }
+        if (plan) layout.pack(unitOrder, movableUnits, grow);
         bool changed = false;
         for (auto &k : bad) changed |= C.shortSites.erase(k) != 0;
         if (round <= 2)

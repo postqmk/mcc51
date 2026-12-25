@@ -90,7 +90,11 @@ object the pointer refers to.
   add to either; the link fails if it does (`tests/link/asm-xseg.c`).
 - CODE is `HOME` (vectors, small constants between them, and startup) at 0,
   then `CSEG`, `CONST` and `XINIT`. The application may use up to 0xC000
-  bytes.
+  bytes. The link may change the order of files that hold only code, so
+  assembly must not rely on which file follows another. Files
+  with data, inline assembly or naked functions stay in order among
+  themselves. An `acall` or `ajmp` in assembly turns reordering off
+  (`tests/exec/page-layout.c`).
 
 ## Calling convention
 

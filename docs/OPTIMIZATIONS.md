@@ -440,9 +440,15 @@ single call or jump (`tests/exec/call-entry.c`).
 ### Short calls and jumps
 
 `acall` and `ajmp` are a byte shorter than `lcall` and `ljmp`, but reach only
-the same 2 KiB page. mcc51 links the program, sees which targets are in
-reach, and links again until the result is stable (`tests/exec/paged.c`,
-`--no-paged-jumps`).
+the same 2 KiB page. From the first link, mcc51 estimates where the calls
+and jumps will land after shortening. It tries moving whole assembly files
+to put more sites on the same page as their targets. Only files containing
+code alone can move. Data stays in order, and inline `acall` or `ajmp`
+disables reordering (`tests/exec/page-layout.c`).
+
+The estimate only guides placement. Each subsequent link checks which
+sites actually reach, restoring long forms until the result is stable
+(`tests/exec/paged.c`, `--no-paged-jumps`).
 
 ### Startup and vectors
 
