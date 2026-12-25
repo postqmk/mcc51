@@ -587,6 +587,37 @@ unsigned foldDeadCopies(Function &MF) {
             // Walk backwards; erase or fuse with live sets after each point.
             for (size_t i = insts.size(); i-- > 0;) {
                 Inst &I = insts[i];
+                // A cleared before RLC holds exactly 0 or 1.
+                if (i >= 2 && I.op == Op::ANL && I.a.isReg(A) && I.b == Operand::imm(1) && scratchOnly(I) &&
+                    insts[i - 1].op == Op::RLC && scratchOnly(insts[i - 1]) &&
+                    insts[i - 2].op == Op::CLR && insts[i - 2].a.isReg(A) && scratchOnly(insts[i - 2])) {
+                    insts.erase(insts.begin() + long(i));
+                    ++changed;
+                    continue;
+                }
+                // RRC transfers bit 0 to carry. If A dies, its other
+                // bits need no masking. RLC followed by RRC restores
+                // both A and carry. XOR 1 between them flips only CY.
+                if (i && I.op == Op::RRC && scratchOnly(I) && scratchOnly(insts[i - 1])) {
+                    const Inst &P = insts[i - 1];
+                    if (P.op == Op::ANL && P.a.isReg(A) && P.b == Operand::imm(1) && !live[n - 2]) {
+                        insts.erase(insts.begin() + long(i - 1));
+                        ++changed;
+                        continue;
+                    }
+                    bool invert = P.op == Op::XRL && P.b == Operand::imm(1) && i >= 2 &&
+                                  insts[i - 2].op == Op::RLC && scratchOnly(insts[i - 2]);
+                    if (invert) {
+                        insts[i - 2].op = Op::CPL;
+                        insts[i - 2].a = Operand::reg(CY);
+                    }
+                    if (invert || P.op == Op::RLC) {
+                        insts.erase(insts.begin() + long(i - 1), insts.begin() + long(i + 1));
+                        --i;
+                        ++changed;
+                        continue;
+                    }
+                }
                 // mov x,a; mov a,y; op a,x -> mov x,a; op a,y.
                 // Leave the save for liveness to drop if x is dead.
                 if (i >= 2 && I.a.isReg(A) && !I.defs && !I.uses &&

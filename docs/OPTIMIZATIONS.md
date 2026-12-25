@@ -411,6 +411,10 @@ fragments](#shared-fragments).
   holds the immediate or compiler-owned byte to copy. For example,
   `mov r7,#0x35` becomes `mov r7,a` after writing 0x35 through DPTR
   (`tests/exec/acc-copy.c`).
+- A bit copied through carry can stay there. Opposite rotates cancel,
+  or become `cpl c` if the bit was inverted. A mask is redundant when
+  extracting a bit from carry into a cleared A or when only bit zero
+  goes back to carry (`tests/exec/carry-bit.c`).
 - With A known to be zero, `rlc a` replaces `addc a,#0`. Both put the
   incoming carry in bit zero and clear the outgoing carry
   (`tests/exec/acc-live.c`, `tests/exec/immediates.c`).
