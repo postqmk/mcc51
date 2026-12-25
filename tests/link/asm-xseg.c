@@ -3,6 +3,11 @@
 // RUN: rm -rf %t && mkdir -p %t
 // RUN: %mcc51 -c %s -o %t/a.bc
 // RUN: not %mcc51 link %t/a.bc -o %t/a.hex 2>&1 | FileCheck %s
+// RUN: %mcc51 -c -DAREA=XSEG %S/Inputs/asm-area.c -o %t/xseg.bc
+// RUN: not %mcc51 link %t/xseg.bc -o %t/xseg.hex 2>&1 | FileCheck %s --check-prefix=SIZE
+// RUN: %mcc51 -c -DAREA=XISEG %S/Inputs/asm-area.c -o %t/xiseg.bc
+// RUN: not %mcc51 link %t/xiseg.bc -o %t/xiseg.hex 2>&1 | FileCheck %s --check-prefix=SIZE
+// SIZE: error: {{XSEG|XISEG}} has 5 bytes instead of 0; inline assembly may not add to it
 // CHECK: error: '_buffer' is at XDATA 0x0006 instead of 0x0001; inline assembly may not add to XSEG or XISEG
 #include <stdint.h>
 

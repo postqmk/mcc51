@@ -308,7 +308,9 @@ The program module `<output>_crt0.asm` does the following:
 2. Sets SP above the worst-case stack base and clears IRAM. Under
    `-mcpu=sh68f90` it clears INSCON after setting SP.
 3. Zeroes XSEG.
-4. Copies XINIT to XISEG.
+4. Copies XINIT to XISEG, through DPTR1 under `-mcpu=sh68f90`. Both loops
+   are sized for the program, and left out for an empty area
+   (`tests/exec/startup.test`).
 5. Stores the initial values of `__data` and `__idata` objects, through
    R0 from 0x80 up (`tests/exec/idata-init.c`).
 6. Calls `main`.

@@ -1,0 +1,5 @@
+The startup code clears XSEG and copies XISEG with loops sized for the
+program: none for an empty area, one counter up to 256 bytes, two beyond.
+
+RUN: rm -rf %t && python3 %S/Inputs/startup.py %tools %t | FileCheck %s
+CHECK: startup ok

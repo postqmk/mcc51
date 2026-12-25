@@ -170,6 +170,7 @@ private:
 
     bool placeGlobals();
     void layoutXram();
+    std::pair<unsigned, unsigned> xramSizes() const;
     bool checkXram();
     bool selectAll();
     void mergeFramelessClones();
@@ -532,6 +533,15 @@ void Backend::layoutXram() {
                 }
 }
 
+// The bytes of XSEG and of XISEG.
+std::pair<unsigned, unsigned> Backend::xramSizes() const {
+    unsigned zeroed = 0, copied = 0;
+    for (const auto &[GV, p] : C.globals)
+        if (p.kind == GlobalPlace::Xram && !p.absolute && !p.frame)
+            (p.initialized ? copied : zeroed) += std::max(1u, p.size);
+    return {zeroed, copied};
+}
+
 // Whether the linker put every XRAM object where layoutXram expects it.
 // Inline assembly that adds to XSEG or XISEG would move them.
 bool Backend::checkXram() {
@@ -560,6 +570,34 @@ bool Backend::checkXram() {
             }
             expected.erase(it);
         }
+    }
+    // The startup code clears and copies as many bytes as mcc51 put there.
+    std::string map = StringRef(programAsm).drop_back(strlen("_crt0.asm")).str() + ".map";
+    auto buf = MemoryBuffer::getFile(map);
+    if (!buf) {
+        errs() << "mcc51: cannot read " << map << "\n";
+        return false;
+    }
+    auto [zeroed, copied] = xramSizes();
+    std::map<StringRef, unsigned> sizes = {{"l_XSEG", zeroed}, {"l_XISEG", copied}, {"l_XINIT", copied}};
+    SmallVector<StringRef> rows;
+    (*buf)->getBuffer().split(rows, '\n');
+    for (StringRef r : rows) {
+        // value and symbol
+        auto [value, symbol] = r.trim().split(' ');
+        auto it = sizes.find(symbol.trim());
+        unsigned size;
+        if (it == sizes.end() || value.getAsInteger(16, size)) continue;
+        if (size != it->second) {
+            C.error("mcc51", it->first.drop_front(2).str() + " has " + std::to_string(size) + " bytes instead of " +
+                                 std::to_string(it->second) + "; inline assembly may not add to it");
+            return false;
+        }
+        sizes.erase(it);
+    }
+    if (!sizes.empty()) {
+        errs() << "mcc51: " << map << " does not list " << sizes.begin()->first << "\n";
+        return false;
     }
     return true;
 }
@@ -1302,56 +1340,43 @@ bool Backend::emitProgramModule() {
     // Code for the profile expects INSCON in its reset state, whatever
     // started the application left there.
     if (C.cpu->dualDptr) os << "\tmov\t" << hex(kSfrInscon, 2) << ",#0x00\n";
-    // Clear internal RAM above R0, then XSEG; copy XINIT to XISEG.
+    // Clear internal RAM above R0, which leaves A zero, then XSEG; copy XINIT
+    // to XISEG. checkXram makes sure that the areas have these sizes.
     os << "\tmov\tr0,#0xff\n\tclr\ta\n00001$:\n\tmov\t@r0,a\n\tdjnz\tr0,00001$\n";
-    os << R"(	mov	dptr,#s_XSEG
-	mov	r7,#l_XSEG
-	mov	r6,#(l_XSEG >> 8)
-	mov	a,r7
-	orl	a,r6
-	jz	00003$
-	mov	a,r7
-	jz	00002$
-	inc	r6
-00002$:
-	clr	a
-00004$:
-	movx	@dptr,a
-	inc	dptr
-	djnz	r7,00004$
-	djnz	r6,00004$
-00003$:
-	mov	r7,#l_XINIT
-	mov	r6,#(l_XINIT >> 8)
-	mov	a,r7
-	orl	a,r6
-	jz	00006$
-	mov	a,r7
-	jz	00005$
-	inc	r6
-00005$:
-	mov	r2,#s_XINIT
-	mov	r3,#(s_XINIT >> 8)
-	mov	r4,#s_XISEG
-	mov	r5,#(s_XISEG >> 8)
-00007$:
-	mov	dpl,r2
-	mov	dph,r3
-	clr	a
-	movc	a,@a+dptr
-	inc	dptr
-	mov	r2,dpl
-	mov	r3,dph
-	mov	dpl,r4
-	mov	dph,r5
-	movx	@dptr,a
-	inc	dptr
-	mov	r4,dpl
-	mov	r5,dph
-	djnz	r7,00007$
-	djnz	r6,00007$
-00006$:
-)";
+    auto [zeroed, copied] = xramSizes();
+    // Counts n in R7, and in R6 how often R7 runs out.
+    auto count = [&](unsigned n) {
+        os << "\tmov\tr7,#" << hex(n & 0xff, 2) << "\n";
+        if (n > 256) os << "\tmov\tr6,#" << hex((n + 255) / 256, 2) << "\n";
+    };
+    auto repeat = [&](unsigned n, const char *label) {
+        os << "\tdjnz\tr7," << label << "\n";
+        if (n > 256) os << "\tdjnz\tr6," << label << "\n";
+    };
+    if (zeroed) {
+        os << "\tmov\tdptr,#s_XSEG\n";
+        count(zeroed);
+        os << "00002$:\n\tmovx\t@dptr,a\n\tinc\tdptr\n";
+        repeat(zeroed, "00002$");
+    }
+    if (copied && C.cpu->dualDptr) {
+        os << "\tmov\tdptr,#s_XINIT\n";
+        os << "\tmov\t" << hex(kSfrDpl1, 2) << ",#s_XISEG\n";
+        os << "\tmov\t" << hex(kSfrDph1, 2) << ",#(s_XISEG >> 8)\n";
+        count(copied);
+        std::string inscon = hex(kSfrInscon, 2);
+        os << "00003$:\n\tclr\ta\n\tmovc\ta,@a+dptr\n\tinc\tdptr\n";
+        os << "\tinc\t" << inscon << "\n\tmovx\t@dptr,a\n\tinc\tdptr\n\tdec\t" << inscon << "\n";
+        repeat(copied, "00003$");
+    } else if (copied) {
+        os << "\tmov\tr2,#s_XINIT\n\tmov\tr3,#(s_XINIT >> 8)\n";
+        os << "\tmov\tr4,#s_XISEG\n\tmov\tr5,#(s_XISEG >> 8)\n";
+        count(copied);
+        os << "00003$:\n\tmov\tdpl,r2\n\tmov\tdph,r3\n\tclr\ta\n\tmovc\ta,@a+dptr\n\tinc\tdptr\n";
+        os << "\tmov\tr2,dpl\n\tmov\tr3,dph\n\tmov\tdpl,r4\n\tmov\tdph,r5\n\tmovx\t@dptr,a\n\tinc\tdptr\n";
+        os << "\tmov\tr4,dpl\n\tmov\tr5,dph\n";
+        repeat(copied, "00003$");
+    }
     unsigned r0 = 0;
     for (auto &[addr, expr] : iramInit) {
         if (addr < 0x80) {
