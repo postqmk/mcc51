@@ -37,7 +37,7 @@ NOINLINE uint8_t wrap(uint8_t x) {
 // ADD-LABEL: _high:
 // ADD: add a,r
 // ADD-NEXT: clr a
-// ADD-NEXT: addc a,#0x00
+// ADD-NEXT: rlc a
 NOINLINE uint8_t high(uint8_t x) {
     return (uint8_t)((x + (uint16_t)input[1]) >> 8);
 }

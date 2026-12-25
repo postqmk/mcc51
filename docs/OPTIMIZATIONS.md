@@ -411,6 +411,9 @@ fragments](#shared-fragments).
   holds the immediate or compiler-owned byte to copy. For example,
   `mov r7,#0x35` becomes `mov r7,a` after writing 0x35 through DPTR
   (`tests/exec/acc-copy.c`).
+- With A known to be zero, `rlc a` replaces `addc a,#0`. Both put the
+  incoming carry in bit zero and clear the outgoing carry
+  (`tests/exec/acc-live.c`, `tests/exec/immediates.c`).
 - `add a,acc` becomes the shorter `add a,rN` if a register holds the same
   value (`tests/exec/acc-reuse.c`).
 

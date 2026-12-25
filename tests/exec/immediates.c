@@ -35,7 +35,8 @@ NOINLINE uint8_t previous(uint8_t v) { return (uint8_t)(v - 1); }
 
 // ASM-LABEL: _carry:
 // ASM: add a,#0x01
-// ASM: addc a,#0x00
+// ASM: clr a
+// ASM-NEXT: rlc a
 NOINLINE uint16_t carry(uint8_t v) { return v + 1u; }
 
 // Exercise the R7 form above and its indirect entry on the same inputs.

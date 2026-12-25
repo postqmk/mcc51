@@ -180,6 +180,14 @@ unsigned removeRedundantAccMoves(Function &MF, AccMode mode) {
                 out.push_back(std::move(I));
                 continue;
             }
+            // Zero plus zero plus carry leaves A = CY and CY = 0.
+            // Rotating the cleared accumulator does both in one byte.
+            if (reuseRegisters && I.op == Op::ADDC && I.a.isReg(A) && I.b == Operand::imm(0) &&
+                s.holds({Key::Imm, 0})) {
+                I.op = Op::RLC;
+                I.b = {};
+                ++removed;
+            }
             // add a,acc doubles A. A register R0-R7 known to equal A does the
             // same with the same flags in one byte instead of two. Run last,
             // after dead copies are gone (none is kept alive for this) and
