@@ -299,6 +299,10 @@ either side. Each byte needed takes one `movc` instead of a shift loop
 - A byte of a constant table is read with `movc a,@a+dptr` and the index in
   A, if the index or the size of the table fits in a byte
   (`tests/exec/table-index.c`).
+- For a byte index into rows of 2 to 255 bytes, `movc` adds the low byte
+  of the scaled index to the field address. Only the high byte needs
+  adding to DPH. When the product fits in a byte, even that step goes
+  away (`tests/exec/table-stride.c`).
 - The high address byte is a constant for an XRAM array that lies within one
   256-byte page (`tests/exec/page-array.c`).
 - An index is scaled by doubling or with `mul ab`, whichever is shorter

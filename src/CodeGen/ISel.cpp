@@ -53,11 +53,13 @@ struct Addr {
     Operand base; // Direct/Bit: symbol or number; *Const: ImmSym or Imm (16-bit)
     Operand lo, hi; // *Ptr: pointer bytes (physical for Xram/Code/Idata, generic otherwise)
     bool symIndex = false; // Xram/CodePtr: address is base (symbol) + lo:hi, formed in DPTR
-    // CodePtr with symIndex: the byte at DPTR = table and A = lo + tableOffset
-    // is the one at that address, because the sum does not wrap.
+    // CodePtr with symIndex: MOVC adds the low byte of lo * tableStride
+    // to the table. Adjust DPH first if the product can exceed 255.
     bool byteIndex = false;
     Operand table;
     int tableOffset = 0;
+    unsigned tableStride = 1;
+    bool carryPage = false;
     int pageSym = -1; // XramPtr with symIndex: an object within one page (GlobalPlace::onePage)
     unsigned pageRoom = 0; // bytes from a constant XRAM address through this page and object
     bool genericXram = false; // XramPtr from a generic pointer: high byte needs +0x40
@@ -203,12 +205,13 @@ private:
     bool fusedBitLoad(const Value *V, Operand *bit = nullptr);
     bool directRmw(const StoreInst *S, const LoadInst **L = nullptr, const BinaryOperator **B = nullptr);
     bool directRmwPart(const Instruction &I);
-    // A GEP of a placed object plus one byte-scaled 16-bit index, used only
-    // as the address of loads and stores: they form the address in DPTR.
+    // A GEP of a placed object plus one 16-bit index, used only as
+    // the address of loads and stores. Only CODE byte reads can scale it.
     struct FoldedGEP {
         PtrConst base;
         const Value *index = nullptr; // i16, or the i8 source of a zext
-        bool zext = false;
+        const ZExtInst *zext = nullptr;
+        unsigned stride = 1;
     };
     bool foldedGEP(const Value *V, FoldedGEP *out = nullptr);
     bool zextOnlyForFoldedGEPs(const Instruction &I);
@@ -1059,8 +1062,9 @@ bool Selector::foldedGEP(const Value *V, FoldedGEP *out) {
     if (!K || !ptrConst(K, pc) || pc.sym < 0 || !pc.gv) return false;
     const GlobalPlace &place = C.globals.at(pc.gv);
     if (place.kind != GlobalPlace::Xram && place.kind != GlobalPlace::Code) return false;
-    // base + constant + index, with exactly one variable index of scale 1
+    // base + constant + index * stride, with exactly one variable index
     APInt off(16, 0);
+    unsigned stride = 1;
     const Value *index = nullptr;
     Type *ty = G->getSourceElementType();
     unsigned k = 0;
@@ -1081,23 +1085,31 @@ bool Selector::foldedGEP(const Value *V, FoldedGEP *out) {
             off += APInt(16, uint64_t(CI->getSExtValue() * int64_t(scale)), false, /*implicitTrunc=*/true);
             continue;
         }
-        if (index || scale != 1 || !(*it)->getType()->isIntegerTy(16)) return false;
+        if (index || !(*it)->getType()->isIntegerTy(16)) return false;
+        if (scale != 1) {
+            auto *z = dyn_cast<ZExtInst>(*it);
+            if (place.kind != GlobalPlace::Code || !z || !z->getSrcTy()->isIntegerTy(8) || scale < 2 || scale > 255)
+                return false;
+            stride = unsigned(scale);
+        }
         index = *it;
     }
     if (!index) return false;
     for (const User *U : G->users()) {
+        if (stride != 1 && (!isa<LoadInst>(U) || !U->getType()->isIntegerTy(8))) return false;
         if (auto *L = dyn_cast<LoadInst>(U); L && L->getPointerOperand() == G) continue;
         if (auto *S = dyn_cast<StoreInst>(U); S && S->getPointerOperand() == G && S->getValueOperand() != G) continue;
         return false;
     }
     if (out) {
         out->base = pc;
+        out->stride = stride;
         out->base.offset += off.getSExtValue();
-        out->zext = false;
+        out->zext = nullptr;
         out->index = index;
         if (auto *Z = dyn_cast<ZExtInst>(index); Z && Z->getSrcTy()->isIntegerTy(8)) {
             out->index = Z->getOperand(0);
-            out->zext = true;
+            out->zext = Z;
         }
     }
     return true;
@@ -1448,6 +1460,12 @@ Addr Selector::address(Value *ptr, unsigned as) {
         if (fg.zext) {
             a.byteIndex = true;
             a.table = Operand::immSym(fg.base.sym, int(fg.base.offset), 2);
+            if (fg.stride != 1) {
+                a.tableStride = fg.stride;
+                // A zext marked nneg also promises bit 7 is clear.
+                a.carryPage = !(fg.stride == 2 && fg.zext->hasNonNeg()) &&
+                              computeKnownBits(fg.index, DL).getMaxValue().getZExtValue() * fg.stride > 255;
+            }
         } else if (place.size > 1 && place.size <= 256) {
             // An access stays inside its object, so the offset from the
             // start is a byte whatever the index and the constant are.
@@ -1564,6 +1582,24 @@ void Selector::loadBytes(Addr &a, const std::vector<Operand> &out, bool) {
         if (n == 1 && a.byteIndex) {
             emit(Op::MOV, Operand::of(Operand::Dptr), a.table);
             movA(a.lo);
+            if (a.tableStride == 2 && !a.carryPage) {
+                emit(Op::RL, Operand::reg(A));
+            } else if (a.tableStride == 2) {
+                emit(Op::ADD, Operand::reg(A), Operand::reg(A));
+                int done = newLabel();
+                branch(Op::JNC, {}, {}, done);
+                emit(Op::INC, Operand::reg(DPH));
+                startBlock(done);
+            } else if (a.tableStride > 2) {
+                emit(Op::MOV, Operand::reg(B), Operand::imm(int(a.tableStride)));
+                emit(Op::MUL).defs = bit(A) | bit(B) | bit(CY);
+                if (a.carryPage) {
+                    // Add B to DPH while keeping the low product for MOVC.
+                    emit(Op::XCH, Operand::reg(A), Operand::reg(DPH));
+                    emit(Op::ADD, Operand::reg(A), Operand::reg(B));
+                    emit(Op::XCH, Operand::reg(A), Operand::reg(DPH));
+                }
+            }
             if (a.tableOffset) emit(Op::ADD, Operand::reg(A), Operand::imm(a.tableOffset));
             emit(Op::MOVC, Operand::reg(A), Operand::of(Operand::AtADptr));
             fromA(out[0]);
