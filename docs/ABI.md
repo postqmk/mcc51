@@ -281,9 +281,12 @@ Under `sh68f90`:
   Each step can add a constant and write a constant to a second register
   array before writing the result. The order and number of accesses stay
   the same, including when source and destination overlap.
+  In a two-array scan, R0 can also walk the first array if its entire
+  range lies in a single XRAM page. DPTR walks the second array.
 - **Interrupt contract for XPAGE.** Each generated stream saves the incoming
-  page, selects 0xFF and restores the page before any call or other user
-  code. An interrupt may see 0xFF. Handlers that explicitly use XPAGE
+  page, selects the needed page and restores it on every exit before any
+  call or other user code. An interrupt may see any page. Handlers that
+  explicitly use XPAGE
   (including through callees or assembly) must set their own page and
   preserve the interrupted value. Foreground code may still use the SFR,
   for example in a flash programming sequence with interrupts masked.
@@ -339,7 +342,7 @@ The program module `<output>_crt0.asm` does the following:
 6. Calls `main`, or jumps to it if it never returns
    (`tests/exec/main-returns.c`).
 
-There is no paged MOVX. mcc51 never calls SDCC's
+The startup code leaves XPAGE and P2 alone. mcc51 never calls SDCC's
 `__sdcc_external_startup` and warns if a program defines it
 (`tests/link/sdcc-hook.c`).
 

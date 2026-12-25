@@ -170,11 +170,12 @@ private:
     struct Stream {
         const BasicBlock *latch;
         PtrConst primary, secondary;
-        Operand counter;
+        Operand counter, savedPage;
         unsigned trips = 0;
     };
     DenseMap<const BasicBlock *, Stream> streams_;
-    enum class Pointer { Primary, Secondary };
+    DenseMap<std::pair<const BasicBlock *, const BasicBlock *>, Operand> restorePage_;
+    enum class Pointer { Primary, Secondary, Paged };
     DenseMap<const Instruction *, Pointer> streamed_;
     DenseMap<const CondBrInst *, BasicBlock *> backedges_;
     DenseSet<const Instruction *> omitted_;
@@ -1841,7 +1842,7 @@ void Selector::findStreams() {
                     ok = false;
             }
         if (!ok || reads.empty() || reads.size() > (C.cpu->dualDptr ? 2u : 1u)) continue;
-        Stream S{tail, {}, {}, {}};
+        Stream S{tail, {}, {}, {}, {}};
         for (auto *r : reads) {
             FoldedGEP g;
             if (r->getPointerAddressSpace() != AS_XDATA || !foldedGEP(r->getPointerOperand(), &g) ||
@@ -1873,8 +1874,22 @@ void Selector::findStreams() {
             if (relay) omitted_.insert(relay);
             omitted_.insert(cast<Instruction>(next));
         }
+        // Leave DPTR on the last read for conditional writes. The
+        // first read can use @R0 if no increment between reads carries
+        // into XPAGE. Frame addresses are unknown until after allocation.
+        if (C.cpu->xpage && reads.size() == 2) {
+            const auto &p = C.globals.at(S.secondary.gv);
+            int64_t off = S.secondary.offset;
+            if (!p.frame && p.onePage() && off >= 0 && off + trips <= p.size) {
+                S.savedPage = Operand::vreg(MF.newVReg());
+                SmallVector<Loop::Edge, 4> exits;
+                L->getExitEdges(exits);
+                for (auto edge : exits) restorePage_[edge] = S.savedPage;
+            }
+        }
         streams_[head] = S;
-        for (auto *r : reads) streamed_[r] = r == reads.back() ? Pointer::Primary : Pointer::Secondary;
+        if (reads.size() == 2) streamed_[reads.front()] = S.savedPage.isVReg() ? Pointer::Paged : Pointer::Secondary;
+        streamed_[reads.back()] = Pointer::Primary;
         for (auto *w : writes) streamed_[w] = Pointer::Primary;
         backedges_[br] = head;
     }
@@ -1883,6 +1898,12 @@ void Selector::findStreams() {
 void Selector::selectLoad(LoadInst &I) {
     if (auto it = streamed_.find(&I); it != streamed_.end()) {
         Operand inscon = Operand::dir(kSfrInscon);
+        if (it->second == Pointer::Paged) {
+            emit(Op::MOVX, Operand::reg(A), Operand::of(Operand::IndR0)).uses = bit(R0);
+            emit(Op::INC, Operand::reg(R0));
+            fromA(dst(&I, 0));
+            return;
+        }
         if (it->second == Pointer::Secondary) emit(Op::INC, inscon);
         emit(Op::MOVX, Operand::reg(A), Operand::of(Operand::IndDptr));
         if (it->second == Pointer::Secondary) {
@@ -2305,10 +2326,16 @@ void Selector::selectCall(CallInst &I) {
 }
 
 void Selector::phiCopies(const BasicBlock *from, const BasicBlock *to) {
+    if (auto it = restorePage_.find({from, to}); it != restorePage_.end())
+        emit(Op::MOV, Operand::dir(kSfrXpage), it->second);
     if (auto it = streams_.find(to); it != streams_.end() && from != it->second.latch) {
-        const auto &[tail, p, q, counter, trips] = it->second;
+        const auto &[tail, p, q, counter, saved, trips] = it->second;
         if (trips) emit(Op::MOV, counter, Operand::imm(int(trips)));
-        if (q.sym >= 0) {
+        if (saved.isVReg()) {
+            emit(Op::MOV, saved, Operand::dir(kSfrXpage));
+            emit(Op::MOV, Operand::dir(kSfrXpage), Operand::immSym(q.sym, int(q.offset), 1));
+            emit(Op::MOV, Operand::reg(R0), Operand::immSym(q.sym, int(q.offset), 0));
+        } else if (q.sym >= 0) {
             emit(Op::MOV, Operand::dir(kSfrDpl1), Operand::immSym(q.sym, int(q.offset), 0));
             emit(Op::MOV, Operand::dir(kSfrDph1), Operand::immSym(q.sym, int(q.offset), 1));
         }
@@ -2376,7 +2403,9 @@ void Selector::selectTerminator(Instruction &I) {
     }
     if (auto *Br = dyn_cast<CondBrInst>(&I)) {
         BasicBlock *T = Br->getSuccessor(0), *Fl = Br->getSuccessor(1);
-        bool tPhi = !T->phis().empty(), fPhi = !Fl->phis().empty();
+        // Page restoration, like a phi copy, belongs to one edge only.
+        bool tPhi = !T->phis().empty() || restorePage_.count({BB, T});
+        bool fPhi = !Fl->phis().empty() || restorePage_.count({BB, Fl});
         int Lt = tPhi ? newLabel() : target(T);
         int Lf = fPhi ? newLabel() : target(Fl);
         int fallthrough = fPhi ? Lf : (tPhi ? Lt : next);

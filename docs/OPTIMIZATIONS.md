@@ -465,6 +465,12 @@ first byte and advances immediately. DPTR reads the second and stays on
 that byte for any write back. This preserves the order of volatile
 accesses even across a page boundary.
 
+When the compiler can place the first array entirely within one 256-byte
+page, it can instead read it with `movx a,@r0` and increment R0. This
+saves two pointer switches per iteration. The loop borrows XPAGE and
+restores it on every exit, including an early mismatch
+(`tests/exec/xpage-scan.c`, `-mno-xpage`).
+
 ### Paged peripheral stores
 
 A run of four or more volatile bytes to consecutive peripheral registers uses
