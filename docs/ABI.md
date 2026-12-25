@@ -313,7 +313,8 @@ The program module `<output>_crt0.asm` does the following:
    (`tests/exec/startup.test`).
 5. Stores the initial values of `__data` and `__idata` objects, through
    R0 from 0x80 up (`tests/exec/idata-init.c`).
-6. Calls `main`.
+6. Calls `main`, or jumps to it if it never returns
+   (`tests/exec/main-returns.c`).
 
 There is no paged MOVX. mcc51 never calls SDCC's
 `__sdcc_external_startup` and warns if a program defines it

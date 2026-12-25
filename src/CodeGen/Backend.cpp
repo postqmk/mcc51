@@ -179,6 +179,7 @@ private:
     void computeRegUse();
     void insertFrameCode();
     bool layoutFrames();
+    bool mainReturns() const;
     unsigned worstStack();
     bool checkAbsoluteXdata();
     bool emitUnits();
@@ -1132,6 +1133,19 @@ bool Backend::layoutFrames() {
     return ok;
 }
 
+// Whether main may return, itself or through a function it ends in a jump to.
+// Inline assembly could contain a ret.
+bool Backend::mainReturns() const {
+    const llvm::Function &F = *funcs[mainIdx].F;
+    if (funcs[mainIdx].MF.naked) return true;
+    for (const BasicBlock &BB : F)
+        for (const Instruction &I : BB) {
+            if (isa<ReturnInst>(I)) return true;
+            if (auto *call = dyn_cast<CallBase>(&I); call && call->isInlineAsm()) return true;
+        }
+    return false;
+}
+
 // Worst-case stack: the main line plus every handler nested once.
 unsigned Backend::worstStack() {
     std::vector<int> order = topoOrder();
@@ -1167,7 +1181,7 @@ unsigned Backend::worstStack() {
             if (f.runInto && f.after == *it) inside(f, 0);
         fi.depth = fi.ownStack + callDepth;
     }
-    unsigned need = 2; // call to main
+    unsigned need = mainIdx >= 0 && mainReturns() ? 2 : 0;
     for (int r : roots) need += funcs[r].depth + (funcs[r].MF.interrupt ? 2 : 0);
     return need;
 }
@@ -1391,8 +1405,8 @@ bool Backend::emitProgramModule() {
         os << "\tmov\t@r0,#" << expr << "\n";
         r0 = addr;
     }
-    if (mainIdx >= 0) os << "\tlcall\t" << funcs[mainIdx].MF.name << "\n";
-    os << "00008$:\n\tsjmp\t00008$\n";
+    if (mainIdx >= 0) os << (mainReturns() ? "\tlcall\t" : "\tljmp\t") << funcs[mainIdx].MF.name << "\n";
+    if (mainIdx < 0 || mainReturns()) os << "00004$:\n\tsjmp\t00004$\n";
 
     // Helpers.
     os << "\t.area CSEG (CODE)\n";
