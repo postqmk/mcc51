@@ -386,6 +386,7 @@ bool Program::load(const ProgramOptions &opts) {
 
     runtimeDir_ = opts.runtimeDir;
     keepFunctions_ = opts.keepFunctions;
+    verbose_ = opts.verbose;
     // One appendToCompilerUsed call: each call leaves the previous array
     // holding the same addrspacecast, which then looks like a real use.
     // A definition replaces a marked declaration from another unit, so mark
@@ -1189,6 +1190,29 @@ void registerTargetPasses(PassBuilder &PB) {
         });
 }
 
+struct PassManagers {
+    LoopAnalysisManager LAM;
+    FunctionAnalysisManager FAM;
+    CGSCCAnalysisManager CGAM;
+    ModuleAnalysisManager MAM;
+    PassBuilder PB;
+
+    PassManagers() {
+        registerTargetPasses(PB);
+        PB.registerModuleAnalyses(MAM);
+        PB.registerCGSCCAnalyses(CGAM);
+        PB.registerFunctionAnalyses(FAM);
+        PB.registerLoopAnalyses(LAM);
+        PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+    }
+};
+
+// For a function that hot calls were inlined in: what the inliner's own
+// pipeline does after each call.
+const char *const kInlinedPipeline =
+    "sroa<modify-cfg>,early-cse<memssa>,instcombine<no-verify-fixpoint>,mcc51-infer-address-spaces,"
+    "simplifycfg,gvn,sccp,dse,adce,simplifycfg,instcombine<no-verify-fixpoint>";
+
 } // namespace
 
 bool Program::optimize(const std::string &pipeline) {
@@ -1265,6 +1289,12 @@ static void shrinkFlags(Module &M) {
 
 bool Program::finish(const std::string &pipeline) {
     if (!pipeline.empty()) return true;
+    if (profile_) {
+        PassManagers passes;
+        FunctionPassManager FPM;
+        cantFail(passes.PB.parsePassPipeline(FPM, kInlinedPipeline));
+        for (Function *F : inlineHotCalls(*module_, sources_, *profile_, verbose_)) FPM.run(*F, passes.FAM);
+    }
     if (!runPasses(kFinalPipeline)) return false;
     specializeAccesses(*module_);
     shrinkFlags(*module_);
@@ -1280,23 +1310,13 @@ bool Program::finish(const std::string &pipeline) {
 }
 
 bool Program::runPasses(const std::string &pipeline) {
-    LoopAnalysisManager LAM;
-    FunctionAnalysisManager FAM;
-    CGSCCAnalysisManager CGAM;
-    ModuleAnalysisManager MAM;
-    PassBuilder PB;
-    registerTargetPasses(PB);
-    PB.registerModuleAnalyses(MAM);
-    PB.registerCGSCCAnalyses(CGAM);
-    PB.registerFunctionAnalyses(FAM);
-    PB.registerLoopAnalyses(LAM);
-    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+    PassManagers passes;
     ModulePassManager MPM;
-    if (auto err = PB.parsePassPipeline(MPM, pipeline)) {
+    if (auto err = passes.PB.parsePassPipeline(MPM, pipeline)) {
         errs() << "mcc51: invalid pass pipeline: " << toString(std::move(err)) << "\n";
         return false;
     }
-    MPM.run(*module_, MAM);
+    MPM.run(*module_, passes.MAM);
     return true;
 }
 

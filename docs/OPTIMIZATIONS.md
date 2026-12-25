@@ -17,6 +17,7 @@ generated code may rely on is in [ABI.md](ABI.md).
   - [LLVM's passes](#llvms-passes)
   - [Unused code and data](#unused-code-and-data)
   - [Inlining](#inlining)
+  - [Hot calls](#hot-calls)
   - [Jump threading and sinking](#jump-threading-and-sinking)
 - [Pointers and memory accesses](#pointers-and-memory-accesses)
   - [Known address spaces](#known-address-spaces)
@@ -99,6 +100,21 @@ caller. Copies in several places cost more flash than the calls they save.
 `--inline-function` inlines a function everywhere, for hot paths in source
 that cannot be changed (`tests/link/inline-function.c`). `--keep-function`
 and `--inline-threshold` adjust the rest.
+
+### Hot calls
+
+With a [profile](PROFILE.md), a call that runs often enough gets its own
+copy of a small function. The other calls keep using the original. The more
+often a call runs per pass of main's event loop, the larger the function may
+be, and an operation counts for each byte it works on. mcc51 takes the best
+trade first. Counts move along with the copied calls, so a function that
+only its copies made busy does not grow as well.
+
+Functions that a handler uses, too, are left alone, and so are `cold` and
+`noinline` ones. On two RK87 firmware images this adds 89 and 128 bytes for
+9% and 11% more scan passes per second (`tests/exec/hot-calls.test`,
+`--no-inline-hot`). Without a profile it does nothing: estimates make too
+much code look hot.
 
 ### Jump threading and sinking
 
@@ -505,7 +521,8 @@ A run of four or more volatile bytes to consecutive peripheral registers uses
 
 ## How often code runs
 
-[Direct RAM for busy objects](#direct-ram-for-busy-objects) and [Shared
+[Hot calls](#hot-calls), [Direct RAM for busy
+objects](#direct-ram-for-busy-objects) and [Shared
 fragments](#shared-fragments) depend on how often code runs. mcc51 estimates
 that from loops, branches and calls. `__builtin_expect` and the attributes
 `hot` and `cold` correct the estimate, and `no_outline` keeps a function's
@@ -516,7 +533,7 @@ Counts from a simulator can replace the estimate. See
 
 ## See the effect
 
-- `mcc51 link -v` lists the objects moved to direct RAM and the shared
-  fragments with the bytes they save.
+- `mcc51 link -v` lists the hot calls that were inlined, the objects moved to
+  direct RAM and the shared fragments with the bytes they save.
 - `--emit-ir FILE` writes the program as LLVM IR after the IR passes.
 - The options named above turn single optimizations off for comparison.

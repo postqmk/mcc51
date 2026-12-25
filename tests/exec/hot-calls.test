@@ -1,0 +1,1 @@
+RUN: rm -rf %t && python3 %S/Inputs/hot-calls.py %tools %t

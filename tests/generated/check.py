@@ -25,9 +25,25 @@ from run import SH68F90_CONFIG, simulate  # noqa: E402
 
 MODES = {"release": [], "reduced": ["--pipeline", "globaldce"], "nopeep": ["--no-peephole"], "demoted": ["--demote-all"],
          "no-outline": ["--no-outline"], "outlined": ["--outline-all"],
-         "sh68f90": ["-mcpu=sh68f90"]}
+         "sh68f90": ["-mcpu=sh68f90"], "hot": ["-mcpu=sh68f90"]}
 LIMIT = 100000000  # cycles. Most programs need about 100,000, slow ones with a busy timer 50 million.
 FULL = re.compile(r"past the end of internal RAM|past the direct RAM limit|do not fit|does not fit|Insufficient ROM")
+
+
+def make_hot(args, bc, options, work):
+    """Link options with a profile by which all code runs 20 times per pass,
+    so that every call that can be is inlined."""
+    where, counts, profile = (os.path.join(work, "hot." + e) for e in ("map", "counts", "profile"))
+    r = subprocess.run([args.mcc51, "link", "--xram-size", "0x1000", *options, "--profile-map", where, bc,
+                        "-o", os.path.join(work, "map.hex")], capture_output=True, text=True)
+    if r.returncode:
+        return r, options
+    lines = [line.split() for line in open(where)]
+    at = {line[1]: 20 for line in lines if line[0] == "block"} | {line[1]: 1 for line in lines if line[0] == "pass"}
+    with open(counts, "w") as f:
+        f.writelines(f"{a} {n}\n" for a, n in at.items())
+    r = subprocess.run([args.mcc51, "profile", "-o", profile, f"{where}:{counts}"], capture_output=True, text=True)
+    return r, [*options, "--profile", profile]
 
 
 def attempt(args, source, expected, modes, limit=LIMIT):
@@ -42,13 +58,15 @@ def attempt(args, source, expected, modes, limit=LIMIT):
             return [("compile", "build", r.stderr)]
         for mode in modes:
             image = os.path.join(work, mode + ".hex")
-            r = subprocess.run([args.mcc51, "link", "--xram-size", "0x1000", *MODES[mode], bc, "-o", image],
-                               capture_output=True, text=True)
+            r, options = make_hot(args, bc, MODES[mode], work) if mode == "hot" else (None, MODES[mode])
+            if not r or not r.returncode:
+                r = subprocess.run([args.mcc51, "link", "--xram-size", "0x1000", *options, bc, "-o", image],
+                                   capture_output=True, text=True)
             if r.returncode:
                 out.append((mode, "full" if FULL.search(r.stderr) else "build", r.stderr))
                 continue
             try:
-                text, reason = simulate(args.s51, image, limit, SH68F90_CONFIG if mode == "sh68f90" else "")
+                text, reason = simulate(args.s51, image, limit, SH68F90_CONFIG if "-mcpu=sh68f90" in options else "")
             except subprocess.TimeoutExpired:
                 text, reason = None, "simulator timeout"
             got = (text or "").split()

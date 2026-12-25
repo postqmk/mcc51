@@ -29,7 +29,7 @@ namespace {
 int usage() {
     errs() << "usage: mcc51 link [--code-size N] [--xram-size N] [--pipeline P] [--emit-ir F]\n"
               "                  [--stop-after link|ir] [--keep-function NAME]... [--inline-function NAME]...\n"
-              "                  [--inline-threshold N]\n"
+              "                  [--inline-threshold N] [--no-inline-hot]\n"
               "                  [--no-peephole] [--no-outline] [--no-promote-data]\n"
               "                  [--no-paged-jumps] [--demote-all] [--outline-all] [-v]\n"
               "                  [--profile F] [--profile-map F]\n"
@@ -133,7 +133,7 @@ int linkMain(int argc, char **argv) {
     std::string sdld = toolPath("sdld", "MCC51_SDLD", MCC51_SDLD);
     std::string inlineThreshold = std::to_string(kDefaultInlineThreshold);
     bool peephole = true, promoteData = true, pagedJumps = true, demoteAll = false;
-    bool outline = true, outlineAll = false;
+    bool outline = true, outlineAll = false, inlineHot = true;
     CpuProfile cpu = kCpuProfiles[0]; // -mcpu
     bool disableXpage = false;
     unsigned long codeSize = 0xc000, xramSize = 0x1000;
@@ -180,6 +180,8 @@ int linkMain(int argc, char **argv) {
             outline = false;
         } else if (a == "--outline-all") {
             outlineAll = true;
+        } else if (a == "--no-inline-hot") {
+            inlineHot = false;
         } else if (a == "--profile") {
             if (!value(profilePath)) return usage();
         } else if (a == "--profile-map") {
@@ -226,6 +228,9 @@ int linkMain(int argc, char **argv) {
         for (size_t i = 0; i < changed.size() && (i < 8 || opts.verbose); ++i) errs() << (i ? ", " : ": ") << changed[i];
         errs() << (changed.size() > 8 && !opts.verbose ? ", ...\n" : "\n");
     }
+    // An image to profile keeps its calls, or the next profile would lack
+    // the counts to choose them by.
+    if (inlineHot && !profilePath.empty() && profileMap.empty()) program.setProfile(&profile);
     program.internalize();
     program.prepare();
     if (stopAfter == "link") {

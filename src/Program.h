@@ -17,6 +17,8 @@
 
 namespace mcc51 {
 
+class Profile;
+
 struct ProgramOptions {
     std::vector<std::string> inputs; // unit bitcode files
     std::string pipeline;            // empty: kDefaultPipeline
@@ -55,6 +57,10 @@ std::string unitOf(const llvm::GlobalObject &GO);
 void checkPointerRanges(llvm::Module &M,
                         std::function<void(const std::string &loc, const std::string &msg)> report);
 
+// Inline calls that the profile says run often enough to be worth a copy, and
+// return the functions they were in.
+std::vector<llvm::Function *> inlineHotCalls(llvm::Module &M, const Sources &sources, const Profile &profile, bool verbose);
+
 // Give each term of a combined branch condition its own branch. Returns the
 // number of branches added.
 unsigned splitConditions(llvm::Function &F);
@@ -92,8 +98,8 @@ public:
     // Replace division and wide multiplication by runtime calls, link the
     // runtime modules they need and optimize again.
     bool lowerLibcalls(const std::string &pipeline);
-    // The last IR passes, after all inlining: fixed addresses for locals and
-    // what follows from them. Does nothing with a custom pipeline.
+    // The last IR passes: calls that a profile calls hot are inlined, then
+    // locals get fixed addresses, with what follows from both. Does nothing with a custom pipeline.
     bool finish(const std::string &pipeline);
     // Check IR validity. With final, also check that the module uses only
     // constructs the backend supports and that every reference resolves.
@@ -101,6 +107,8 @@ public:
     // The CPU profile code is generated for; its registers become the
     // compiler's (see verify).
     void setCpu(const CpuProfile *cpu) { cpu_ = cpu; }
+    // Inline hot calls by this profile (see finish).
+    void setProfile(const Profile *profile) { profile_ = profile; }
     llvm::Module &module() { return *module_; }
     const std::vector<UnitRecord> &units() const { return units_; }
     const Sources &sources() const { return sources_; }
@@ -118,6 +126,8 @@ private:
     std::unique_ptr<llvm::Module> module_;
     unsigned errors_ = 0;
     const CpuProfile *cpu_ = &kCpuProfiles[0];
+    const Profile *profile_ = nullptr;
+    bool verbose_ = false;
     std::set<std::string> reported_;
     std::string runtimeDir_, runtimeUnitDir_;
     std::set<std::string> linkedRuntime_;

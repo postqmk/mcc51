@@ -1,8 +1,10 @@
 # Profiles
 
-mcc51 weighs flash against time in two places: which repeated code becomes a
-shared fragment, and which objects get direct RAM. It estimates how often
-code runs from loops and branches. `__builtin_expect` and the attributes
+mcc51 weighs flash against time in three places: which repeated code becomes
+a shared fragment, which objects get direct RAM, and, only with a profile,
+which calls are [inlined because they run
+often](OPTIMIZATIONS.md#hot-calls). It estimates how often code runs from
+loops and branches. `__builtin_expect` and the attributes
 `hot`, `cold` and `no_outline` correct the estimate in the source (see
 [ABI.md](ABI.md)). A profile replaces it with counts from a simulator.
 
@@ -32,7 +34,8 @@ mcc51: note: firmware.profile is older than 2 functions: matrix_scan, send_repor
 
 1. Link with `--profile-map firmware.map` and otherwise the same options.
    In this image, blocks are neither merged nor shared, so that each has its
-   own address. It is larger, but works the same.
+   own address, and no call is inlined for being hot, so that each is
+   counted. It is larger, but works the same.
 2. Run it in a simulator that counts how often each address is executed.
    Write the counts as lines with a hexadecimal address and a number:
 
@@ -55,6 +58,12 @@ Rates are runs per pass of main's endless loop, or per run of `main` if it
 has none. A situation with few passes, such as sleep, gives high rates to
 code that takes little of the time: leave it out unless that is intended.
 Code that no run reached counts as never run.
+
+A tool may multiply the counts of one run, to protect what runs seldom but
+has to be fast, such as the code for a key press. Shared fragments and
+direct RAM use the rates as they are. Inlining divides them by the weight: it
+is the highest rate in main's endless loop outside inner loops, where nothing
+runs more than once per pass.
 
 ## File
 
