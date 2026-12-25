@@ -3,6 +3,7 @@
 #include "CodeGen/Peephole.h"
 
 #include <llvm/Support/SuffixTree.h>
+#include <llvm/IR/IntrinsicInst.h>
 
 #include <algorithm>
 #include <map>
@@ -160,6 +161,104 @@ static std::vector<Fragment> shareEntries(Context &C, const std::vector<Function
 
 } // namespace
 
+// Treat the save, copy loop and restore as a single candidate. A DJNZ
+// back edge can travel with its private label. No other branch may
+// enter either the loop or its restore.
+static void sharePageCopies(Context &C, const std::vector<Function *> &funcs, std::vector<Fragment> &out,
+                            const std::function<bool(const Inst &)> &movable, bool anyTime) {
+    struct Site { int func; size_t block, setup; };
+    struct Group {
+        Fragment fragment;
+        std::vector<Site> sites;
+        double value = 0;
+    };
+    std::map<std::string, Group> groups;
+    for (size_t f = 0; f < funcs.size(); ++f) {
+        if (!funcs[f]) continue;
+        const Function &MF = *funcs[f];
+        std::map<int, unsigned> refs;
+        for (auto &B : MF.blocks)
+            for (auto &I : B.insts) {
+                if (I.op == Op::LABEL) continue;
+                for (auto o : {I.a, I.b, I.c})
+                    if (o.kind == Operand::Label) ++refs[o.value];
+                for (auto o : I.srcs)
+                    if (o.kind == Operand::Label) ++refs[o.value];
+            }
+        for (size_t b = 1; b + 1 < MF.blocks.size(); ++b) {
+            const Block &loop = MF.blocks[b], &before = MF.blocks[b - 1], &after = MF.blocks[b + 1];
+            const auto &ins = loop.insts, &pre = before.insts;
+            Operand label = Operand::label(loop.label);
+            if (ins.size() < 3 || ins.front().op != Op::LABEL || ins.front().a != label ||
+                ins.back().op != Op::DJNZ || ins.back().b != label || pre.empty()) continue;
+            const auto *copy = llvm::dyn_cast_or_null<llvm::MemCpyInst>(ins.back().src);
+            if (!copy || copy->isVolatile()) continue;
+            bool jumps = pre.back().op == Op::SJMP && pre.back().a == label;
+            if (refs[loop.label] != 1u + jumps || refs[after.label]) continue;
+            // Selector::copyLoop emits four moves setting up XPAGE,
+            // R0 and the count. Check the source's no-outline flag
+            // on the R0 move (the XPAGE moves alone are immovable).
+            size_t setup = 4 + jumps;
+            if (pre.size() < setup || after.insts.size() < 2) continue;
+            auto begin = pre.end() - long(setup);
+            if (begin->b != Operand::dir(kSfrXpage) || !begin[2].a.isReg(R0) || !movable(begin[2]) ||
+                after.insts[0].op != Op::LABEL || after.insts[1].a != Operand::dir(kSfrXpage)) continue;
+            Function part;
+            part.locs = MF.locs;
+            part.slotBase = MF.slotBase;
+            part.bank = MF.bank;
+            part.numVRegs = MF.numVRegs;
+            auto &body = part.blocks.emplace_back().insts;
+            body.insert(body.end(), begin, begin + 4);
+            body.insert(body.end(), ins.begin(), ins.end());
+            body.push_back(after.insts[1]);
+            if (!std::all_of(body.begin(), body.end(), [&](const Inst &I) { return I.src == copy; }) ||
+                !std::all_of(body.begin(), body.begin() + 4, [](const Inst &I) { return I.op == Op::MOV; }) ||
+                body.back().op != Op::MOV ||
+                !std::all_of(ins.begin() + 1, ins.end() - 1, [&](const Inst &I) {
+                    return (I.op == Op::MOVX || I.op == Op::INC || I.op == Op::MOVC || I.op == Op::CLR) && movable(I);
+                })) continue;
+            // Compare actual allocated instructions with the local
+            // label renumbered identically at every site.
+            body[4].a = body[body.size() - 2].b = Operand::label(0);
+            int bytes = 0;
+            for (const Inst &I : body) bytes += instSize(C, part, I);
+            double gain = bytes - kCallBytes - (anyTime ? 0 : kDoubtBytes + kBytesPerRun * before.runs);
+            if (gain <= 0) continue;
+            body.emplace_back(Op::RET);
+            std::set<int> syms;
+            Group &g = groups[emitFunctionBody(C, part, syms)];
+            if (g.sites.empty()) {
+                g.fragment.MF = std::move(part);
+                g.fragment.after = int(f);
+                g.fragment.saved = -bytes - 1;
+                g.value = -bytes - 1;
+            }
+            g.sites.push_back({int(f), b, setup});
+            g.fragment.saved += bytes - kCallBytes;
+            g.value += gain;
+        }
+    }
+    for (auto &[key, g] : groups) {
+        if (g.sites.size() < 2 || g.value <= 0) continue;
+        Fragment &F = g.fragment;
+        F.MF.name = "__mcc51_of" + std::to_string(out.size());
+        F.sym = C.intern(F.MF.name);
+        F.sites = unsigned(g.sites.size());
+        for (auto [f, b, setup] : g.sites) {
+            auto &blocks = funcs[f]->blocks;
+            // Adjacent copies may share a block. Remove the setup
+            // relative to the end and the restore relative to the start.
+            auto &from = blocks[b - 1].insts, &exit = blocks[b + 1].insts;
+            from.erase(from.end() - long(setup), from.end());
+            from.emplace_back(Op::LCALL, Operand::func(F.sym));
+            blocks[b].insts.clear();
+            exit.erase(exit.begin() + 1);
+        }
+        out.push_back(std::move(F));
+    }
+}
+
 std::vector<Fragment> outlineFragments(Context &C, const std::vector<Function *> &funcs,
                                        const std::function<bool(const Inst &)> &movable, bool anyTime) {
     auto entries = shareEntries(C, funcs, movable);
@@ -292,6 +391,7 @@ std::vector<Fragment> outlineFragments(Context &C, const std::vector<Function *>
         insts[size_t(a.inst)] = std::move(call);
     }
 
+    if (C.cpu->xpage) sharePageCopies(C, funcs, out, movable, anyTime);
     // A function that ends in a jump to a fragment can run into it instead.
     std::map<int, Fragment *> bySym;
     for (Fragment &F : out) bySym[F.sym] = &F;

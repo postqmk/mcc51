@@ -425,8 +425,14 @@ Instructions that several functions repeat are moved to one place and called,
 or jumped to at the end of a function (`tests/exec/outline.c`,
 `tests/exec/outline-tail.c`). Each call takes time, so code that runs often
 has to save more bytes to qualify (`tests/exec/outline-hot.c`). Interrupt
-handlers and accesses to device registers stay in place
+handlers and explicit accesses to device registers stay in place
 (`tests/exec/outline-excluded.c`). `--no-outline` turns this off.
+
+On SH68F90 a shared fragment can also contain a complete paged copy loop.
+Callers set up DPTR independently. The fragment saves XPAGE, walks the
+two pointers, and restores XPAGE. The allocated instructions must match
+and no other branch may enter the loop or its restore
+(`tests/exec/xpage-share.c`).
 
 Several callers of one function can share argument setup even on a hot
 path. The compiler compares the final instructions backwards from each

@@ -137,8 +137,10 @@ object the pointer refers to.
   point into one. The worst-case stack counts them; if it would no longer
   fit, code stays in place (`tests/exec/outline-stack.test`). Handlers and
   everything they call, critical and naked functions, inline assembly and
-  accesses to SFRs other than ACC, B and DPTR are never moved
-  (`tests/exec/outline-excluded.c`). Code that runs often stays in place
+  explicit accesses to SFRs other than ACC, B and DPTR stay in place
+  (`tests/exec/outline-excluded.c`). A compiler-generated paged copy
+  can form a fragment with its own XPAGE save and restore and private
+  loop label (`tests/exec/xpage-share.c`). Code that runs often stays in place
   unless sharing it saves much (`tests/exec/outline-hot.c`).
   `__builtin_expect` and `__builtin_expect_with_probability` say how often
   a branch goes which way. Code of a function with `__attribute__((cold))`

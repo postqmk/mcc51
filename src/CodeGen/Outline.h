@@ -22,8 +22,9 @@ struct Fragment {
 // Move repeated instructions of the given functions into fragments, and
 // call those instead. Null entries are left alone. movable tells which
 // instructions may run from another place, with the return address of the
-// fragment's call on the stack; labels and branches never do. A site whose
-// function returns next jumps to the fragment, which returns for it.
+// fragment's call on the stack. A private loop label and its DJNZ may
+// move together as part of a complete paged copy. A site whose function
+// returns next jumps to the fragment, which returns for it.
 //
 // A call and return take time, so a site must save bytes in proportion to
 // how often it runs (mir::Block::runs). Run on final code, after frames are
