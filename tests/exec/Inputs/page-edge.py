@@ -82,8 +82,10 @@ def main():
     a.add_argument("--s51", required=True)
     args = a.parse_args()
     ok, callees = True, []
+    # The sweep starts where add() lies at 0x7a7, whatever comes before pad().
+    first = 1400 + 0x7a7 - one(args, 1400)[2]
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        for pad, n, callee, wrong, out in pool.map(lambda p: one(args, p), range(1496, 1560)):
+        for pad, n, callee, wrong, out in pool.map(lambda p: one(args, p), range(first, first + 64)):
             callees.append(callee)
             if wrong or out != EXPECTED or not n:
                 ok = False
