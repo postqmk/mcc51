@@ -228,9 +228,13 @@ memory, it is dropped again and both use the original
 
 Global variables are in XRAM by default. The internal RAM that frames and the
 stack leave free goes to objects that are only accessed directly. The first
-8 bytes go to those used most often at run time, the rest to those with most
-accesses in the code, which saves most flash (`tests/exec/promote.c`,
-`tests/exec/promote-frequent.c`, `--no-promote-data`).
+8 bytes go to those used most often at run time. The rest favor objects
+with the most accesses in the code per byte of storage. With a profile,
+each byte access per event-loop pass counts as four accesses in the
+code after dividing out the [profile weight](PROFILE.md). That gives
+frequently used objects too wide for the first 8 bytes another chance
+(`tests/exec/promote.c`, `tests/exec/promote-frequent.c`,
+`tests/exec/profile.test`, `--no-promote-data`).
 
 ### Flags in bit memory
 

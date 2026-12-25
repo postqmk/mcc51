@@ -24,6 +24,10 @@ struct RunFrequencies {
     // Runs per pass that are known otherwise.
     std::map<const llvm::BasicBlock *, double> known;
 
+    // Multiplier inferred from main's event loop. Divide it out when
+    // comparing a rate with a fixed cost in code size.
+    double profileWeight() const;
+
     // Runs of BB while main or a handler runs once.
     double of(const llvm::BasicBlock &BB) const {
         if (auto k = known.find(&BB); k != known.end()) return k->second * pass;

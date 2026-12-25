@@ -2,6 +2,7 @@
 estimate, survive edits elsewhere and are not used for changed code."""
 
 import argparse
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -46,11 +47,14 @@ def counted(name, functions, rates, rest=0):
     at = {int(line[1], 16): 100 * rest for line in lines if line[0] == "block"}
     for kind, address, *block in lines:
         if kind == "pass":
-            at[int(address, 16)] = 100
+            pass_address = int(address, 16)
         elif kind == "block":
             for function, rate in rates.items():
                 if re.search(rf"(^|:){function}/", block[0]):
                     at[int(address, 16)] = max(at[int(address, 16)], round(100 * rate))
+    # The pass counter stays at 100 even when other blocks of main
+    # are weighted more heavily.
+    at[pass_address] = 100
     counts, profile = args.out / f"{name}.counts", args.out / f"{name}.profile"
     counts.write_text("".join(f"{a:x} {n}\n" for a, n in at.items()))
     mcc51("profile", "-o", profile, f"{where}:{counts}")
@@ -71,6 +75,36 @@ assert not message and shared & ALL == {"once", "busy", "seldom"}, (message, sha
 turned = counted("turned", BUSY + SELDOM, {"once": 9, "seldom": 9})
 message, shared = link("turned", BUSY + SELDOM, "--profile", turned)
 assert not message and shared & ALL <= {"busy", "loops"} and "busy" in shared, (message, shared)
+
+# The busiest load takes the first eight bytes of direct RAM. The next
+# one takes four, competing with a full RAM's worth of cold read/writes.
+settings = ", ".join(f"setting{i}" for i in range(128))
+updates = " ".join(f"++setting{i};" for i in range(128))
+objects = f"""
+volatile uint64_t ticks;
+volatile uint32_t sample;
+volatile uint8_t {settings};
+NOINLINE void init_settings(void) {{ {updates} }}
+NOINLINE void busy(void) {{ (void)ticks; }}
+NOINLINE void seldom(void) {{ (void)sample; init_settings(); }}
+"""
+
+
+def check_promotion(name, rate, expected, weight=1):
+    counts = counted(name, objects, {"main": weight, "busy": 10 * weight, "seldom": rate * weight})
+    image = args.out / f"{name}.hex"
+    mcc51("link", "--profile", counts, args.out / f"{name}-map/profile.bc", "-o", image)
+    direct = {d["symbol"] for d in json.loads(image.with_suffix(".mcc51.json").read_text())["direct"]}
+    assert "_ticks" in direct and ("_sample" in direct) == expected, (name, direct)
+
+
+check_promotion("read", 6, True)
+check_promotion("unused", 0, False)
+# The four-byte sample scores 1/4 + 4 * rate per byte against 2 for
+# each setting. Weighting the same run must not change the winner.
+for weight in (1, 4, 8):
+    check_promotion(f"below{weight}", 0.4, False, weight)
+    check_promotion(f"above{weight}", 0.5, True, weight)
 
 # Of two runs the higher rates count.
 for a, b in ((0, 1), (1, 0)):

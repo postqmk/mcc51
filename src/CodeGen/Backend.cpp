@@ -2201,10 +2201,10 @@ bool Backend::run() {
 
 } // namespace
 
-// How often the program accesses each of its objects; only the order means
-// anything.
+// Expected byte accesses. With a profile, normalize to one event-loop pass.
 static std::map<std::string, double> accessFrequencies(Module &M, const BackendOptions &opts) {
     const RunFrequencies runs = estimateFrequencies(M, *opts.sources, opts.profile);
+    const double passes = opts.profile ? runs.pass * runs.profileWeight() : 1;
     std::map<std::string, double> result;
     for (GlobalVariable &GV : M.globals()) {
         double total = 0;
@@ -2219,7 +2219,7 @@ static std::map<std::string, double> accessFrequencies(Module &M, const BackendO
                 total += runs.of(*I->getParent()) * bytes;
             } else if (isa<ConstantExpr>(U)) users.insert(users.end(), U->user_begin(), U->user_end());
         }
-        result[GV.getName().str()] = total;
+        result[GV.getName().str()] = total / passes;
     }
     return result;
 }
@@ -2227,13 +2227,13 @@ static std::map<std::string, double> accessFrequencies(Module &M, const BackendO
 // Bytes of direct RAM for the objects accessed most often as the program
 // runs. A few carry most of the time, such as a tick count read in every
 // wait loop, while accesses that appear often in the code save the most
-// flash. More bytes than this cost flash and gained nothing on the RK87.
+// flash. Reserve this much even without a profile.
 constexpr unsigned kFrequentBytes = 8;
 
 // Choose the XDATA objects to place in direct RAM. A trial layout without
 // promotion gives the room the static frames leave below 0x80. The objects
-// that run most often go first, for a few bytes, then those with the most
-// accesses in the code per byte. Direct accesses need fewer
+// that run most often go first, for a few bytes, then those with the
+// highest benefit per byte. Direct accesses need fewer
 // temporaries, so frames usually shrink: while a trial layout with the
 // choice leaves room, more objects are added. A failing trial drops the
 // last object added.
@@ -2257,7 +2257,17 @@ static void choosePromotions(Module &M, BackendOptions &opts, const Backend &pro
             frequent.insert(c.name);
             left -= c.size;
         }
-    std::stable_partition(cands.begin(), cands.end(), [&](const auto &c) { return frequent.count(c.name) != 0; });
+    auto rest = std::stable_partition(cands.begin(), cands.end(), [&](const auto &c) { return frequent.count(c.name) != 0; });
+    if (opts.profile) {
+        // A wide, busy object may just miss the first few bytes. For
+        // the remaining space, one byte access per pass is worth four
+        // static accesses. Without a profile loop estimates are too
+        // noisy to spend flash beyond the initial reservation.
+        auto benefit = [&](const auto &c) { return c.accesses + 4 * frequency.at(c.name); };
+        std::stable_sort(rest, cands.end(), [&](const auto &a, const auto &b) {
+            return benefit(a) * b.size > benefit(b) * a.size;
+        });
+    }
     std::vector<std::string> chosen;
     std::set<std::string> taken;
     auto add = [&](unsigned room) {

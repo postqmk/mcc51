@@ -12,10 +12,8 @@
 
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/InlineCost.h>
-#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
-#include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -103,28 +101,13 @@ bool cameFrom(const CallBase &CB, const Function &G) {
     return false;
 }
 
-// A profile can count some of its runs several times, to protect code that
-// runs seldom but has to be fast. That is no reason to pay more here. What is
-// in main's event loop, but in no loop inside it, runs at most once per pass,
-// so a higher rate there is that weight.
-double weightOf(const RunFrequencies &runs) {
-    double weight = 1;
-    if (!runs.passBlock) return weight;
-    Function &F = *const_cast<Function *>(runs.passBlock->getParent());
-    DominatorTree DT(F);
-    LoopInfo LI(DT);
-    for (const BasicBlock &BB : F)
-        if (LI.getLoopFor(&BB) == LI.getLoopFor(runs.passBlock)) weight = std::max(weight, runs.of(BB) / runs.pass);
-    return weight;
-}
-
 } // namespace
 
 std::vector<Function *> inlineHotCalls(Module &M, const Sources &sources, const Profile &profile, bool verbose) {
     const std::set<const Function *> handlers = handlerFunctions(M);
     {
         const RunFrequencies runs = estimateFrequencies(M, sources, &profile);
-        const double weight = weightOf(runs);
+        const double weight = runs.profileWeight();
         for (Function &F : M)
             for (BasicBlock &BB : F) {
                 // Code that the profile says nothing about is not hot.

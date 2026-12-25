@@ -140,6 +140,21 @@ std::map<const BasicBlock *, double> blockFrequencies(Function &F, DominatorTree
 
 } // namespace
 
+// A profile can count some of its runs several times, to protect code that
+// runs seldom but has to be fast. That is no reason to pay more here. What is
+// in main's event loop, but in no loop inside it, runs at most once per pass,
+// so a higher rate there is that weight.
+double RunFrequencies::profileWeight() const {
+    double weight = 1;
+    if (!passBlock) return weight;
+    Function &F = *const_cast<Function *>(passBlock->getParent());
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
+    for (const BasicBlock &BB : F)
+        if (LI.getLoopFor(&BB) == LI.getLoopFor(passBlock)) weight = std::max(weight, of(BB) / pass);
+    return weight;
+}
+
 RunFrequencies estimateFrequencies(Module &M, const Sources &sources, const Profile *profile) {
     RunFrequencies R;
     std::map<const Function *, std::vector<std::pair<const Function *, double>>> calls;

@@ -60,10 +60,11 @@ code that takes little of the time: leave it out unless that is intended.
 Code that no run reached counts as never run.
 
 A tool may multiply the counts of one run, to protect what runs seldom but
-has to be fast, such as the code for a key press. Shared fragments and
-direct RAM use the rates as they are. Inlining divides them by the weight: it
-is the highest rate in main's endless loop outside inner loops, where nothing
-runs more than once per pass.
+has to be fast, such as the code for a key press. Shared fragments use
+the rates as they are. Hot-call inlining and direct RAM placement divide
+them by the inferred weight before comparing them with a cost in flash.
+The weight is the highest rate in main's event loop outside inner loops,
+where nothing runs more than once per pass. It is at least one.
 
 ## File
 
