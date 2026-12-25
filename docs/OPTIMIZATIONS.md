@@ -384,6 +384,9 @@ fragments](#shared-fragments).
   three of another byte (`tests/exec/immediates.c`).
 - A move to a register that is not read again is dropped. Two moves through
   such a register become one.
+- Addition and bitwise AND, OR and XOR can swap operands to keep using
+  the value in A. For example, a table read followed by a mask becomes
+  `movc a,@a+dptr` and `anl a,mask` (`tests/exec/commute.c`).
 - Arithmetic on discarded bytes goes away if neither A nor the carry it
   produces is needed. A low byte that only contributes a carry to the high
   byte still gets computed (`tests/exec/acc-live.c`).

@@ -7,6 +7,7 @@
 #include <set>
 #include <optional>
 #include <llvm/ADT/BitVector.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/Support/MathExtras.h>
 
 #include <algorithm>
@@ -557,6 +558,26 @@ unsigned foldDeadCopies(Function &MF) {
             // Walk backwards; erase or fuse with live sets after each point.
             for (size_t i = insts.size(); i-- > 0;) {
                 Inst &I = insts[i];
+                // mov x,a; mov a,y; op a,x -> mov x,a; op a,y.
+                // Leave the save for liveness to drop if x is dead.
+                if (i >= 2 && I.a.isReg(A) && !I.defs && !I.uses &&
+                    (I.op == Op::ADD || I.op == Op::ADDC || I.op == Op::ANL || I.op == Op::ORL || I.op == Op::XRL)) {
+                    const Inst &S = insts[i - 2], &L = insts[i - 1];
+                    int x = liveIndex(MF, I.b);
+                    if (x >= 0 && S.op == Op::MOV && S.b.isReg(A) && liveIndex(MF, S.a) == x &&
+                        !S.defs && !S.uses && L.op == Op::MOV && L.a.isReg(A) && !L.uses && !L.defs) {
+                        // Only accept a symbol for an XRAM load promoted
+                        // to direct RAM. Other symbols can denote SFRs.
+                        auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(L.src);
+                        if (liveIndex(MF, L.b) >= 0 || L.b.isImm() ||
+                            (L.b.kind == Operand::Sym && load && load->getPointerAddressSpace() == AS_XDATA)) {
+                            I.b = L.b;
+                            insts.erase(insts.begin() + long(i - 1));
+                            ++changed;
+                            continue;
+                        }
+                    }
+                }
                 // mov x,a; [inc z]; mov a,y; cjne a,x,L
                 // Equality is symmetric, but carry is not.
                 if (I.op == Op::CJNE && I.a.isReg(A) && !I.defs && !I.uses && i >= 2 &&
