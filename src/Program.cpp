@@ -70,7 +70,9 @@ const char *const kFinalPipeline =
     "globalopt,globaldce,constmerge,"
     "function(loop(mcc51-unswitch-arrays),simplifycfg),"
     "ipsccp<no-func-spec>,globalopt,deadargelim,globaldce,"
-    "function(loop(mcc51-peel-control),jump-threading,simplifycfg)";
+    "function(loop(mcc51-peel-control),jump-threading,simplifycfg),"
+    // Last, when no pass can fold a case any more: a table hides its values.
+    "function(simplifycfg<switch-to-lookup>)";
 
 std::string where(const Instruction &I) {
     if (const DebugLoc &DL = I.getDebugLoc()) {

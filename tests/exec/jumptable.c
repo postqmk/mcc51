@@ -24,6 +24,10 @@
 
 volatile uint8_t vsel;
 
+// A side effect in one case. Without it the values would come from a table
+// instead of code (see switch-values.c).
+__sbit __at(0x90) P1_0;
+
 // Nine values from 3 to 12, one hole (8): ljmp entries.
 // NEAR-LABEL: _short_table:
 // NEAR: mov dptr,#_short_table$jt0
@@ -37,7 +41,7 @@ volatile uint8_t vsel;
 // ASM: ljmp
 static NOINLINE uint8_t short_table(uint8_t v) {
     switch (v) {
-    case 3: return 0x31;
+    case 3: P1_0 = 1; return 0x31;
     case 4: return 0x42;
     case 5: return 0x53;
     case 6: return 0x64;
@@ -65,7 +69,7 @@ static NOINLINE uint8_t short_table(uint8_t v) {
 // ASM: .byte
 static NOINLINE uint8_t long_table(uint8_t v) {
     switch (v) {
-    case 0x40: return 1;
+    case 0x40: P1_0 = 1; return 1;
     case 0x41: return 2;
     case 0x42: return 3;
     case 0x43: return 5;
@@ -96,7 +100,7 @@ static NOINLINE uint8_t long_table(uint8_t v) {
 // ASM: jmp @a+dptr
 static NOINLINE uint8_t wide_table(uint16_t v) {
     switch (v) {
-    case 0x7e10: return 'a';
+    case 0x7e10: P1_0 = 1; return 'a';
     case 0x7e11: return 'b';
     case 0x7e12: return 'c';
     case 0x7e13: return 'd';
@@ -136,7 +140,7 @@ static NOINLINE uint8_t phi_table(uint8_t v, uint8_t w) {
 // ASM: jmp @a+dptr
 static NOINLINE uint8_t covered(uint8_t v) {
     switch (v) {
-    case 0: return 9;
+    case 0: P1_0 = 1; return 9;
     case 1: return 8;
     case 2: return 6;
     case 3: return 3;

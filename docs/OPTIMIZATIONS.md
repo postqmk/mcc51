@@ -333,6 +333,10 @@ takes one `rl a`. A single distant case keeps the whole table in its
 original form, with either long jumps or addresses
 (`tests/exec/far-table.c`).
 
+A switch that only selects constants needs no jumps. LLVM turns it into a
+table of values, a small bit mask or a linear function of the index
+(`tests/exec/switch-values.c`).
+
 ### Direct bit operations
 
 `P1 |= 4` on a special function register or a `__data` byte is one `orl`. The
