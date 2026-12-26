@@ -34,8 +34,8 @@ mcc51: note: firmware.profile is older than 2 functions: matrix_scan, send_repor
 
 1. Link with `--profile-map firmware.map` and otherwise the same options.
    In this image, blocks are neither merged nor shared, so that each has its
-   own address, and no call is inlined for being hot, so that each is
-   counted. It is larger, but works the same.
+   own address, and only tiny functions are copied into their callers, so
+   that calls are counted. It is larger, but works the same.
 2. Run it in a simulator that counts how often each address is executed.
    Write the counts as lines with a hexadecimal address and a number:
 

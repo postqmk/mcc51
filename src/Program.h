@@ -42,6 +42,15 @@ extern const char *const kFinalPipeline; // see Program::finish
 // flat from -50 to -1000 on the RK87 firmware.
 constexpr int kDefaultInlineThreshold = -100;
 
+// The same for functions declared inline (-inlinehint-threshold), where the
+// higher of the two counts. LLVM's own 325 copies functions of dozens of
+// instructions to every caller. With a profile only the tiny ones are left
+// to this inliner, and inlineHotCalls copies others where it pays: on the
+// RK87 firmware any value from 15 to 35 does the same. Without a profile
+// nothing makes up for the calls, so keep the mid-sized ones inline too.
+// LLVM adds half to the limit for a function without branches.
+constexpr int kInlineKeywordThreshold = 200, kProfiledInlineKeywordThreshold = 25;
+
 // Source position of an instruction or global, "file:line" or "<unknown>".
 std::string where(const llvm::Instruction &I);
 std::string where(const llvm::GlobalValue &GV);

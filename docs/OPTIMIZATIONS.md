@@ -97,6 +97,9 @@ when the program needs them (`tests/link/runtime.c`).
 
 A function is inlined when that removes its body, so mostly when it has one
 caller. Copies in several places cost more flash than the calls they save.
+Tiny functions declared `inline` are copied, and without a profile so are
+mid-sized ones, for speed. The keyword does not get larger ones copied
+(`tests/link/inline-keyword.c`); `always_inline` does.
 `--inline-function` inlines a function everywhere, for hot paths in source
 that cannot be changed (`tests/link/inline-function.c`). `--keep-function`
 and `--inline-threshold` adjust the rest.

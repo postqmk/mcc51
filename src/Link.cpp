@@ -212,10 +212,16 @@ int linkMain(int argc, char **argv) {
     }
     if (opts.inputs.empty() || (output.empty() && stopAfter.empty())) return usage();
 
-    // The inliner reads its threshold from LLVM's option registry.
+    // The inliner reads its thresholds from LLVM's option registry. An image
+    // to profile gets the same calls as one built with its profile, or the
+    // profile would lack the counts to choose them by.
+    const bool usesProfile = inlineHot && !profilePath.empty() && profileMap.empty();
+    const bool fewCopies = usesProfile || !profileMap.empty();
     std::string thresholdOpt = "-inline-threshold=" + inlineThreshold;
-    const char *llvmArgs[] = {"mcc51", thresholdOpt.c_str()};
-    cl::ParseCommandLineOptions(2, llvmArgs);
+    std::string keywordOpt =
+        "-inlinehint-threshold=" + std::to_string(fewCopies ? kProfiledInlineKeywordThreshold : kInlineKeywordThreshold);
+    const char *llvmArgs[] = {"mcc51", thresholdOpt.c_str(), keywordOpt.c_str()};
+    cl::ParseCommandLineOptions(3, llvmArgs);
 
     LLVMContext ctx;
     Program program(ctx);
@@ -231,9 +237,7 @@ int linkMain(int argc, char **argv) {
         for (size_t i = 0; i < changed.size() && (i < 8 || opts.verbose); ++i) errs() << (i ? ", " : ": ") << changed[i];
         errs() << (changed.size() > 8 && !opts.verbose ? ", ...\n" : "\n");
     }
-    // An image to profile keeps its calls, or the next profile would lack
-    // the counts to choose them by.
-    if (inlineHot && !profilePath.empty() && profileMap.empty()) program.setProfile(&profile);
+    if (usesProfile) program.setProfile(&profile);
     program.internalize();
     program.prepare();
     if (stopAfter == "link") {
