@@ -418,6 +418,8 @@ fragments](#shared-fragments).
 - With A known to be zero, `rlc a` replaces `addc a,#0`. Both put the
   incoming carry in bit zero and clear the outgoing carry
   (`tests/exec/acc-live.c`, `tests/exec/immediates.c`).
+- `mov a,X; addc a,#0` becomes `clr a; addc a,X`, one byte shorter
+  (`tests/exec/commute.c`, `tests/exec/carry-first.c`).
 - `add a,acc` becomes the shorter `add a,rN` if a register holds the same
   value (`tests/exec/acc-reuse.c`).
 

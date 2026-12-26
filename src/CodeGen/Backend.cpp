@@ -2437,6 +2437,7 @@ bool Backend::run() {
             inlineReturns(fi.MF);
             if (!hot[i] && opts.profileMap.empty()) mergeTails(fi.MF, [&](const mir::Inst &I) { return instSize(C, fi.MF, I); });
             if (!handler[i] && opts.profileMap.empty()) threadJumps(fi.MF, [&](const mir::Inst &I) { return instSize(C, fi.MF, I); });
+            addCarryFirst(fi.MF);
             removeRedundantAccMoves(fi.MF, AccMode::Reuse);
             if (!handler[i]) invertBranches(fi.MF);
             fi.MF.relaxBranches = true;

@@ -36,7 +36,8 @@ NOINLINE uint8_t keep(uint8_t i) {
 // ASM-LABEL: _carry:
 // ASM: movc a,@a+dptr
 // ASM-NEXT: add a,r6
-// ASM: addc a,#0x00
+// ASM: clr a
+// ASM-NEXT: addc a,{{r[0-7]}}
 NOINLINE uint16_t carry(uint8_t i, uint16_t b) { return b + (uint16_t)lookup[i]; }
 
 NOINLINE uint8_t minus(uint8_t i) {

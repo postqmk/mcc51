@@ -859,6 +859,23 @@ void shortenImmediates(Function &MF) {
     }
 }
 
+unsigned addCarryFirst(Function &MF) {
+    if (MF.naked) return 0;
+    unsigned changed = 0;
+    for (Block &B : MF.blocks)
+        for (size_t i = 0; i + 1 < B.insts.size(); ++i) {
+            Inst &L = B.insts[i], &Ad = B.insts[i + 1];
+            if (L.op != Op::MOV || !L.a.isReg(A) || L.b.isImm() || L.defs || L.uses || Ad.op != Op::ADDC ||
+                !Ad.a.isReg(A) || Ad.b != Operand::imm(0) || Ad.defs || Ad.uses)
+                continue;
+            Ad.b = L.b;
+            L.op = Op::CLR;
+            L.b = {};
+            ++changed;
+        }
+    return changed;
+}
+
 unsigned useIncDec(Function &MF) {
     if (MF.naked) return 0;
     unsigned changed = 0;
