@@ -876,6 +876,29 @@ unsigned addCarryFirst(Function &MF) {
     return changed;
 }
 
+unsigned copyThroughAcc(Function &MF) {
+    if (MF.naked) return 0;
+    // Only what this code owns: reading a volatile byte twice is not the
+    // same as reading it once.
+    auto owned = [](const Operand &o) { return o.isVReg() || (o.kind == Operand::Reg && o.value <= R7); };
+    // Bytes of a mov between A and X.
+    auto acc = [&](const Operand &o) { return movClass(MF, o) == MovClass::Rn ? 1 : 2; };
+    unsigned changed = 0;
+    for (Block &B : MF.blocks)
+        for (size_t i = 0; i + 1 < B.insts.size(); ++i) {
+            Inst &C = B.insts[i], &L = B.insts[i + 1];
+            if (C.op != Op::MOV || L.op != Op::MOV || !L.a.isReg(A) || C.defs || C.uses || L.defs || L.uses ||
+                !owned(C.a) || !owned(C.b) || (L.b != C.a && L.b != C.b))
+                continue;
+            int copy = movClass(MF, C.a) == MovClass::Direct && movClass(MF, C.b) == MovClass::Direct ? 3 : 2;
+            if (acc(C.a) + acc(C.b) >= copy + acc(L.b)) continue;
+            L.a = C.a;
+            L.b = C.a = Operand::reg(A);
+            ++changed;
+        }
+    return changed;
+}
+
 unsigned useIncDec(Function &MF) {
     if (MF.naked) return 0;
     unsigned changed = 0;

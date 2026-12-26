@@ -420,6 +420,8 @@ fragments](#shared-fragments).
   (`tests/exec/acc-live.c`, `tests/exec/immediates.c`).
 - `mov a,X; addc a,#0` becomes `clr a; addc a,X`, one byte shorter
   (`tests/exec/commute.c`, `tests/exec/carry-first.c`).
+- `mov r5,0x07; mov a,r7` becomes `mov a,r7; mov r5,a`, one byte shorter
+  (`tests/exec/acc-reuse.c`, `tests/exec/copy-acc.c`).
 - `add a,acc` becomes the shorter `add a,rN` if a register holds the same
   value (`tests/exec/acc-reuse.c`).
 

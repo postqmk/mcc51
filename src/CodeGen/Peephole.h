@@ -38,6 +38,10 @@ unsigned useIncDec(mir::Function &MF);
 // same A and flags. Run after foldDeadCopies, which looks for the first form.
 unsigned addCarryFirst(mir::Function &MF);
 
+// "mov X,Y; mov a,Y" (or X) becomes "mov a,Y; mov X,a" when that is shorter,
+// for X and Y in registers or frame slots. Run after foldDeadCopies.
+unsigned copyThroughAcc(mir::Function &MF);
+
 // Use inc/dec A when carry is dead, and share repeated constants in
 // runs of copies when A is dead. Run after the other arithmetic folds.
 void shortenImmediates(mir::Function &MF);
