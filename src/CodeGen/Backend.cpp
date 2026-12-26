@@ -162,7 +162,10 @@ private:
     std::map<int, Gap> gaps; // constants behind the vectors, by vector
     std::vector<std::string> unitOrder; // of the assembly files
     bool handPaged = false; // a hand-written ACALL or AJMP pins file order
+    bool handAreas = false; // inline assembly depends on the original code areas
     std::set<std::string> movableUnits; // code only, no inline assembly
+    std::set<std::string> splittableUnits; // may contain data, no inline assembly
+    std::map<int, unsigned> codeAreas; // first function or fragment in a group -> linker area
     // Per unit assembly file: 1-based line of each call or long jump site.
     std::map<std::string, std::map<int, std::pair<std::string, int>>> siteLines;
     // The same for the first instruction of each IR block, for the profile map.
@@ -172,6 +175,7 @@ private:
     struct FunctionLine {
         std::string name;
         bool fillable;
+        int group; // index in code at the start of a group, -1 inside it
     };
     std::map<std::string, std::map<int, FunctionLine>> functionLines;
     std::map<std::string, unsigned> filler; // bytes in front of a function
@@ -547,6 +551,7 @@ void Backend::layoutXram() {
         for (auto &I : instructions(F))
             if (auto *call = dyn_cast<CallBase>(&I); call && call->isInlineAsm()) {
                 StringRef text = cast<InlineAsm>(call->getCalledOperand())->getAsmString();
+                handAreas |= text.contains_insensitive(".area") || text.contains_insensitive("cseg");
                 handPaged |= text.contains_insensitive("acall") || text.contains_insensitive("ajmp");
             }
     // Try exchanging whole input files before assigning any addresses.
@@ -1320,12 +1325,17 @@ std::map<const GlobalVariable *, int> Backend::fillGaps() const {
     return place;
 }
 
+static std::string codeArea(unsigned i) {
+    return i ? "CSEG_" + std::to_string(i) : "CSEG";
+}
+
 bool Backend::emitUnits() {
     bool ok = true;
     asmFiles.clear();
     gaps.clear();
     const std::map<const GlobalVariable *, int> gapOf = fillGaps();
     movableUnits.clear();
+    splittableUnits.clear();
     siteLines.clear();
     blockLines.clear();
     functionLines.clear();
@@ -1365,7 +1375,8 @@ bool Backend::emitUnits() {
         std::vector<std::pair<int, FunctionLine>> labels;
         int textLines = 1;
         os << "\t.area CSEG (CODE)\n";
-        bool movable = !unitVars.count(unit);
+        bool movable = true;
+        unsigned area = 0;
         const Fragment *previous = nullptr;
         for (int f : unitFuncs[unit]) {
             mir::Function &MF = *code[size_t(f)];
@@ -1379,6 +1390,13 @@ bool Backend::emitUnits() {
             const Fragment *own = size_t(f) < funcs.size() ? nullptr : &fragments[size_t(f) - funcs.size()];
             bool runInto = (own && own->runInto) || (previous && previous->before >= 0);
             previous = own;
+            // Move a function with all its entry points and trailing fragments.
+            int group = !runInto && (!own || own->before >= 0) ? f : -1;
+            if (auto it = codeAreas.find(group); it != codeAreas.end() && area != it->second) {
+                area = it->second;
+                os << "\t.area " << codeArea(area) << " (CODE)\n";
+                ++textLines;
+            }
             if (auto it = filler.find(MF.name); it != filler.end())
                 for (unsigned left = it->second; left;) {
                     unsigned n = std::min(left, 8u);
@@ -1388,7 +1406,7 @@ bool Backend::emitUnits() {
                     ++textLines;
                     left -= n;
                 }
-            labels.push_back({textLines, {MF.name, !runInto}});
+            labels.push_back({textLines, {MF.name, !runInto, group}});
             std::vector<EmitSite> fs;
             BlockLines blocks;
             std::string body = emitFunctionBody(C, MF, syms, &fs, opts.profileMap.empty() ? nullptr : &blocks);
@@ -1397,7 +1415,10 @@ bool Backend::emitUnits() {
             os << MF.name << ":\n" << body;
             textLines += 1 + int(std::count(body.begin(), body.end(), '\n'));
         }
-        if (movable) movableUnits.insert(unit);
+        if (movable && !unitFuncs[unit].empty()) {
+            splittableUnits.insert(unit + ".asm");
+            if (!unitVars.count(unit)) movableUnits.insert(unit);
+        }
         std::string cnst, xseg, xiseg, xinit;
         raw_string_ostream cs(cnst), xs(xseg), xis(xiseg), xin(xinit);
         for (GlobalVariable *GV : unitVars[unit]) {
@@ -1465,7 +1486,7 @@ bool Backend::emitUnits() {
     }
     // A hand-written paged jump cannot be relaxed if a move splits
     // its source and target across pages.
-    if (handPaged) movableUnits.clear();
+    if (handPaged) splittableUnits.clear();
     return ok;
 }
 
@@ -1480,7 +1501,13 @@ bool Backend::emitProgramModule() {
     for (auto &[addr, expr] : iramInit) named.merge(tokens(expr));
     for (const auto &[name, addr] : equates)
         if (named.count(name)) os << name << "\t= " << hex(addr) << "\n";
-    for (const char *area : {"HOME (CODE)", "CSEG (CODE)", "CONST (CODE)", "XINIT (CODE)", "XSEG (XDATA)",
+    // sdld concatenates contributions to each area in link order, and
+    // places areas in the order of their first declaration.
+    os << "\t.area HOME (CODE)\n\t.area CSEG (CODE)\n";
+    unsigned lastArea = 0;
+    for (auto [group, area] : codeAreas) lastArea = std::max(lastArea, area);
+    for (unsigned i = 1; i <= lastArea; ++i) os << "\t.area " << codeArea(i) << " (CODE)\n";
+    for (const char *area : {"CONST (CODE)", "XINIT (CODE)", "XSEG (XDATA)",
                              "XISEG (XDATA)", "XOVL (XDATA)"})
         os << "\t.area " << area << "\n";
 
@@ -1795,6 +1822,95 @@ static bool outOfPage(unsigned at, const std::vector<unsigned> &bytes, bool page
     return pageError || (bytes.size() == 2 && (at & 0x7ff) >= 0x7fe);
 }
 
+// A trial order of contiguous pieces of code (files or function groups).
+// Both ends of every call and jump are offsets in their respective pieces.
+// The extra entry in pos keeps addresses outside these pieces fixed.
+struct PageOrder {
+    struct Point { int piece, offset; };
+    std::vector<std::pair<Point, Point>> edges;
+    std::vector<int> base, order, pos;
+
+    explicit PageOrder(std::vector<int> starts) : base(std::move(starts)), pos(base.size()) {
+        for (int i = 0; i + 1 < int(base.size()); ++i) order.push_back(i);
+    }
+
+    Point locate(int x) const {
+        int i = int(std::upper_bound(base.begin(), base.end(), x) - base.begin()) - 1;
+        int n = int(order.size());
+        return i < 0 || i == n ? Point{n, x} : Point{i, x - base[i]};
+    }
+
+    int address(Point p) const { return pos[p.piece] + p.offset; }
+
+    bool fits(size_t i) const {
+        auto [a, b] = edges[i];
+        unsigned from = address(a), to = address(b);
+        return from / 2048 == to / 2048 && (from + 2) / 2048 == to / 2048;
+    }
+
+    int score() {
+        int at = base.front(), count = 0;
+        for (int u : order) {
+            pos[u] = at;
+            at += base[u + 1] - base[u];
+        }
+        for (size_t i = 0; i < edges.size(); ++i) count += fits(i);
+        return count;
+    }
+
+    void moveFiles(const std::vector<std::string> &units, const std::set<std::string> &movable) {
+        // Try each insertion point, preferring the existing order on
+        // ties. Bound the total search even for many tiny input files.
+        int best = score();
+        size_t budget = 32'000'000 / (edges.size() + units.size());
+        for (int pass = 0; pass < 4; ++pass) {
+            int old = best;
+            for (int u = 0; u < int(order.size()) && budget >= units.size(); ++u) {
+                if (!movable.count(units[u]) || base[u] == base[u + 1]) continue;
+                budget -= units.size();
+                auto it = std::find(order.begin(), order.end(), u);
+                int dest = int(it - order.begin());
+                std::rotate(it, it + 1, order.end());
+                for (int k = int(order.size()) - 1; k >= 0; --k) {
+                    int s = score();
+                    if (s > best) best = s, dest = k;
+                    if (k) std::swap(order[k], order[k - 1]);
+                }
+                std::rotate(order.begin(), order.begin() + 1, order.begin() + dest + 1);
+            }
+            if (old == best) break;
+        }
+        score(); // update pos for the winning order
+    }
+
+    // Swapping two function groups also shifts every group in between
+    // by their size difference. Score the whole layout, including jumps
+    // internal to a group that straddles a page. Bound work to two
+    // sweeps and cap the number of edge and position evaluations.
+    bool swapGroups(const std::vector<int> &slots) {
+        int initial = score(), best = initial;
+        size_t budget = 800'000'000 / (edges.size() + order.size());
+        for (int pass = 0; pass < 2; ++pass) {
+            int old = best;
+            for (int i : slots) {
+                if (budget < slots.size()) break;
+                budget -= slots.size();
+                int dest = i;
+                for (int j : slots) {
+                    if (j == i) continue;
+                    std::swap(order[i], order[j]);
+                    int s = score();
+                    if (s > best) best = s, dest = j;
+                    std::swap(order[i], order[j]);
+                }
+                std::swap(order[i], order[dest]);
+            }
+            if (old == best) break;
+        }
+        return score() > initial;
+    }
+};
+
 // Plan once, from the all-long link. Estimate where each instruction
 // will land after the first round of shortening. Later rounds check
 // actual addresses as usual, including sites straddling a page boundary.
@@ -1807,9 +1923,16 @@ struct PageLayout {
     std::map<std::string, unsigned> starts;
     unsigned end = 0;
     std::vector<Site> sites;
+    struct Group {
+        unsigned at;
+        int id;
+        bool movable;
+    };
+    std::map<std::string, std::vector<Group>> groups;
 
-    void pack(std::vector<std::string> &units, const std::set<std::string> &movable, std::set<Key> &grow) {
-        if (movable.empty() || sites.empty()) return;
+    void pack(std::vector<std::string> &units, const std::set<std::string> &movable, std::set<Key> &grow,
+              std::map<int, unsigned> &areas) {
+        if (sites.empty()) return;
         std::vector<unsigned> cuts;
         for (const Site &s : sites)
             if (grow.count(s.key)) cuts.push_back(s.at);
@@ -1821,7 +1944,7 @@ struct PageLayout {
         // Include data-only units with zero code size so the relative
         // order of XSEG, XISEG, XINIT and CONST never changes.
         int n = int(units.size());
-        std::vector<int> base(n + 1), order;
+        std::vector<int> base(n + 1);
         base[n] = address(end);
         for (int i = n - 1; i >= 0; --i) {
             auto it = starts.find(units[i] + ".asm");
@@ -1829,61 +1952,54 @@ struct PageLayout {
             if (base[i] > base[i + 1]) return;
         }
         if (base.front() / 2048 == base.back() / 2048) return;
-        for (int i = 0; i < n; ++i) order.push_back(i);
+        PageOrder files(std::move(base));
+        for (const Site &s : sites)
+            files.edges.emplace_back(files.locate(address(s.at)), files.locate(address(s.target)));
+        files.moveFiles(units, movable);
 
-        // A target in the startup module doesn't move.
-        struct Point { int unit, offset; };
-        auto locate = [&](unsigned addr) {
-            int x = address(addr);
-            int i = int(std::upper_bound(base.begin(), base.end(), x) - base.begin()) - 1;
-            return i < 0 || i == n ? Point{n, x} : Point{i, x - base[i]};
+        auto selectSites = [&](const PageOrder &layout) {
+            grow.clear();
+            for (size_t i = 0; i < sites.size(); ++i)
+                if (layout.fits(i)) grow.insert(sites[i].key);
         };
-        std::vector<std::pair<Point, Point>> edges;
-        for (const Site &s : sites) edges.emplace_back(locate(s.at), locate(s.target));
-
-        std::vector<int> pos(n + 1);
-        auto fits = [&](Point a, Point b) {
-            int from = pos[a.unit] + a.offset, to = pos[b.unit] + b.offset;
-            return from / 2048 == to / 2048 && (from + 2) / 2048 == to / 2048;
-        };
-        auto score = [&] {
-            int at = base.front(), count = 0;
-            for (int u : order) {
-                pos[u] = at;
-                at += base[u + 1] - base[u];
-            }
-            for (auto [a, b] : edges) count += fits(a, b);
-            return count;
-        };
-
-        // Try each insertion point, preferring the existing order on
-        // ties. Bound the total search even for many tiny input files.
-        int initial = score(), best = initial;
-        size_t budget = 32'000'000 / (edges.size() + units.size());
-        for (int pass = 0; pass < 4; ++pass) {
-            int old = best;
-            for (int u = 0; u < n && budget >= units.size(); ++u) {
-                if (!movable.count(units[u]) || base[u] == base[u + 1]) continue;
-                budget -= units.size();
-                auto it = std::find(order.begin(), order.end(), u);
-                int dest = int(it - order.begin());
-                std::rotate(it, it + 1, order.end());
-                for (int k = n - 1; k >= 0; --k) {
-                    int s = score();
-                    if (s > best) best = s, dest = k;
-                    if (k) std::swap(order[k], order[k - 1]);
-                }
-                std::rotate(order.begin(), order.begin() + 1, order.begin() + dest + 1);
-            }
-            if (old == best) break;
-        }
-        if (best == initial) return;
-        score(); // set pos for the winning order
-        grow.clear();
-        for (size_t i = 0; i < edges.size(); ++i)
-            if (fits(edges[i].first, edges[i].second)) grow.insert(sites[i].key);
         auto original = units;
-        for (int i = 0; i < n; ++i) units[i] = original[order[i]];
+        for (int i = 0; i < n; ++i) units[i] = original[files.order[i]];
+        if (original != units) selectSites(files);
+
+        // Refine the winning file order. A file with inline assembly
+        // contributes a single fixed group. Data stays in its own area.
+        std::vector<int> boundaries, ids, slots;
+        for (int u : files.order) {
+            if (files.base[u] == files.base[u + 1]) continue;
+            const auto &file = groups[original[u] + ".asm"];
+            if (file.empty() || address(file.front().at) != files.base[u]) return;
+            for (auto g : file) {
+                if (g.movable) slots.push_back(int(ids.size()));
+                ids.push_back(g.id);
+                boundaries.push_back(files.pos[u] + address(g.at) - files.base[u]);
+            }
+        }
+        boundaries.push_back(files.base.back());
+        if (slots.size() < 2 || !std::is_sorted(boundaries.begin(), boundaries.end())) return;
+        PageOrder functions(std::move(boundaries));
+        for (auto [a, b] : files.edges)
+            functions.edges.emplace_back(functions.locate(files.address(a)), functions.locate(files.address(b)));
+        if (!functions.swapGroups(slots)) return;
+
+        // Each increasing run already has the desired order in the input
+        // files. Start a new linker area only at a reversal. Leave room
+        // for the standard areas in the startup module.
+        int last = -1;
+        unsigned area = 0;
+        for (int i : functions.order) {
+            if (i < last && ++area > 240) {
+                areas.clear();
+                return;
+            }
+            areas[ids[i]] = area;
+            last = i;
+        }
+        selectSites(functions);
     }
 };
 
@@ -1899,14 +2015,20 @@ bool Backend::relaxPagedSites() {
     for (int round = 1;; ++round) {
         std::set<std::pair<std::string, int>> grow, bad;
         PageLayout layout;
-        bool plan = round == 1 && asmFiles.size() > 1 && !movableUnits.empty() && opts.profileMap.empty();
+        bool plan = round == 1 && asmFiles.size() > 1 && !splittableUnits.empty() && opts.profileMap.empty();
         for (const auto &path : asmFiles) {
             if (!plan && !siteLines.count(path)) continue;
             const auto &lines = siteLines[path];
             auto listing = readListing(path);
             if (!listing) return false;
+            const auto &labels = functionLines[path];
+            auto next = labels.begin();
+            bool split = !handAreas && splittableUnits.count(path);
             for (const auto &[at, b, line, pageError] : *listing) {
                 if (plan) {
+                    for (; next != labels.end() && next->first <= line; ++next)
+                        if (next->second.group >= 0 && (split || layout.groups[path].empty()))
+                            layout.groups[path].push_back({at, next->second.group, split});
                     // The first and last instructions suffice to estimate
                     // unit extents.
                     layout.starts.try_emplace(path, at);
@@ -1924,7 +2046,10 @@ bool Backend::relaxPagedSites() {
                 if (((at + 2) & 0xf800) == (target & 0xf800)) grow.insert(it->second);
             }
         }
-        if (plan) layout.pack(unitOrder, movableUnits, grow);
+        if (plan) {
+            layout.pack(unitOrder, movableUnits, grow, codeAreas);
+            if (!codeAreas.empty() && !emitProgramModule()) return false;
+        }
         bool changed = false;
         for (auto &k : bad) changed |= C.shortSites.erase(k) != 0;
         if (round <= 2)
@@ -1973,6 +2098,10 @@ bool Backend::keepMovxGaps() {
                 if (isMovx(I.bytes[0]) && !placed.empty()) placed.back().movx.push_back(I.at);
             }
         }
+        // Linker areas can interleave the listings. Insert filler in
+        // address order, keeping equal-address entry labels together.
+        if (!codeAreas.empty())
+            std::stable_sort(placed.begin(), placed.end(), [](const Placed &a, const Placed &b) { return a.at < b.at; });
         // Where an address will be, with a byte more for each long jump.
         std::sort(bad.begin(), bad.end());
         auto moved = [&](unsigned at) {

@@ -505,14 +505,26 @@ single call or jump (`tests/exec/call-entry.c`).
 
 `acall` and `ajmp` are a byte shorter than `lcall` and `ljmp`, but reach only
 the same 2 KiB page. From the first link, mcc51 estimates where the calls
-and jumps will land after shortening. It tries moving whole assembly files
-to put more sites on the same page as their targets. At this stage
-only files containing code alone can move. Data stays in the order
-chosen before selection. Inline `acall` or `ajmp` disables reordering (`tests/exec/page-layout.c`).
+and jumps will land after shortening. It first tries moving whole
+code-only assembly files (`tests/exec/page-layout.c`). It then tries
+exchanging individual functions, even across files that also contain
+data. Each function moves with its shared entry points and trailing
+fragments. The search counts short transfers across the whole program
+because swapping functions of different sizes shifts the code in between.
+
+The linker lays out code areas in the order declared in the startup
+module. A new area starts wherever the chosen order goes backwards
+through the input files. Functions stay in their original assembly
+listings and data keeps the order chosen before selection. Files with
+inline assembly stay in one piece. Assembly that names `CSEG` or sets
+an area disables function exchanges. A hand-written `acall` or `ajmp`
+disables both kinds of reordering.
 
 The estimate only guides placement. Each subsequent link checks which
 sites actually reach, restoring long forms until the result is stable
-(`tests/exec/paged.c`, `--no-paged-jumps`).
+(`tests/exec/paged.c`, `--no-paged-jumps`). On SH68F90 the final MOVX
+check walks functions in flash address order and rechecks short transfers
+after inserting filler (`tests/exec/page-groups.c`).
 
 ### Startup and vectors
 
