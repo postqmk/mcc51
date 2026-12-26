@@ -37,10 +37,10 @@ namespace {
 constexpr int kInstruction = 5, kCallPenalty = 25;
 
 // What a call may add to the program for each time it runs per pass of
-// main's event loop, in LLVM's units. On the RK87
-// firmware 50 costs about 10 to 15 bytes of flash per 1% of scan speed;
-// 85 gains another 3% for three times the bytes.
-constexpr double kCostPerRun = 50;
+// main's event loop, in LLVM's units. On the RK87 firmware, going from 50 to
+// 100 costs 18 and 30 bytes of flash per 1% of scan speed. 125 does the same
+// as 100, and 200 costs over 200 bytes per 1%.
+constexpr double kCostPerRun = 100;
 
 // Runs per pass, on a call. Copies of the call keep the attribute.
 constexpr const char *kRuns = "mcc51-runs";

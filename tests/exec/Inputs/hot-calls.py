@@ -65,11 +65,11 @@ CALLED = SMALL - {"leaf"}
 calls = link("plain", "--no-outline")
 assert calls["often"] & SMALL == calls["seldom"] & SMALL == CALLED, calls
 
-# often() and what it calls run 1.5 times a pass, the rest does not run. Its
+# often() and what it calls run 0.75 times a pass, the rest does not run. Its
 # calls are inlined unless the callee is too large, works on more bytes, is
 # cold or is needed by a handler too. leaf() runs as often in the copy of
 # helper(), but no longer in helper() itself.
-rates = {f: 1.5 for f in SMALL | {"often"}}
+rates = {f: 0.75 for f in SMALL | {"often"}}
 usual = profile("usual", rates)
 hot = ("--profile", usual, "--no-outline")
 calls = link("hot", *hot)

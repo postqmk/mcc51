@@ -114,9 +114,10 @@ trade first. Counts move along with the copied calls, so a function that
 only its copies made busy does not grow as well.
 
 Functions that a handler uses, too, are left alone, and so are `cold` and
-`noinline` ones. On two RK87 firmware images this adds 89 and 128 bytes for
-9% and 11% more scan passes per second (`tests/exec/hot-calls.test`,
-`--no-inline-hot`). Without a profile it does nothing: estimates make too
+`noinline` ones. Knowing the hot calls also lets the ordinary inliner copy
+less. On two RK87 firmware images the two together make 11% and 13% more scan
+passes per second than `--no-inline-hot`, in 352 and 436 bytes less
+(`tests/exec/hot-calls.test`). Without a profile it does nothing: estimates make too
 much code look hot.
 
 ### Jump threading and sinking
