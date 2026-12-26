@@ -1732,7 +1732,8 @@ struct ListedInst {
 
 // The instructions of an assembly file at their final addresses.
 static std::optional<std::vector<ListedInst>> readListing(StringRef asmFile) {
-    static const std::regex row(R"(^\s+([0-9A-F]{4,8})\s+((?:[0-9A-F]{2}\s)+)\s*\[\s*\d+\]\s+(\d+)\s)");
+    // At line 10000 the number directly follows the cycle count, e.g. [12]10000.
+    static const std::regex row(R"(^\s+([0-9A-F]{4,8})\s+((?:[0-9A-F]{2}\s)+)\s*\[\s*\d+\]\s*(\d+)\s)");
     auto buf = MemoryBuffer::getFile(asmFile.drop_back(4) + ".rst");
     if (!buf) {
         errs() << "mcc51: cannot read the listing of " << asmFile << "\n";
