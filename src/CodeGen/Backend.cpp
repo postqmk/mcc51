@@ -200,6 +200,8 @@ private:
     void computeRegUse();
     void insertFrameCode();
     bool layoutFrames();
+    void dropUnreadResults(const std::vector<int> &calleesFirst, const std::map<int, int> &bySym,
+                           const std::set<const llvm::Function *> &cloned);
     bool mainReturns() const;
     unsigned worstStack();
     bool checkAbsoluteXdata();
@@ -2168,28 +2170,31 @@ std::string Backend::demotionCandidate(const std::set<std::string> &done) const 
     return best;
 }
 
+// Whether every entry to F is a direct call in C, so that its calling
+// convention can change. Not for a function named by assembly, nor a copy
+// made for an interrupt, whose calls may later enter the original.
+static bool onlyCalledDirectly(const llvm::Function &F) {
+    return !F.isDeclaration() && F.hasLocalLinkage() && !F.hasFnAttribute(Attribute::Naked) &&
+           !F.hasFnAttribute(kAttrAsmRef) && !F.hasFnAttribute(kAttrInterrupt) && !F.hasFnAttribute(kAttrCloneOf) &&
+           all_of(F.uses(), [&](const Use &U) {
+               auto *call = dyn_cast<CallInst>(U.getUser());
+               return call && call->isCallee(&U) && call->getCalledFunction() == &F;
+           });
+}
+
 bool Backend::layout() {
     if (!prepareForCodeGen(M, opts.demote, opts.demoteAll)) return false;
     if (!placeGlobals()) return false;
     // A one-byte argument often comes straight from a load or arithmetic
     // in A. Keep the public convention for any possible indirect or asm
     // entry, and for both sides of a possible interrupt clone merger.
-    if (opts.peephole) {
-        for (auto &F : M) {
-            if (F.isDeclaration() || !F.hasLocalLinkage() || F.hasFnAttribute(Attribute::Naked) ||
-                F.hasFnAttribute(kAttrAsmRef) || F.hasFnAttribute(kAttrInterrupt) ||
-                F.hasFnAttribute(kAttrCloneOf) || F.arg_size() != 1 || C.byteSize(F.getArg(0)->getType()) != 1)
-                continue;
-            if (all_of(F.uses(), [&](const Use &U) {
-                    auto *call = dyn_cast<CallInst>(U.getUser());
-                    return call && call->isCallee(&U) && call->getCalledFunction() == &F;
-                }))
-                C.accArg.insert(&F);
-        }
+    std::set<const llvm::Function *> cloned; // functions with a copy for an interrupt
+    for (auto &F : M)
+        if (F.hasFnAttribute(kAttrCloneOf)) cloned.insert(M.getFunction(F.getFnAttribute(kAttrCloneOf).getValueAsString()));
+    if (opts.peephole)
         for (auto &F : M)
-            if (F.hasFnAttribute(kAttrCloneOf))
-                C.accArg.erase(M.getFunction(F.getFnAttribute(kAttrCloneOf).getValueAsString()));
-    }
+            if (onlyCalledDirectly(F) && !cloned.count(&F) && F.arg_size() == 1 && C.byteSize(F.getArg(0)->getType()) == 1)
+                C.accArg.insert(&F);
     if (!selectAll()) return false;
     // Fixed locals follow the allocas in their function's XRAM frame.
     for (GlobalVariable &GV : M.globals())
@@ -2246,6 +2251,9 @@ bool Backend::layout() {
     };
     std::vector<mir::PhysMask> inputs(funcs.size(), mir::kAllPhys);
     std::vector<char> done(funcs.size(), 0);
+    // Registers that equal A when a function returns: a caller that needs
+    // the result in A has it there.
+    std::vector<mir::PhysMask> same(funcs.size(), 0);
     for (int f : order) {
         FuncInfo &fi = funcs[f];
         for (auto &B : fi.MF.blocks)
@@ -2254,6 +2262,7 @@ bool Backend::layout() {
                     if (auto it = bySym.find(I.a.sym); it != bySym.end() && done[it->second]) {
                         I.defs = funcs[it->second].MF.clobbers;
                         I.uses &= inputs[it->second];
+                        I.same = same[it->second];
                     }
         // Try the usual loop-weighted order and one that gives argument
         // and result registers first choice. Compare after copy lowering
@@ -2268,13 +2277,42 @@ bool Backend::layout() {
         // never reads. A clone's calls may later enter the original,
         // whose register allocation can be different.
         if (opts.peephole && !fi.F->hasFnAttribute(kAttrCloneOf)) inputs[f] = inputRegisters(MF);
+        if (opts.peephole && !fi.F->hasFnAttribute(kAttrCloneOf) && !cloned.count(fi.F)) same[f] = registersEqualToAcc(MF);
         done[f] = 1;
     }
+    if (opts.peephole) dropUnreadResults(order, bySym, cloned);
     mergeFramelessClones();
     if (!buildCallGraph()) return false;
     computeRegUse();
     insertFrameCode();
     return layoutFrames() && !C.errors;
+}
+
+// Callers first: note that a function whose callers go on with A returns
+// it, and let one that is only called directly skip the result registers
+// that no caller reads.
+void Backend::dropUnreadResults(const std::vector<int> &calleesFirst, const std::map<int, int> &bySym,
+                                const std::set<const llvm::Function *> &cloned) {
+    std::vector<mir::PhysMask> read(funcs.size(), 0);
+    for (size_t k = calleesFirst.size(); k-- > 0;) {
+        const int f = calleesFirst[k];
+        mir::Function &MF = funcs[f].MF;
+        const bool free = onlyCalledDirectly(*funcs[f].F) && !cloned.count(funcs[f].F);
+        bool dropped = false;
+        for (auto &B : MF.blocks)
+            for (Inst &I : B.insts) {
+                if (I.op != Op::RET) continue;
+                const mir::PhysMask uses = free ? I.uses & read[f] : I.uses;
+                dropped |= uses != I.uses;
+                I.uses = uses | (read[f] & bit(mir::A));
+            }
+        if (dropped) foldDeadCopies(MF);
+        for (auto [call, regs] : resultsRead(MF)) {
+            call->same &= regs; // the callee may leave the others alone
+            if (call->a.kind == Operand::Func)
+                if (auto it = bySym.find(call->a.sym); it != bySym.end()) read[it->second] |= regs;
+        }
+    }
 }
 
 // Functions whose timing matters: handlers, functions called from a tight

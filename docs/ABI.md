@@ -113,6 +113,12 @@ object the pointer refers to.
 - Results of up to 8 bytes come back the same way, starting at R7. A 16-bit
   result is R7 (low) and R6 (high). Larger aggregates are returned through
   a hidden first pointer argument, as Clang's AVR lowering decides.
+- With peepholes enabled, an internal function whose uses are all direct C
+  calls sets only the result registers that some caller reads. A caller may
+  take a result byte from A when A equals its register at every return
+  (`tests/exec/acc-result.c`). Functions named by assembly, interrupt
+  handlers, naked functions and functions cloned for interrupts set all of
+  them.
 - All of R0–R7, A, B, PSW flags and DPTR belong to the caller. Callees
   save nothing.
 - Naked functions take at most four argument bytes, in DPL, DPH, B and A,

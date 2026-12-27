@@ -112,19 +112,69 @@ void clobber(const Function &MF, AccState &s, const Operand &o) {
 
 } // namespace
 
-unsigned removeRedundantAccMoves(Function &MF, AccMode mode) {
+namespace {
+
+// Joins the states of A on every way into a return: in the block that ends
+// in it, or on the edges into a block that holds nothing else.
+struct ReturnStates {
+    std::set<int> labels; // of blocks that only return
+    PhysMask same = kAllR;
+    bool any = false;
+    void join(const AccState &s) {
+        PhysMask m = 0;
+        for (const Key &k : s.same)
+            if (k.kind == Key::Phys && k.a <= R7) m |= bit(Phys(k.a));
+        same &= m;
+        any = true;
+    }
+};
+
+unsigned trackAcc(Function &MF, AccMode mode, ReturnStates *returns);
+
+} // namespace
+
+unsigned removeRedundantAccMoves(Function &MF, AccMode mode) { return trackAcc(MF, mode, nullptr); }
+
+PhysMask registersEqualToAcc(const Function &MF) {
+    if (MF.naked || MF.interrupt || MF.critical) return 0;
+    ReturnStates r;
+    for (const Block &B : MF.blocks) {
+        auto it = std::find_if(B.insts.begin(), B.insts.end(), [](const Inst &I) { return I.op != Op::LABEL; });
+        if (it != B.insts.end() && it->op == Op::RET) r.labels.insert(B.label);
+    }
+    Function copy = MF;
+    trackAcc(copy, AccMode::Remove, &r);
+    return r.any ? r.same : 0;
+}
+
+namespace {
+
+unsigned trackAcc(Function &MF, AccMode mode, ReturnStates *returns) {
     const bool remove = mode == AccMode::Remove, reuseRegisters = mode == AccMode::Reuse;
     unsigned removed = 0;
     for (Block &Bk : MF.blocks) {
         AccState s;
         std::vector<Inst> out;
         out.reserve(Bk.insts.size());
+        const bool onlyReturns = returns && returns->labels.count(Bk.label);
         for (Inst &I : Bk.insts) {
+            if (returns) {
+                if (I.op == Op::RET && !onlyReturns) returns->join(s);
+                for (const Operand *o : {&I.a, &I.b, &I.c})
+                    if (I.op != Op::LABEL && o->kind == Operand::Label && returns->labels.count(o->value)) returns->join(s);
+                for (const Operand &o : I.srcs)
+                    if (o.kind == Operand::Label && returns->labels.count(o.value)) returns->join({});
+            }
             switch (I.op) {
+            case Op::LCALL:
+                s.clear();
+                for (unsigned r = 0; r <= R7; ++r)
+                    if (I.same & bit(Phys(r))) s.same.push_back({Key::Phys, int(r)});
+                out.push_back(std::move(I));
+                continue;
             case Op::LABEL:
             case Op::ASM:
             case Op::TEXT:
-            case Op::LCALL:
             case Op::PCOPY:
                 s.clear();
                 out.push_back(std::move(I));
@@ -218,11 +268,16 @@ unsigned removeRedundantAccMoves(Function &MF, AccMode mode) {
             out.push_back(std::move(I));
         }
         Bk.insts = std::move(out);
+        // Falls into the next block.
+        size_t next = size_t(&Bk - MF.blocks.data()) + 1;
+        if (returns && next < MF.blocks.size() && returns->labels.count(MF.blocks[next].label)) {
+            Op last = Bk.insts.empty() ? Op::LABEL : Bk.insts.back().op;
+            if (last != Op::SJMP && last != Op::LJMP && last != Op::RET && last != Op::JTAB && last != Op::JMP) returns->join(s);
+        }
     }
     return removed;
 }
 
-namespace {
 
 // Liveness index: R0-R7 are 0-7, frame slot s is 8 + s. -1: untracked.
 int liveIndex(const Function &MF, const Operand &o) {
@@ -554,6 +609,32 @@ static std::vector<llvm::BitVector> liveInputs(const Function &MF) {
         }
     }
     return liveIn;
+}
+
+std::vector<std::pair<Inst *, PhysMask>> resultsRead(Function &MF) {
+    std::vector<std::pair<Inst *, PhysMask>> result;
+    if (MF.naked) return result;
+    computeCFG(MF);
+    const unsigned n = livePlaces(MF);
+    auto liveIn = liveInputs(MF);
+    for (Block &B : MF.blocks) {
+        llvm::BitVector live(n);
+        for (int s : B.succs) live |= liveIn[size_t(s)];
+        for (size_t i = B.insts.size(); i-- > 0;) {
+            Inst &I = B.insts[i];
+            if (I.op == Op::LCALL) {
+                PhysMask m = live[n - 2] ? bit(A) : 0;
+                for (unsigned r = 0; r <= R7; ++r)
+                    if (live[r]) m |= bit(Phys(r));
+                result.push_back({&I, m});
+            }
+            UseDef u = useDef(MF, I);
+            if (u.all) live.set();
+            live.reset(u.def);
+            live |= u.use;
+        }
+    }
+    return result;
 }
 
 PhysMask inputRegisters(Function &MF) {

@@ -98,6 +98,7 @@ struct Inst {
     Operand a, b, c;
     std::vector<Operand> dsts, srcs; // PCOPY
     PhysMask defs = 0, uses = 0;     // implicit physical effects beyond operands
+    PhysMask same = 0;               // LCALL: registers that equal A when it returns
     std::string text;                // ASM / TEXT
     const llvm::Instruction *src = nullptr;
 

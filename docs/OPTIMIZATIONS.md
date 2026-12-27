@@ -51,6 +51,7 @@ generated code may rely on is in [ABI.md](ABI.md).
   - [Merged copies](#merged-copies)
   - [Register assignment](#register-assignment)
   - [Registers kept across calls](#registers-kept-across-calls)
+  - [Results left in A](#results-left-in-a)
   - [Tail calls](#tail-calls)
   - [Minimal interrupt saves](#minimal-interrupt-saves)
 - [Peephole optimizations](#peephole-optimizations)
@@ -379,6 +380,15 @@ register whose incoming value the callee never reads. The analysis
 follows branches and calls, including a byte passed straight back as
 part of the result. Unused bytes of a volatile argument are still read
 (`tests/exec/call-inputs.c`).
+
+### Results left in A
+
+A result comes back in R7, but most are computed in A, and most callers go on
+with them in A. If A equals a result register at every return of a
+function, its callers use A and need no move. Then a function that is only
+called directly does not set the result registers that no caller reads, so
+`mov r7,a` goes on both sides, and so does the work for an unused high byte
+(`tests/exec/acc-result.c`).
 
 ### Tail calls
 

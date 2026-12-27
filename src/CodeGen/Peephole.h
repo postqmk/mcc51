@@ -15,6 +15,13 @@ namespace mcc51 {
 enum class AccMode { Remove, Reuse };
 unsigned removeRedundantAccMoves(mir::Function &MF, AccMode mode = AccMode::Remove);
 
+// The registers R0-R7 that equal A at every return of MF (allocated).
+mir::PhysMask registersEqualToAcc(const mir::Function &MF);
+
+// For each call in MF, in order of blocks and instructions, the registers
+// read after it returns and before they are written, A included.
+std::vector<std::pair<mir::Inst *, mir::PhysMask>> resultsRead(mir::Function &MF);
+
 // All registers except those R0-R7 dead on entry to the allocated
 // function. Use before frame insertion and tail call conversion.
 mir::PhysMask inputRegisters(mir::Function &MF);
