@@ -98,8 +98,8 @@ when the program needs them (`tests/link/runtime.c`).
 
 A function is inlined when that removes its body, so mostly when it has one
 caller. Copies in several places cost more flash than the calls they save.
-Tiny functions declared `inline` are copied, and without a profile so are
-mid-sized ones, for speed. The keyword does not get larger ones copied
+Tiny functions are copied, and slightly larger ones if they are declared
+`inline`. The keyword does not get others copied
 (`tests/link/inline-keyword.c`); `always_inline` does. LLVM prices an
 operation the same for any width. mcc51 adds the other bytes, and the
 instructions of a wide multiplication or division, so a function that
@@ -118,11 +118,10 @@ move along with the copied calls, so a function that only its copies made
 busy does not grow as well.
 
 Functions that a handler uses, too, are left alone, and so are `cold` and
-`noinline` ones. Knowing the hot calls also lets the ordinary inliner copy
-less. On two RK87 firmware images the two together make 11% and 13% more scan
-passes per second than `--no-inline-hot`, in 352 and 436 bytes less
-(`tests/exec/hot-calls.test`). Without a profile it does nothing: estimates make too
-much code look hot.
+`noinline` ones. On two RK87 firmware images this makes 16% and 17% more
+scan passes per second than `--no-inline-hot`, for 340 and 315 bytes
+(`tests/exec/hot-calls.test`). Without a profile it does nothing: estimates
+make too much code look hot.
 
 ### Jump threading and sinking
 

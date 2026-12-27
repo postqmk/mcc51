@@ -212,14 +212,10 @@ int linkMain(int argc, char **argv) {
     }
     if (opts.inputs.empty() || (output.empty() && stopAfter.empty())) return usage();
 
-    // The inliner reads its thresholds from LLVM's option registry. An image
-    // to profile gets the same calls as one built with its profile, or the
-    // profile would lack the counts to choose them by.
+    // The inliner reads its thresholds from LLVM's option registry.
     const bool usesProfile = inlineHot && !profilePath.empty() && profileMap.empty();
-    const bool fewCopies = usesProfile || !profileMap.empty();
     std::string thresholdOpt = "-inline-threshold=" + inlineThreshold;
-    std::string keywordOpt =
-        "-inlinehint-threshold=" + std::to_string(fewCopies ? kProfiledInlineKeywordThreshold : kInlineKeywordThreshold);
+    std::string keywordOpt = "-inlinehint-threshold=" + std::to_string(kInlineKeywordThreshold);
     const char *llvmArgs[] = {"mcc51", thresholdOpt.c_str(), keywordOpt.c_str()};
     cl::ParseCommandLineOptions(3, llvmArgs);
 
