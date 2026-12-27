@@ -22,6 +22,7 @@ generated code may rely on is in [ABI.md](ABI.md).
 - [Pointers and memory accesses](#pointers-and-memory-accesses)
   - [Known address spaces](#known-address-spaces)
   - [Narrow pointer parameters](#narrow-pointer-parameters)
+  - [Known targets of pointers](#known-targets-of-pointers)
   - [No null test for objects](#no-null-test-for-objects)
   - [Fixed addresses for locals](#fixed-addresses-for-locals)
   - [Narrow loads](#narrow-loads)
@@ -146,6 +147,27 @@ accesses, which LLVM's own pass skips (`tests/exec/pointers-known.c`).
 A static function whose callers all pass pointers to one space takes a
 pointer to that space instead. The same goes for results, and for chains of
 functions (`tests/exec/narrow.c`, `tests/exec/narrow-chain.c`).
+
+### Known targets of pointers
+
+mcc51 follows the address of every object and function through variables,
+arrays, parameters, results and constant tables. A call through a pointer
+that can only hold one function becomes a direct call, which can then be
+inlined and gets everything else that direct calls do.
+
+A driver often is a constant struct of function pointers, and a program has
+only a few of them. If every read of such structs can give at most two values
+(or two functions and null), the reads disappear: which struct the pointer
+refers to decides. A field that is null in all of them removes the code that
+tests it. Nothing reads the structs any more, so they are left out, and their
+pointers hold small numbers instead of addresses (`tests/exec/known-pointers.c`).
+
+An address that becomes an integer, is copied byte by byte, or reaches
+assembly, volatile memory or anything else mcc51 does not follow, is unknown,
+and the calls stay as they are (`tests/exec/known-pointers-odd.c`). On four
+RK87 firmware images all 25 to 29 calls through host drivers become direct.
+That saves 322 to 504 bytes and makes 2.1% to 3.1% more scan passes per
+second.
 
 ### No null test for objects
 

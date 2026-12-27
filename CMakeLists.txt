@@ -62,6 +62,7 @@ add_executable(mcc51
   src/HotCalls.cpp
   src/InlineCost.cpp
   src/Intrinsics.cpp
+  src/KnownPointers.cpp
   src/Link.cpp
   src/Paths.cpp
   src/PointerRange.cpp

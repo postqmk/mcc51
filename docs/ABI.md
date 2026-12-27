@@ -172,6 +172,11 @@ object the pointer refers to.
   distances of one byte from the table, `sjmp`, `ljmp` or addresses,
   depending on how far the cases are and how many there are
   (`tests/exec/jumptable-far.c`, `tests/exec/far-table.c`).
+- A call through a pointer that can only hold one function is a direct call. A
+  constant struct that the program only reads through pointers may be left
+  out, if comparing those pointers is enough. They then hold 0xFF01 to 0xFFFF
+  instead of its address, where no object can be. Structs that assembly names
+  stay (`tests/exec/known-pointers.c`).
 - Static functions may take narrowed pointers: a generic pointer
   parameter or result whose every value comes from one space is passed in
   that space's representation (`tests/exec/narrow.c`).

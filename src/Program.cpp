@@ -3,6 +3,7 @@
 #include "AsmText.h"
 #include "CodeGen/Prepare.h"
 #include "InlineCost.h"
+#include "KnownPointers.h"
 #include "Intrinsics.h"
 #include "Target.h"
 
@@ -54,7 +55,7 @@ namespace mcc51 {
 const char *const kDefaultPipeline =
     "globaldce,"
     "function(lower-expect,sroa<modify-cfg>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),"
-    "mcc51-runtime-copies,ipsccp,globalopt,deadargelim,mcc51-specialize-globals,"
+    "mcc51-known-pointers,mcc51-runtime-copies,ipsccp,globalopt,deadargelim,mcc51-specialize-globals,"
     "cgscc(function(mcc51-price-calls),inline,function-attrs,function(sroa<modify-cfg>,early-cse<memssa>,"
     "instcombine<no-verify-fixpoint>,mcc51-infer-address-spaces,simplifycfg,reassociate,"
     "loop-mssa(licm<allowspeculation>),gvn,sccp,dse,adce,simplifycfg,"
@@ -1163,6 +1164,10 @@ void registerTargetPasses(PassBuilder &PB) {
         [](StringRef name, ModulePassManager &MPM, ArrayRef<PassBuilder::PipelineElement>) {
             if (name == "mcc51-specialize-globals") {
                 MPM.addPass(SpecializeGlobalsPass());
+                return true;
+            }
+            if (name == "mcc51-known-pointers") {
+                MPM.addPass(KnownPointersPass());
                 return true;
             }
             if (name == "mcc51-runtime-copies") {
