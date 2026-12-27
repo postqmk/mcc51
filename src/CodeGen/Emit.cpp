@@ -381,6 +381,9 @@ void FunctionEmitter::emitInst(const Inst &I) {
 void FunctionEmitter::shortenBranches() {
     std::map<int, long> labels;
     std::map<long, int> jumps; // address of an unconditional jump -> line
+    const bool hasAsm = std::any_of(MF.blocks.begin(), MF.blocks.end(), [](const Block &B) {
+        return std::any_of(B.insts.begin(), B.insts.end(), [](const Inst &I) { return I.op == Op::ASM; });
+    });
     long pc = 0;
     for (size_t i = 0; i < lines_.size(); ++i) {
         const Line &l = lines_[i];
@@ -404,8 +407,38 @@ void FunctionEmitter::shortenBranches() {
                 long disp = labels.at(o.value) - next;
                 if (disp < -128 || disp > 127) fits = false;
             }
+            const std::string t = MF.name + "$jt" + std::to_string(l.tableId);
+            // Shorter still: entries of one byte, the distance from the
+            // table to the target. A target before the table or more than
+            // 255 bytes on takes a jump behind the entries. The assembler
+            // would cut off a longer distance without a word, and the size
+            // of inline assembly is a guess, so not in a function with any.
+            const long n = long(targets.size());
+            std::vector<int> far;
+            auto behind = [&] { return n + 3 * long(far.size()); }; // entries and jumps
+            auto isFar = [&](int label) { return std::find(far.begin(), far.end(), label) != far.end(); };
+            for (bool again = true; again;) {
+                again = false;
+                for (const Operand &o : targets) {
+                    const long after = labels.at(o.value) - pc;
+                    if (isFar(o.value) || (after >= 0 && after + behind() <= 255)) continue;
+                    far.push_back(o.value);
+                    again = true;
+                }
+            }
+            if (!hasAsm && behind() <= 255 && 5 + behind() < (fits ? 5 + 2 * n : long(l.size))) {
+                auto hop = [&](int label) {
+                    return t + "$" + std::to_string(std::find(far.begin(), far.end(), label) - far.begin());
+                };
+                auto name = [&](int label) { return MF.name + "$" + std::to_string(label); };
+                l.text = "\tmov\tdptr,#" + t + "\n\tmovc\ta,@a+dptr\n\tjmp\t@a+dptr\n" + t + ":\n";
+                for (const Operand &o : targets)
+                    l.text += "\t.byte\t" + (isFar(o.value) ? hop(o.value) : name(o.value)) + " - " + t + "\n";
+                for (int label : far) l.text += hop(label) + ":\n\tljmp\t" + name(label) + "\n";
+                l.size = int(5 + behind());
+                continue;
+            }
             if (!fits) continue;
-            std::string t = MF.name + "$jt" + std::to_string(l.tableId);
             l.text = "\tmov\tdptr,#" + t + "\n\trl\ta\n\tjmp\t@a+dptr\n" + t + ":\n";
             for (const Operand &o : targets) l.text += "\tsjmp\t" + MF.name + "$" + std::to_string(o.value) + "\n";
             l.size = 5 + 2 * int(targets.size());

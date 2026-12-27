@@ -163,8 +163,9 @@ object the pointer refers to.
   `--no-outline` (`tests/exec/call-entry.c`).
 - Dense switches jump through a table in CODE that follows the dispatch
   code (`tests/exec/jumptable.c`). Its entries are all of one kind:
-  `sjmp`, `ljmp` or addresses, depending on how far the cases are and how
-  many there are (`tests/exec/far-table.c`).
+  distances of one byte from the table, `sjmp`, `ljmp` or addresses,
+  depending on how far the cases are and how many there are
+  (`tests/exec/jumptable-far.c`, `tests/exec/far-table.c`).
 - Static functions may take narrowed pointers: a generic pointer
   parameter or result whose every value comes from one space is passed in
   that space's representation (`tests/exec/narrow.c`).

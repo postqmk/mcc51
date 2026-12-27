@@ -1,4 +1,5 @@
-// Dense switches use sjmp tables when every case is in reach. Without
+// Dense switches use tables of one-byte distances when the cases are in
+// reach. jumptable-far.c has cases that are not. Without
 // relaxation, test both ljmp entries and address entries. Cases include
 // a nonzero low bound, holes that reach the default, values below and
 // above the range, a 16-bit switch whose cases share an upper byte,
@@ -31,10 +32,10 @@ __sbit __at(0x90) P1_0;
 // Nine values from 3 to 12, one hole (8): ljmp entries.
 // NEAR-LABEL: _short_table:
 // NEAR: mov dptr,#_short_table$jt0
-// NEAR-NEXT: rl a
+// NEAR-NEXT: movc a,@a+dptr
 // NEAR-NEXT: jmp @a+dptr
 // NEAR-NEXT: _short_table$jt0:
-// NEAR-COUNT-10: sjmp _short_table$
+// NEAR-COUNT-10: .byte _short_table${{[0-9]+}} - _short_table$jt0
 // ASM-LABEL: _short_table:
 // ASM: mul ab
 // ASM: jmp @a+dptr
@@ -58,10 +59,10 @@ static NOINLINE uint8_t short_table(uint8_t v) {
 // entries.
 // NEAR-LABEL: _long_table:
 // NEAR: mov dptr,#_long_table$jt0
-// NEAR-NEXT: rl a
+// NEAR-NEXT: movc a,@a+dptr
 // NEAR-NEXT: jmp @a+dptr
 // NEAR-NEXT: _long_table$jt0:
-// NEAR-COUNT-22: sjmp _long_table$
+// NEAR-COUNT-22: .byte _long_table${{[0-9]+}} - _long_table$jt0
 // ASM-LABEL: _long_table:
 // ASM: movc a,@a+dptr
 // ASM: movc a,@a+dptr
