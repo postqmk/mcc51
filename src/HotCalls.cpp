@@ -7,6 +7,7 @@
 // names that a profile knows (see Profile.h).
 #include "CodeGen/Frequency.h"
 #include "CodeGen/Prepare.h"
+#include "InlineCost.h"
 #include "Program.h"
 #include "Target.h"
 
@@ -32,9 +33,9 @@ namespace mcc51 {
 
 namespace {
 
-// LLVM's price of an instruction, and what it takes off for the call that
-// goes away. A call is as short as most instructions here, so that is put back.
-constexpr int kInstruction = 5, kCallPenalty = 25;
+// What LLVM takes off its price for the call that goes away. A call is as
+// short as most instructions here, so that is put back.
+constexpr int kCallPenalty = 25;
 
 // What a call may add to the program for each time it runs per pass of
 // main's event loop, in LLVM's units. On the RK87 firmware, going from 50 to
@@ -75,21 +76,6 @@ std::set<const Function *> handlerFunctions(Module &M) {
         }
     }
     return found;
-}
-
-// Bytes beyond the first in the operations of F. LLVM counts an operation
-// of any width once, but each byte takes instructions of its own here.
-unsigned extraBytes(const Function &F) {
-    const DataLayout &DL = F.getParent()->getDataLayout();
-    unsigned bytes = 0;
-    for (const Instruction &I : instructions(F)) {
-        const Type *T = nullptr;
-        if (isa<BinaryOperator, LoadInst, SelectInst>(I)) T = I.getType();
-        else if (isa<ICmpInst, StoreInst>(I)) T = I.getOperand(0)->getType();
-        else if (auto *CB = dyn_cast<CallBase>(&I); CB && !CB->isInlineAsm() && !isa<IntrinsicInst>(CB)) T = I.getType();
-        if (T && T->isSized()) bytes += unsigned(std::max<uint64_t>(1, DL.getTypeStoreSize(const_cast<Type *>(T)).getFixedValue())) - 1;
-    }
-    return bytes;
 }
 
 // Whether inlining G brought CB in. Its calls are not followed again, so
@@ -135,7 +121,7 @@ std::vector<Function *> inlineHotCalls(Module &M, const Sources &sources, const 
             return std::nullopt;
         auto cost = getInliningCostEstimate(CB, TTI, cache, nullptr, library);
         if (!cost) return std::nullopt;
-        return std::max(1, *cost + kCallPenalty) + double(kInstruction * extraBytes(G));
+        return std::max(1, *cost + kCallPenalty) + widthCost(G);
     };
 
     std::set<Function *> changed;

@@ -60,6 +60,7 @@ add_executable(mcc51
   src/Driver.cpp
   src/Frontend.cpp
   src/HotCalls.cpp
+  src/InlineCost.cpp
   src/Intrinsics.cpp
   src/Link.cpp
   src/Paths.cpp

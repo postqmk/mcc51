@@ -2,6 +2,7 @@
 #include "Program.h"
 #include "AsmText.h"
 #include "CodeGen/Prepare.h"
+#include "InlineCost.h"
 #include "Intrinsics.h"
 #include "Target.h"
 
@@ -54,11 +55,11 @@ const char *const kDefaultPipeline =
     "globaldce,"
     "function(lower-expect,sroa<modify-cfg>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),"
     "mcc51-runtime-copies,ipsccp,globalopt,deadargelim,mcc51-specialize-globals,"
-    "cgscc(inline,function-attrs,function(sroa<modify-cfg>,early-cse<memssa>,"
+    "cgscc(function(mcc51-price-calls),inline,function-attrs,function(sroa<modify-cfg>,early-cse<memssa>,"
     "instcombine<no-verify-fixpoint>,mcc51-infer-address-spaces,simplifycfg,reassociate,"
     "loop-mssa(licm<allowspeculation>),gvn,sccp,dse,adce,simplifycfg,"
     "instcombine<no-verify-fixpoint>)),"
-    "mcc51-narrow-pointer-args,globalopt,globaldce,constmerge";
+    "mcc51-forget-prices,mcc51-narrow-pointer-args,globalopt,globaldce,constmerge";
 
 // Once, after all inlining. Jump threading copies code, so it runs when it
 // can no longer change what gets inlined; sinking moves work to the one
@@ -1168,6 +1169,10 @@ void registerTargetPasses(PassBuilder &PB) {
                 MPM.addPass(RuntimeCopiesPass());
                 return true;
             }
+            if (name == "mcc51-forget-prices") {
+                MPM.addPass(ForgetPricesPass());
+                return true;
+            }
             if (name == "mcc51-fixed-frames") {
                 MPM.addPass(FixedFramesPass());
                 return true;
@@ -1182,6 +1187,10 @@ void registerTargetPasses(PassBuilder &PB) {
         [](StringRef name, FunctionPassManager &FPM, ArrayRef<PassBuilder::PipelineElement>) {
             if (name == "mcc51-infer-address-spaces") {
                 FPM.addPass(InferAddressSpacesPass(AS_GENERIC));
+                return true;
+            }
+            if (name == "mcc51-price-calls") {
+                FPM.addPass(PriceCallsPass());
                 return true;
             }
             if (name == "mcc51-narrow-loads") {

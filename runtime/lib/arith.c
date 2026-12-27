@@ -48,7 +48,10 @@ static inline uint32_t udivmod32(uint32_t n, uint32_t d, uint8_t rem) {
     return rem ? r : q;
 }
 
-static inline uint64_t udivmod64(uint64_t n, uint64_t d, uint8_t rem) {
+// Copied into each operation. Sharing the loop, as mcc51 does for the other
+// widths where that saves flash, would take 16 bytes of direct RAM for its
+// arguments.
+__attribute__((always_inline)) static inline uint64_t udivmod64(uint64_t n, uint64_t d, uint8_t rem) {
     uint64_t q = 0, r = 0;
     for (uint8_t i = 64; i; --i) {
         r = (r << 1) | (n >> 63);

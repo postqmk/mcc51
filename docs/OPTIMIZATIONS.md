@@ -100,7 +100,10 @@ A function is inlined when that removes its body, so mostly when it has one
 caller. Copies in several places cost more flash than the calls they save.
 Tiny functions declared `inline` are copied, and without a profile so are
 mid-sized ones, for speed. The keyword does not get larger ones copied
-(`tests/link/inline-keyword.c`); `always_inline` does.
+(`tests/link/inline-keyword.c`); `always_inline` does. LLVM prices an
+operation the same for any width. mcc51 adds the other bytes, and the
+instructions of a wide multiplication or division, so a function that
+only looks tiny stays one function (`tests/link/inline-width.c`).
 `--inline-function` inlines a function everywhere, for hot paths in source
 that cannot be changed (`tests/link/inline-function.c`). `--keep-function`
 and `--inline-threshold` adjust the rest.
@@ -110,9 +113,9 @@ and `--inline-threshold` adjust the rest.
 With a [profile](PROFILE.md), a call that runs often enough gets its own
 copy of a small function. The other calls keep using the original. The more
 often a call runs per pass of main's event loop, the larger the function may
-be, and an operation counts for each byte it works on. mcc51 takes the best
-trade first. Counts move along with the copied calls, so a function that
-only its copies made busy does not grow as well.
+be, at the same prices as above. mcc51 takes the best trade first. Counts
+move along with the copied calls, so a function that only its copies made
+busy does not grow as well.
 
 Functions that a handler uses, too, are left alone, and so are `cold` and
 `noinline` ones. Knowing the hot calls also lets the ordinary inliner copy
