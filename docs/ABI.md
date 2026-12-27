@@ -5,6 +5,12 @@ whenever a measurement says it should. Code outside mcc51 depends only on
 what this file states. That means inline assembly, the lab harness and any
 hand-written assembly. Tests that pin a rule are named next to it.
 
+It is a contract wherever the compiler cannot see both sides: calls through
+pointers, inline assembly and the functions it names, naked functions and
+interrupt handlers. Between C functions that call each other directly it is
+only the default. There mcc51 leaves out or changes whatever it can prove that
+no caller depends on.
+
 ## Types and layout
 
 Clang 23 with `-triple avr` defines the C types (see `tests/frontend/types.c`):
