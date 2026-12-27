@@ -5,11 +5,15 @@
 #include "Target.h"
 #include "Util.h"
 
+#include <clang/AST/ASTConsumer.h>
+#include <clang/AST/ASTContext.h>
+#include <clang/AST/DynamicRecursiveASTVisitor.h>
 #include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/DiagnosticIDs.h>
 #include <clang/Basic/DiagnosticOptions.h>
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Frontend/CompilerInvocation.h>
+#include <clang/Frontend/MultiplexConsumer.h>
 #include <clang/Frontend/TextDiagnosticBuffer.h>
 #include <clang/CodeGen/CodeGenAction.h>
 #include <clang/Frontend/FrontendActions.h>
@@ -229,6 +233,43 @@ std::vector<std::string> dialectArgs() {
 
 namespace {
 
+// Clang accepts assembly that the backend has no use for: operands, which
+// would leave the outputs without a value, and blocks outside functions,
+// which would be missing from the program.
+class AsmCheck : public clang::ASTConsumer, public clang::DynamicRecursiveASTVisitor {
+public:
+    explicit AsmCheck(clang::DiagnosticsEngine &diags) : diags(diags) {}
+
+    void HandleTranslationUnit(clang::ASTContext &ctx) override { TraverseDecl(ctx.getTranslationUnitDecl()); }
+
+    bool VisitGCCAsmStmt(clang::GCCAsmStmt *S) override {
+        if (S->getNumOutputs() || S->getNumInputs() || S->getNumLabels())
+            diags.Report(S->getAsmLoc(), diags.getCustomDiagID(clang::DiagnosticsEngine::Error,
+                "inline assembly cannot have operands; use the assembly names of C objects, such as '_x' for 'x'"));
+        return true;
+    }
+
+    bool VisitFileScopeAsmDecl(clang::FileScopeAsmDecl *D) override {
+        diags.Report(D->getAsmLoc(), diags.getCustomDiagID(clang::DiagnosticsEngine::Error,
+            "assembly outside a function is not supported; use a naked function"));
+        return true;
+    }
+
+private:
+    clang::DiagnosticsEngine &diags;
+};
+
+class EmitAction : public clang::EmitBCAction {
+protected:
+    std::unique_ptr<clang::ASTConsumer> CreateASTConsumer(clang::CompilerInstance &CI, llvm::StringRef file) override {
+        std::vector<std::unique_ptr<clang::ASTConsumer>> all;
+        all.push_back(std::make_unique<AsmCheck>(CI.getDiagnostics())); // before code generation
+        all.push_back(clang::EmitBCAction::CreateASTConsumer(CI, file));
+        if (!all.back()) return nullptr;
+        return std::make_unique<clang::MultiplexConsumer>(std::move(all));
+    }
+};
+
 // Run Clang's frontend in-process, as clang -cc1 would. args[0] is "-cc1".
 int runClang(const std::vector<std::string> &args, bool verbose) {
     if (supportDir().empty()) {
@@ -262,7 +303,7 @@ int runClang(const std::vector<std::string> &args, bool verbose) {
         action = std::make_unique<clang::PrintPreprocessedAction>();
         break;
     case clang::frontend::EmitBC:
-        action = std::make_unique<clang::EmitBCAction>();
+        action = std::make_unique<EmitAction>();
         break;
     default:
         llvm::errs() << "mcc51: internal error: unexpected Clang action\n";

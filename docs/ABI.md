@@ -391,7 +391,11 @@ The startup code leaves XPAGE and P2 alone. mcc51 never calls SDCC's
 `_name`. These become roots, and absolute objects referenced this way are
 emitted as equates. The asm must follow the calling convention above. It
 may clobber A, B, DPTR, PSW and R0–R7 of the current bank. The compiler
-assumes that it reads and writes memory.
+assumes that it changes all of them, and that it reads and writes memory.
+
+GCC's form, `__asm__("..." : outputs : inputs : clobbers)`, may only have
+clobbers. They do not change what the compiler assumes. Operands are an
+error, and so is assembly outside a function (`tests/frontend/asm-operands.c`).
 
 ## Build record
 
